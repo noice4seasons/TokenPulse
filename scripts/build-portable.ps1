@@ -8,6 +8,9 @@ Push-Location $repoRoot
 try {
     Write-Output "[1/4] Building Release tokenpulse.exe..."
     cargo build --release -p tokenpulse
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "cargo build --release failed with exit code $LASTEXITCODE"
+    }
 
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
     $exePath = Join-Path $targetDir "release\tokenpulse.exe"
@@ -37,7 +40,8 @@ Quick Start:
 
 Security & Privacy:
 - 100% local read-only monitoring for OpenAI Codex & Google Antigravity logs.
-- Zero outbound network crates, zero telemetry, zero extra model tokens.
+- Zero third-party network crates, zero telemetry, zero extra model tokens, zero local data uploaded.
+- Startup-only read-only HTTPS GET via Windows WinHTTP for public OpenRouter API pricing cache and optional GitHub Releases auto-update (configurable in Settings).
 - Never reads auth.json, OAuth tokens, or prompt/response bodies.
 - See SECURITY_AND_PRIVACY.md and THIRD_PARTY_NOTICES.md for full details.
 

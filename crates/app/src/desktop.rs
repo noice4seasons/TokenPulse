@@ -370,6 +370,7 @@ enum Work {
     Watch(WatchEvent),
     Refresh { full: bool },
     SyncNow,
+    Reprice,
     Stop,
 }
 impl From<WatchEvent> for Work {
@@ -381,6 +382,7 @@ enum Event {
     Cached(Box<Frame>),
     Synced(CancelToken, Box<(Frame, DashboardSnapshotDto)>),
     SyncSeqAdvanced(u64),
+    UpdateStaged(crate::updater::StagedUpdate),
     Detail(u64, Arc<AtomicBool>, Box<DashboardSnapshotDto>),
     Export(u64, Arc<AtomicBool>, ExportFormat, Box<ExactRange>),
     Web(u64, HostCommand),
@@ -639,6 +641,23 @@ fn scan_loop(
                 started = true;
                 force_sync = true;
                 queue.reconcile_all(Instant::now());
+            }
+            Ok(Work::Reprice) => {
+                if let Some(cat) = tokenpulse_core_domain::pricing::active_catalog() {
+                    let applied = store.applied_pricing_hash().ok().flatten();
+                    if applied.as_deref() != Some(cat.content_hash.as_str()) {
+                        if let Ok(updated) = store.reprice_entries(Some(cat)) {
+                            if updated > 0 {
+                                force_sync = true;
+                                started = true;
+                                queue.reconcile_all(Instant::now());
+                            }
+                            if let Some((token, flag)) = gate.begin() {
+                                let _ = reads.send(Read::Snapshot(token, flag));
+                            }
+                        }
+                    }
+                }
             }
             Ok(Work::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
@@ -925,6 +944,7 @@ struct Desktop {
     latest: Option<DashboardSnapshotDto>,
     paused: bool,
     bench: bool,
+    pending_update: Option<crate::updater::StagedUpdate>,
     ui: Mailbox,
     workers: Workers,
 }
@@ -1452,6 +1472,9 @@ impl Desktop {
             HostCommand::ToggleOverlay => {
                 self.command(TrayCommand::ToggleOverlay)?;
             }
+            HostCommand::OpenRepository => {
+                crate::updater::open_github_repository()?;
+            }
             HostCommand::ExportJson | HostCommand::ExportCsv => {
                 let format = if matches!(cmd, HostCommand::ExportJson) {
                     ExportFormat::Json
@@ -1495,6 +1518,12 @@ impl Desktop {
                 if seq > self.state.sync_seq {
                     self.state.sync_seq = seq;
                     let _ = self.persist();
+                }
+            }
+            Event::UpdateStaged(staged) if !self.bench => {
+                if self.state.config.auto_update {
+                    self.pending_update = Some(staged);
+                    return Ok(false);
                 }
             }
             Event::Detail(id, flag, d)
@@ -1710,6 +1739,16 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         sync_enabled: state.config.folder_sync.enabled
             && state.config.folder_sync.sync_dir.is_some(),
     };
+    let cached_catalog = if bench.is_none() {
+        crate::updater::cleanup_stale_update_artifacts();
+        let cat = crate::pricing_sync::load_cached_catalog(&paths.data_dir);
+        if let Some(c) = &cat {
+            tokenpulse_core_domain::pricing::set_active_catalog(Some(Arc::new(c.clone())));
+        }
+        cat
+    } else {
+        None
+    };
     let workers = Workers::start(
         paths.db_path.clone(),
         paths.data_dir.clone(),
@@ -1720,6 +1759,38 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         tx,
         rx,
     )?;
+    if bench.is_none() {
+        if cached_catalog.is_some() {
+            let _ = workers.tx.send(Work::Reprice);
+        }
+        let needs_pricing_fetch = cached_catalog
+            .as_ref()
+            .is_none_or(|c| !crate::pricing_sync::is_cache_fresh(c, now_ms()));
+        if needs_pricing_fetch {
+            let data_dir = paths.data_dir.clone();
+            let work_tx = workers.tx.clone();
+            let _ = thread::Builder::new()
+                .name("TokenPulse pricing".into())
+                .spawn(move || {
+                    if let Ok(fresh) =
+                        crate::pricing_sync::fetch_and_cache_pricing(&data_dir, now_ms())
+                    {
+                        tokenpulse_core_domain::pricing::set_active_catalog(Some(Arc::new(fresh)));
+                        let _ = work_tx.send(Work::Reprice);
+                    }
+                });
+        }
+        if state.config.auto_update {
+            let update_ui = ui.clone();
+            let _ = thread::Builder::new()
+                .name("TokenPulse updater".into())
+                .spawn(move || {
+                    if let Ok(Some(staged)) = crate::updater::check_and_stage_update() {
+                        update_ui.post(Event::UpdateStaged(staged));
+                    }
+                });
+        }
+    }
     let mut app = Desktop {
         hwnd: host.hwnd,
         paths,
@@ -1735,6 +1806,7 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         latest: None,
         paused: false,
         bench: bench.is_some(),
+        pending_update: None,
         ui,
         workers,
     };
@@ -1749,6 +1821,7 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
             let _ = KillTimer(host.hwnd, BENCH_TIMER);
         }
     }
+    let staged_update = app.pending_update.take();
     // Always join before destroying the HWND that receives cross-thread wakeups.
     let stopped = app.workers.stop();
     {
@@ -1773,6 +1846,9 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
     stopped?;
     closed?;
     saved?;
+    if let Some(staged) = staged_update {
+        let _ = crate::updater::spawn_apply_and_restart(&staged);
+    }
     if let Some(sample) = sample {
         println!("{sample}");
     }

@@ -350,6 +350,7 @@ mod tests {
     fn config_clamps_both_ends() {
         let mut c = AppConfig::default();
         assert!(c.antigravity.enabled);
+        assert!(c.auto_update);
         assert_eq!(c.display_placement, DisplayPlacement::Taskbar);
         assert_eq!(c.taskbar_position, TaskbarPosition::Right);
         assert_eq!(c.antigravity.poll_interval_secs, 90);
@@ -370,5 +371,128 @@ mod tests {
             );
             assert_eq!(fixed.clone().sanitized(), fixed);
         }
+    }
+
+    #[test]
+    fn dynamic_catalog_parses_decimals_matches_models_and_tiers() {
+        assert_eq!(parse_usd_per_token_pico("0"), Some(0));
+        assert_eq!(parse_usd_per_token_pico("0.000003"), Some(3_000_000));
+        assert_eq!(parse_usd_per_token_pico("0.000000075"), Some(75_000));
+        assert_eq!(
+            parse_usd_per_token_pico("0.0000000833333333333333"),
+            Some(83_333)
+        );
+        assert_eq!(parse_usd_per_token_pico("1.5e-7"), Some(150_000));
+        assert_eq!(parse_usd_per_token_pico("-0.000001"), None);
+        assert_eq!(parse_usd_per_token_pico("not-a-number"), None);
+
+        let catalog = PricingCatalog {
+            source: "openrouter".into(),
+            fetched_at_ms: 1_796_000_000_000,
+            content_hash: "abc".into(),
+            rules: vec![
+                DynamicPriceRule {
+                    rule_id: "openrouter:openai/gpt-6.2-astra:v1".into(),
+                    catalog_id: "openai/gpt-6.2-astra".into(),
+                    model: "gpt-6.2-astra".into(),
+                    rates: PriceRatesPico {
+                        input: 8_000_000,
+                        output: 40_000_000,
+                        cache_write: Some(10_000_000),
+                        cache_read: Some(400_000),
+                    },
+                    overrides: vec![PriceTierOverride {
+                        min_prompt_tokens: 272_000,
+                        rates: PriceRatesPico {
+                            input: 16_000_000,
+                            output: 60_000_000,
+                            cache_write: Some(20_000_000),
+                            cache_read: Some(800_000),
+                        },
+                    }],
+                },
+                DynamicPriceRule {
+                    rule_id: "openrouter:google/gemini-4-neon:v1".into(),
+                    catalog_id: "google/gemini-4-neon".into(),
+                    model: "gemini-4-neon".into(),
+                    rates: PriceRatesPico {
+                        input: 3_000_000,
+                        output: 15_000_000,
+                        cache_write: Some(83_333),
+                        cache_read: Some(150_000),
+                    },
+                    overrides: vec![],
+                },
+                DynamicPriceRule {
+                    rule_id: "openrouter:anthropic/claude-opus-5.5:v1".into(),
+                    catalog_id: "anthropic/claude-opus-5.5".into(),
+                    model: "claude-opus-5.5".into(),
+                    rates: PriceRatesPico {
+                        input: 5_000_000,
+                        output: 25_000_000,
+                        cache_write: Some(6_250_000),
+                        cache_read: Some(500_000),
+                    },
+                    overrides: vec![],
+                },
+            ],
+        };
+
+        // Effort suffix and hyphen-to-dot resolution
+        let neon = estimate_usage_cost_with_catalog(
+            "gemini-4-neon-high",
+            1_796_000_000_000,
+            &vector(1_000, 1_000, 0, 1_000),
+            true,
+            Some(&catalog),
+        )
+        .unwrap();
+        // 1000*3 + 1000*0.15 + 1000*15 = 3000 + 150 + 15000 = 18150 micro-USD
+        assert_eq!(neon.cost_micro_usd, 18_150);
+        // Savings: (3 - 0.15) * 1000 = 2850 micro-USD
+        assert_eq!(neon.cache_savings_micro_usd, 2_850);
+
+        let opus = estimate_usage_cost_with_catalog(
+            "claude-opus-5-5-high",
+            1_796_000_000_000,
+            &vector(1_000, 0, 0, 0),
+            true,
+            Some(&catalog),
+        )
+        .unwrap();
+        assert_eq!(opus.cost_micro_usd, 5_000);
+
+        // Tier boundary check (below vs at threshold + missing evidence)
+        let below = vector(271_999, 0, 0, 100);
+        let at = vector(272_000, 0, 0, 100);
+        assert_eq!(
+            estimate_usage_cost_with_catalog("gpt-6.2-astra", 0, &below, false, Some(&catalog))
+                .unwrap()
+                .cost_micro_usd,
+            2_179_992
+        );
+        assert_eq!(
+            estimate_usage_cost_with_catalog("gpt-6.2-astra", 0, &at, false, Some(&catalog)),
+            Err(unpriced(
+                UnpricedReason::MissingSingleRequestEvidenceForLongContext
+            ))
+        );
+        assert_eq!(
+            estimate_usage_cost_with_catalog("gpt-6.2-astra", 0, &at, true, Some(&catalog))
+                .unwrap()
+                .cost_micro_usd,
+            4_358_000
+        );
+
+        // Historical bounded static rule (pre-price-cut) stays preserved
+        let pre_cut = estimate_usage_cost_with_catalog(
+            "gpt-5.6-terra",
+            1785369600000 - 1,
+            &vector(10, 0, 0, 0),
+            true,
+            Some(&catalog),
+        )
+        .unwrap();
+        assert_eq!(pre_cut.cost_micro_usd, 25);
     }
 }

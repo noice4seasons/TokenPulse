@@ -437,4 +437,78 @@ mod tests {
         assert_eq!(hm[1].level, 2);
         assert_eq!(hm[2].level, 4);
     }
+
+    #[test]
+    fn reprice_entries_preserves_compacted_buckets_and_is_idempotent() {
+        use std::sync::Arc;
+        use tokenpulse_core_domain::pricing::{DynamicPriceRule, PriceRatesPico, PricingCatalog};
+
+        let s = StoreHandle::open_in_memory().unwrap();
+        let mut old_entry = entry("old", DAY_MS);
+        old_entry.raw_model = "gemini-4-neon-high".into();
+        old_entry.display_model = "Gemini 4 Neon (High)".into();
+        old_entry.tokens = TokenVector {
+            input_tokens: 1_000,
+            non_cached_input_tokens: 1_000,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 500,
+            reasoning_output_tokens: 0,
+        };
+        old_entry.reprice_with_catalog(None);
+        assert!(old_entry.cost_micro_usd.is_none());
+
+        let mut retained = entry("new", 10 * DAY_MS);
+        retained.raw_model = "gemini-4-neon-high".into();
+        retained.display_model = "Gemini 4 Neon (High)".into();
+        retained.tokens = TokenVector {
+            input_tokens: 1_000,
+            non_cached_input_tokens: 1_000,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 1_000,
+            reasoning_output_tokens: 0,
+        };
+        retained.reprice_with_catalog(None);
+        assert!(retained.cost_micro_usd.is_none());
+
+        committed(&s, batch(&s, "s", vec![old_entry, retained]));
+        // Compact deletes `old_entry` detail (DAY_MS < 5*DAY_MS) while retaining its bucket counts.
+        assert_eq!(s.compact(10 * DAY_MS, 5).unwrap(), 1);
+        let before = s.query_exact_range(0, 30 * DAY_MS, None).unwrap().aggregate;
+        assert_eq!(before.metrics.request_count, 2);
+        assert_eq!(before.metrics.total_tokens, 3_500);
+        assert_eq!(before.metrics.cost_micro_usd, 0);
+
+        let catalog = Arc::new(PricingCatalog {
+            source: "openrouter".into(),
+            fetched_at_ms: 100,
+            content_hash: "hash-v1".into(),
+            rules: vec![DynamicPriceRule {
+                rule_id: "openrouter:google/gemini-4-neon:12345678".into(),
+                catalog_id: "google/gemini-4-neon".into(),
+                model: "gemini-4-neon".into(),
+                rates: PriceRatesPico {
+                    input: 3_000_000,
+                    output: 15_000_000,
+                    cache_write: None,
+                    cache_read: Some(150_000),
+                },
+                overrides: vec![],
+            }],
+        });
+
+        assert_eq!(s.reprice_entries(Some(catalog.clone())).unwrap(), 1);
+        assert_eq!(s.applied_pricing_hash().unwrap().as_deref(), Some("hash-v1"));
+        let after = s.query_exact_range(0, 30 * DAY_MS, None).unwrap().aggregate;
+        assert_eq!(after.metrics.request_count, 2);
+        assert_eq!(after.metrics.total_tokens, 3_500);
+        assert_eq!(after.metrics.priced_request_count, 1);
+        assert_eq!(after.metrics.unpriced_request_count, 1);
+        // 1000*3 + 1000*15 = 18000 micro-USD for the retained entry
+        assert_eq!(after.metrics.cost_micro_usd, 18_000);
+
+        // Second run is a no-op
+        assert_eq!(s.reprice_entries(Some(catalog)).unwrap(), 0);
+    }
 }

@@ -26,6 +26,7 @@ pub enum HostCommand {
     ToggleOverlay,
     PickSyncFolder,
     SyncNow,
+    OpenRepository,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +156,7 @@ pub fn validate_incoming_message(
                 "toggle_overlay" => HostCommand::ToggleOverlay,
                 "pick_sync_folder" => HostCommand::PickSyncFolder,
                 "sync_now" => HostCommand::SyncNow,
+                "open_repository" => HostCommand::OpenRepository,
                 _ => return Err(UnknownCommand),
             };
             if msg.payload.is_some() {

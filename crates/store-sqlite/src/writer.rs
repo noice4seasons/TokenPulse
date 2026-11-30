@@ -6,7 +6,7 @@ use std::{
     sync::{mpsc, Arc},
     thread,
 };
-use tokenpulse_core_domain::{models::*, quota::*};
+use tokenpulse_core_domain::{models::*, pricing::PricingCatalog, quota::*};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExpectedVersion {
@@ -344,6 +344,20 @@ impl StoreHandle {
             Ok(n)
         })
     }
+    pub fn applied_pricing_hash(&self) -> Result<Option<String>> {
+        self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key='pricing_catalog_hash'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+    }
+    pub fn reprice_entries(&self, catalog: Option<Arc<PricingCatalog>>) -> Result<usize> {
+        self.queued(move |db| reprice_entries_tx(db, catalog.as_deref()))
+    }
 }
 fn load_source(db: &Connection, id: &str) -> Result<Option<SourceState>> {
     let sql="SELECT source_id,provider,current_path_hash,volume_serial,file_index,creation_time_100ns,generation,committed_offset,version_token,checkpoint_json,resume_state_json,sealed_before_ms,updated_at_ms FROM usage_source WHERE source_id=?";
@@ -425,11 +439,17 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
         } => Some(seen_request_ids),
         _ => None,
     };
-    for e in b.entries {
+    let active_catalog = tokenpulse_core_domain::pricing::active_catalog();
+    for mut e in b.entries {
         let incoming = e.request_id.as_deref().unwrap_or(&e.identity_key);
         if let Some(proof) = &seen {
             if !proof.contains(incoming) {
                 return Err(StoreError::Invalid("entry missing from rebuild proof"));
+            }
+        }
+        if let Some(cat) = active_catalog.as_deref() {
+            if UsageMetrics::from_entry(&e).is_some() {
+                e.reprice_with_catalog(Some(cat));
             }
         }
         if let Some(id) = apply(&tx, s, e, cutoff, tail, &mut counts)? {
@@ -681,6 +701,10 @@ fn apply(
     Ok(Some(id))
 }
 fn adjust(db: &Connection, s: &SourceState, e: &UsageEntry, add: bool) -> Result<()> {
+    adjust_source(db, &s.source_id, e, add)
+}
+
+fn adjust_source(db: &Connection, source_id: &str, e: &UsageEntry, add: bool) -> Result<()> {
     let m = UsageMetrics::from_entry(e).ok_or(StoreError::Invalid(
         "inconsistent entry pricing or token overflow",
     ))?;
@@ -695,7 +719,7 @@ fn adjust(db: &Connection, s: &SourceState, e: &UsageEntry, add: bool) -> Result
         ("month", month_start(ts)?),
     ] {
         let args = params![
-            s.source_id,
+            source_id,
             provider(e.provider),
             e.display_model,
             kind,
@@ -748,8 +772,84 @@ fn adjust(db: &Connection, s: &SourceState, e: &UsageEntry, add: bool) -> Result
             if changed != 1 {
                 return Err(StoreError::Invalid("missing bucket"));
             }
-            db.execute("DELETE FROM usage_bucket WHERE source_id=? AND provider=? AND display_model=? AND bucket_kind=? AND bucket_start_ms=? AND request_count=0",params![s.source_id,provider(e.provider),e.display_model,kind,start])?;
+            db.execute("DELETE FROM usage_bucket WHERE source_id=? AND provider=? AND display_model=? AND bucket_kind=? AND bucket_start_ms=? AND request_count=0",params![source_id,provider(e.provider),e.display_model,kind,start])?;
         }
     }
     Ok(())
+}
+
+fn reprice_entries_tx(db: &mut Connection, catalog: Option<&PricingCatalog>) -> Result<usize> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows: Vec<(String, String, UsageEntry)> = {
+        let mut stmt = tx.prepare(
+            "SELECT source_id,request_id,identity_key,identity_origin,timestamp_ms,provider,raw_model,display_model,input_tokens,non_cached_input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,reasoning_output_tokens,cost_micro_usd,cache_savings_micro_usd,price_rule_id,pricing_precision_json,single_request_evidence FROM usage_entry",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            let source_id: String = r.get(0)?;
+            let request_id: String = r.get(1)?;
+            let provider_str: String = r.get(5)?;
+            let provider_id = crate::parse_provider(&provider_str)?;
+            let precision_json: String = r.get(17)?;
+            let precision = serde_json::from_str(&precision_json).map_err(crate::json_column)?;
+            let entry = UsageEntry {
+                request_id: Some(request_id.clone()),
+                identity_aliases: vec![],
+                identity_key: r.get(2)?,
+                identity_origin: r.get(3)?,
+                timestamp_ms: r.get(4)?,
+                provider: provider_id,
+                raw_model: r.get(6)?,
+                display_model: r.get(7)?,
+                tokens: TokenVector {
+                    input_tokens: r.get(8)?,
+                    non_cached_input_tokens: r.get(9)?,
+                    cache_read_tokens: r.get(10)?,
+                    cache_creation_tokens: r.get(11)?,
+                    output_tokens: r.get(12)?,
+                    reasoning_output_tokens: r.get(13)?,
+                },
+                cost_micro_usd: r.get(14)?,
+                cache_savings_micro_usd: r.get(15)?,
+                price_rule_id: r.get(16)?,
+                pricing_precision: precision,
+                single_request_evidence: r.get(18)?,
+            };
+            Ok((source_id, request_id, entry))
+        })?;
+        iter.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut updated = 0usize;
+    for (source_id, request_id, old) in rows {
+        let mut next = old.clone();
+        next.reprice_with_catalog(catalog);
+        if next.cost_micro_usd == old.cost_micro_usd
+            && next.cache_savings_micro_usd == old.cache_savings_micro_usd
+            && next.price_rule_id == old.price_rule_id
+            && next.pricing_precision == old.pricing_precision
+        {
+            continue;
+        }
+        adjust_source(&tx, &source_id, &old, false)?;
+        tx.execute(
+            "UPDATE usage_entry SET cost_micro_usd=?1, cache_savings_micro_usd=?2, price_rule_id=?3, pricing_precision_json=?4 WHERE source_id=?5 AND request_id=?6",
+            params![
+                next.cost_micro_usd,
+                next.cache_savings_micro_usd,
+                next.price_rule_id,
+                serde_json::to_string(&next.pricing_precision)?,
+                source_id,
+                request_id,
+            ],
+        )?;
+        adjust_source(&tx, &source_id, &next, true)?;
+        updated += 1;
+    }
+    if let Some(cat) = catalog {
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta VALUES('pricing_catalog_hash', ?)",
+            [&cat.content_hash],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated)
 }

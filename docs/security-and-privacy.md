@@ -6,9 +6,12 @@
 
 ## 一、核心安全承诺（编译期与架构硬约束）
 
-1. **零外网业务请求与零遥测**：
-   - TokenPulse 的完整 Rust 依赖树（`Cargo.lock`）中**不包含任何 HTTP/HTTPS/WebSocket 客户端、异步网络运行时或遥测库**。
-   - 不内置崩溃自动上报、广告、静默后台自动更新或第三方中转代理。
+1. **零遥测、零上传、最小只读联网边界**：
+   - TokenPulse 的完整 Rust 依赖树（`Cargo.lock`）中**不包含任何第三方 HTTP/HTTPS/WebSocket 客户端、异步网络运行时或遥测库**。
+   - 仅在桌面主实例**启动时**通过 Windows 原生 `WinHTTP` 发起两类严格白名单的空请求体只读 HTTPS GET（运行期间绝不轮询或反复请求，绝不附带设备 ID、模型列表、用量、日志、Cookie 或凭据）：
+     - **公开 API 价格拉取**：向 `https://openrouter.ai/api/v1/models`（禁跳转）拉取最新公开模型费率并缓存至 `%LOCALAPPDATA%\TokenPulse\pricing_cache.json`（12 小时有效；离线直接回退缓存与内置费率）。
+     - **GitHub 版本自动检查与更新**（可在设置中关闭）：仅当开启「启动时自动检查并更新」时，向 `https://api.github.com/repos/noice4seasons/TokenPulse/releases/latest` 检查稳定版 Release；有新版本时仅从 `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com` 下载便携 ZIP 及 `.sha256`，经 SHA-256 哈希、根目录单文件提取与 PE32+/AMD64 头校验后再安全替换重启。
+   - 不内置崩溃自动上报、广告或第三方中转代理。
 2. **绝不接触任何账号凭据**：
    - 严禁读取、`stat`、监听、散列、修改或备份 `%CODEX_HOME%\auth.json`、Google OAuth Token、浏览器 Cookie 或其他凭据文件。
    - 路径校验层与 `ReadDirectoryChangesW` 文件监听层均对 `auth.json`、`state.vscdb`、`hub_*.json` 等凭据/状态文件名实施硬拒绝。

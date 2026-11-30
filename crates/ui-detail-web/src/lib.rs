@@ -204,9 +204,14 @@ mod tests {
             ("toggle_overlay", HostCommand::ToggleOverlay),
             ("pick_sync_folder", HostCommand::PickSyncFolder),
             ("sync_now", HostCommand::SyncNow),
+            ("open_repository", HostCommand::OpenRepository),
         ] {
             assert_eq!(check(&message(name, Value::Null)), Ok(cmd));
         }
+        assert_eq!(
+            check(&message("open_repository", json!("https://evil.com"))),
+            Err(SecurityRejectReason::InvalidPayload)
+        );
         for provider in ["all", "codex", "antigravity"] {
             for range in ["today", "7d", "30d"] {
                 assert_eq!(

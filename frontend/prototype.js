@@ -59,7 +59,6 @@ const I18N = {
     seriesOutput: '输出',
     seriesReason: '推理子集',
     quotasTitle: '平台额度与 Credits 状态',
-    accountUnconfirmed: '最近会话观测（账号未确认）',
     agOfflineNotice: 'Antigravity 离线日志已启用（零凭据/零正文）；在线额度组 RPC 因自签证书已按安全红线保持关闭。',
     awaitingReset: '已到预计重置时间，等待新活动（绝不自动补满 100%）',
     planRestrictedPrefix: '当前套餐无权限：',
@@ -149,7 +148,6 @@ const I18N = {
     seriesOutput: 'Output',
     seriesReason: 'Reasoning',
     quotasTitle: 'Quotas & Credits Status',
-    accountUnconfirmed: 'Recent local session (account unconfirmed)',
     agOfflineNotice: 'Antigravity offline transcript metrics active (zero credentials/body). Local RPC stays disabled due to self-signed cert policy.',
     awaitingReset: 'Reset window reached — awaiting new activity (never auto-filled to 100%)',
     planRestrictedPrefix: 'Plan restricted: ',
@@ -773,7 +771,7 @@ function renderQuotasPanel(scene) {
   const planTag = scene.credits.planType
     ? `plan: ${scene.credits.planType}${scene.credits.serviceTier ? ` · tier: ${scene.credits.serviceTier}` : ''}`
     : t('noData');
-  cMeta.append(el('span', 'mono', planTag), el('span', '', t('accountUnconfirmed')));
+  cMeta.append(el('span', 'mono', planTag));
   cred.append(cTop, cMeta);
   stack.appendChild(cred);
 
@@ -951,7 +949,7 @@ function quotaLabel(q) {
 
 function creditStateText(raw) {
   if (state.lang === 'zh') {
-    if (raw === 'None (Included Plan)') return '无（订阅包含）';
+    if (raw === 'None (Included Plan)') return '无';
     if (raw === 'Unknown') return '未知';
     if (raw.startsWith('Limited · ')) return raw.replace('Limited · ', '有限余额 · ');
   }

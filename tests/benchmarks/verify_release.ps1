@@ -8,6 +8,9 @@ Push-Location $repoRoot
 try {
     Write-Output "=== [1/5] Cargo Workspace Tests ==="
     cargo test --workspace
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "cargo test --workspace failed with exit code $LASTEXITCODE"
+    }
 
     Write-Output "`n=== [2/5] Zero-Network Crate Audit (Cargo.lock) ==="
     $forbiddenCrates = 'name = "(reqwest|hyper|ureq|surf|curl|tokio|rustls|native-tls|openssl|tungstenite|surf|awc|isahc)"'
@@ -20,8 +23,9 @@ try {
     Write-Output "`n=== [3/5] Release Binary Size & Static String Sentinel ==="
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
     $exePath = Join-Path $targetDir "release\tokenpulse.exe"
-    if (-not (Test-Path $exePath)) {
-        cargo build --release -p tokenpulse
+    cargo build --release -p tokenpulse
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "cargo build --release failed with exit code $LASTEXITCODE"
     }
     $exe = Get-Item $exePath
     $sizeMb = [math]::Round($exe.Length / 1MB, 2)

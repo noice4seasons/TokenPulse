@@ -4,8 +4,11 @@ mod config_store;
 mod desktop;
 mod export_dialog;
 mod folder_sync;
+mod net;
 mod pipeline;
+mod pricing_sync;
 mod single_instance;
+mod updater;
 
 use std::{
     env, fs, io,
@@ -29,6 +32,15 @@ fn run() -> Result<bool, String> {
     let raw_args: Vec<_> = env::args_os().skip(1).collect();
     if raw_args.is_empty() {
         desktop::run_desktop()?;
+        return Ok(true);
+    }
+    if raw_args.len() == 3 && raw_args[0].to_str() == Some("--apply-update") {
+        let old_pid = raw_args[1]
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(USAGE)?;
+        let target_exe = PathBuf::from(&raw_args[2]);
+        updater::run_apply_update_helper(old_pid, &target_exe)?;
         return Ok(true);
     }
     let mut args = raw_args.into_iter();

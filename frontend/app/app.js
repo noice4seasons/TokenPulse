@@ -19,7 +19,6 @@
       kpiReqs: '有效执行与覆盖度',
       latestTurn: '最近一轮',
       cumulative: '累计均值',
-      notActualBill: '非订阅实付',
       pricedCoverage: '已定价覆盖率',
       trendTitle: '日 Token 消耗趋势',
       heatmapTitle: '近 30 天活跃热力图',
@@ -29,7 +28,6 @@
       seriesInput: '普通输入',
       seriesOutput: '输出',
       quotasTitle: '平台额度与 Credits 状态',
-      accountUnconfirmed: '最近会话观测（账号未确认）',
       awaitingReset: '已到预计重置时间，等待新活动',
       planRestrictedPrefix: '当前套餐无权限：',
       noData: '暂无数据',
@@ -103,6 +101,9 @@
       cfgGroupIdHint: '多台电脑保持一致即可自动配对（仅字母、数字、-、_）',
       cfgSyncCredits: '同步 Credits 余额与套餐',
       syncPrivacyNote: '仅同步脱敏汇总与额度，绝不含对话文本',
+      updateSectionTitle: '自动更新与仓库',
+      cfgAutoUpdate: '启动时自动检查并更新',
+      btnOpenRepo: 'GitHub 仓库',
       filterDevicePrefix: '仅看设备：',
       justNow: '刚刚',
       minsAgo: '分钟前',
@@ -124,7 +125,6 @@
       kpiReqs: 'Requests & Coverage',
       latestTurn: 'Latest Turn',
       cumulative: 'Cumulative',
-      notActualBill: 'Not subscription bill',
       pricedCoverage: 'Priced coverage',
       trendTitle: 'Daily Token Trend',
       heatmapTitle: '30-Day Activity Heatmap',
@@ -134,7 +134,6 @@
       seriesInput: 'Uncached In',
       seriesOutput: 'Output',
       quotasTitle: 'Quotas & Credits Status',
-      accountUnconfirmed: 'Recent local session (account unconfirmed)',
       awaitingReset: 'Reset time reached — awaiting new activity',
       planRestrictedPrefix: 'Plan restricted: ',
       noData: 'No Data',
@@ -208,6 +207,9 @@
       cfgGroupIdHint: 'Use the same ID on all PCs to pair (ASCII letters, digits, -, _)',
       cfgSyncCredits: 'Sync Credits balance & plan',
       syncPrivacyNote: 'Aggregates & quotas only — no prompts or logs',
+      updateSectionTitle: 'Auto Update & Repository',
+      cfgAutoUpdate: 'Check & update automatically on startup',
+      btnOpenRepo: 'GitHub Repo',
       filterDevicePrefix: 'Device: ',
       justNow: 'Just now',
       minsAgo: 'm ago',
@@ -229,6 +231,7 @@
       always_on_top: true,
       click_through: false,
       start_on_login: false,
+      auto_update: true,
       low_quota_threshold_pct: 10,
       cooldown_minutes: 60,
       codex: { enabled: true },
@@ -401,7 +404,7 @@
 
   function formatCreditState(state) {
     if (state === 'Unknown') return t('noData');
-    if (state === 'None') return uiState.config.language === 'EnUs' ? 'None' : '无（订阅包含）';
+    if (state === 'None') return uiState.config.language === 'EnUs' ? 'None' : '无';
     if (state === 'Unlimited') return uiState.config.language === 'EnUs' ? 'Unlimited' : '无限额';
     if (state && typeof state === 'object' && 'Limited' in state) {
       const bal = state.Limited?.balance_text;
@@ -553,10 +556,7 @@
         const planParts = [];
         if (p.credits.plan_type) planParts.push(`plan: ${p.credits.plan_type}`);
         if (p.credits.service_tier) planParts.push(`tier: ${p.credits.service_tier}`);
-        cMeta.append(
-          el('span', 'mono', planParts.join(' · ') || t('noData')),
-          el('span', '', p.credits.account_confirmed ? '' : t('accountUnconfirmed')),
-        );
+        cMeta.append(el('span', 'mono', planParts.join(' · ') || t('noData')));
         cred.append(cTop, cMeta);
         stack.appendChild(cred);
       }
@@ -800,6 +800,7 @@
     }
     document.getElementById('cfg-sync-credits').checked = fsCfg.sync_credits !== false;
     document.getElementById('btn-sync-now-drawer').disabled = !(fsCfg.enabled && fsCfg.sync_dir);
+    document.getElementById('cfg-auto-update').checked = uiState.config.auto_update !== false;
 
     const snap = uiState.snapshot;
     if (!snap) return;
@@ -893,6 +894,7 @@
     document.getElementById('btn-sync-now').addEventListener('click', () => postToHost('sync_now'));
     document.getElementById('btn-sync-now-drawer').addEventListener('click', () => postToHost('sync_now'));
     document.getElementById('btn-pick-sync-dir').addEventListener('click', () => postToHost('pick_sync_folder'));
+    document.getElementById('btn-open-repo').addEventListener('click', () => postToHost('open_repository'));
 
     document.getElementById('btn-refresh').addEventListener('click', () => postToHost('refresh'));
     document.getElementById('btn-export-json').addEventListener('click', () => postToHost('export_json'));
@@ -964,6 +966,10 @@
     });
     document.getElementById('cfg-sync-credits').addEventListener('change', e => {
       uiState.config.folder_sync = { ...(uiState.config.folder_sync || {}), sync_credits: e.target.checked };
+      pushConfigUpdate();
+    });
+    document.getElementById('cfg-auto-update').addEventListener('change', e => {
+      uiState.config.auto_update = e.target.checked;
       pushConfigUpdate();
     });
     const commitSyncText = () => {
