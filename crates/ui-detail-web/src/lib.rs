@@ -185,6 +185,10 @@ mod tests {
                 r#"{"protocol_version":1,"command":"update_config","payload":{"overlay_opacity_pct":-1}}"#,
                 InvalidPayload,
             ),
+            (
+                r#"{"protocol_version":1,"command":"update_config","payload":{"taskbar_position":"Center"}}"#,
+                InvalidPayload,
+            ),
         ] {
             assert_eq!(check(raw), Err(reason), "{raw}");
         }
@@ -233,12 +237,16 @@ mod tests {
     fn configuration_is_sanitized_by_the_domain() {
         let raw = message(
             "update_config",
-            json!({"overlay_opacity_pct":1, "low_quota_threshold_pct":101,
+            json!({"taskbar_position":"Left", "overlay_opacity_pct":1, "low_quota_threshold_pct":101,
             "antigravity":{"enabled":true,"poll_interval_secs":5}, "cooldown_minutes":2000}),
         );
         let HostCommand::UpdateConfig(config) = check(&raw).unwrap() else {
             panic!("expected config");
         };
+        assert_eq!(
+            config.taskbar_position,
+            tokenpulse_core_domain::config::TaskbarPosition::Left
+        );
         assert_eq!(
             (
                 config.overlay_opacity_pct,

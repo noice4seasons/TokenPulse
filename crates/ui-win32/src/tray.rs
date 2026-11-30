@@ -1,4 +1,4 @@
-use crate::{localized, DisplayPlacement, Language};
+use crate::{localized, DisplayPlacement, Language, TaskbarPosition};
 use std::{mem::size_of, ptr::null_mut};
 use tokenpulse_core_domain::{
     models::ProviderId,
@@ -25,6 +25,7 @@ pub enum TrayCommand {
     OpenDetail,
     ToggleOverlay,
     SetPlacement(DisplayPlacement),
+    SetTaskbarPosition(TaskbarPosition),
     ToggleOverlayMode,
     ToggleClickThrough,
     RefreshNow,
@@ -38,6 +39,7 @@ pub enum TrayCommand {
 pub struct TrayMenuState {
     pub overlay_visible: bool,
     pub placement: DisplayPlacement,
+    pub taskbar_position: TaskbarPosition,
     pub click_through: bool,
     pub paused: bool,
     pub autostart: bool,
@@ -369,10 +371,16 @@ impl TrayHost {
                 ),
                 Item::Sep,
                 Item::Cmd(
-                    SetPlacement(Taskbar),
-                    "任务栏模式（贴靠任务栏）",
-                    "Taskbar dock mode",
-                    flags.placement == Taskbar,
+                    SetTaskbarPosition(TaskbarPosition::Left),
+                    "任务栏模式 · 左侧",
+                    "Taskbar dock · Left",
+                    flags.placement == Taskbar && flags.taskbar_position == TaskbarPosition::Left,
+                ),
+                Item::Cmd(
+                    SetTaskbarPosition(TaskbarPosition::Right),
+                    "任务栏模式 · 右侧",
+                    "Taskbar dock · Right",
+                    flags.placement == Taskbar && flags.taskbar_position == TaskbarPosition::Right,
                 ),
                 Item::Cmd(
                     SetPlacement(DesktopWidget),

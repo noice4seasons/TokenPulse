@@ -346,15 +346,6 @@ html, body {
 .ov-val { font-weight: 600; color: var(--text-primary); }
 .quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--text-muted); }
 
-.honest-note {
-  font-size: 11px;
-  color: var(--text-secondary);
-  background: var(--bg-elevated);
-  border: 1px dashed var(--border-strong);
-  border-radius: 8px;
-  padding: 8px 10px;
-}
-
 .table-wrap { overflow-x: auto; }
 table.model-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 table.model-table th {
@@ -375,19 +366,6 @@ table.model-table tr:last-child td { border-bottom: none; }
 .mini-meter-bar { width: 52px; height: 5px; border-radius: var(--r-pill); background: var(--track); overflow: hidden; }
 .mini-meter-fill { height: 100%; border-radius: var(--r-pill); background: var(--ok); }
 .empty-state { padding: 24px 16px; text-align: center; color: var(--text-secondary); }
-
-.footer-legal {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 10px 20px;
-  background: var(--bg-surface);
-  border-top: 1px solid var(--border-subtle);
-  font-size: 11px;
-  color: var(--text-muted);
-}
 
 /* Settings Drawer */
 .drawer-backdrop {

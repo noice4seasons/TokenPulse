@@ -43,6 +43,7 @@ pub struct PersistedState {
     pub overlay_visible: bool,
     pub overlay_compact: bool,
     pub overlay_pos: Option<(i32, i32)>,
+    pub taskbar_offset_x: Option<i32>,
     pub config_schema_version: u32,
 }
 
@@ -53,6 +54,7 @@ impl Default for PersistedState {
             overlay_visible: true,
             overlay_compact: true,
             overlay_pos: None,
+            taskbar_offset_x: None,
             config_schema_version: CURRENT_CONFIG_SCHEMA,
         }
     }

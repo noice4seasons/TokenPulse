@@ -14,7 +14,6 @@
           <img src="./logo.svg" alt="TokenPulse">
           <span>TokenPulse</span>
         </div>
-        <span id="privacy-badge" class="badge badge-ok" data-i18n="privacyOffline"></span>
         <span id="status-toast" class="status-toast" aria-live="polite"></span>
       </div>
 
@@ -81,10 +80,6 @@
             <span id="kpi-coverage-badge" class="badge badge-neutral">—</span>
           </div>
           <div id="kpi-reqs-val" class="kpi-value tnum">—</div>
-          <div class="kpi-sub">
-            <span class="badge badge-codex" data-i18n="codexOnlineTag"></span>
-            <span class="badge badge-ag" data-i18n="agOnlineTag"></span>
-          </div>
         </article>
       </section>
 
@@ -152,11 +147,6 @@
         </div>
       </section>
     </main>
-
-    <footer class="footer-legal">
-      <span data-i18n="footerLeft"></span>
-      <span data-i18n="footerRight"></span>
-    </footer>
   </div>
 
   <!-- Settings Drawer (Native-synced Config) -->
@@ -187,6 +177,13 @@
             <button class="seg-btn" data-cfg-placement="Taskbar" data-i18n="placeTaskbar"></button>
             <button class="seg-btn" data-cfg-placement="DesktopWidget" data-i18n="placeDesktop"></button>
             <button class="seg-btn" data-cfg-placement="Floating" data-i18n="placeFloating"></button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span data-i18n="taskbarPosLabel"></span>
+          <div class="ctrl-group">
+            <button class="seg-btn" data-cfg-taskbar-pos="Left" data-i18n="taskbarLeft"></button>
+            <button class="seg-btn" data-cfg-taskbar-pos="Right" data-i18n="taskbarRight"></button>
           </div>
         </div>
         <div class="setting-row">
@@ -223,7 +220,6 @@
             <span id="cfg-threshold-val" class="mono">10%</span>
           </div>
         </div>
-        <div class="honest-note" data-i18n="privacyBoundaryNote"></div>
       </div>
     </aside>
   </div>

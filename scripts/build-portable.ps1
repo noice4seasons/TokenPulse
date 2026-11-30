@@ -9,7 +9,8 @@ try {
     Write-Output "[1/4] Building Release tokenpulse.exe..."
     cargo build --release -p tokenpulse
 
-    $exePath = Join-Path $repoRoot "target\release\tokenpulse.exe"
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
+    $exePath = Join-Path $targetDir "release\tokenpulse.exe"
     $distRoot = Join-Path $repoRoot "dist"
     $stageDir = Join-Path $distRoot "TokenPulse-win11-x64-portable"
     $zipPath = Join-Path $distRoot "TokenPulse-win11-x64-portable.zip"

@@ -16,6 +16,12 @@ pub enum DisplayPlacement {
     DesktopWidget,
     Floating,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TaskbarPosition {
+    Left,
+    #[default]
+    Right,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodexConfig {
@@ -33,6 +39,7 @@ pub struct AppConfig {
     pub theme: Theme,
     pub language: Language,
     pub display_placement: DisplayPlacement,
+    pub taskbar_position: TaskbarPosition,
     pub overlay_opacity_pct: u32,
     pub always_on_top: bool,
     pub click_through: bool,
@@ -48,6 +55,7 @@ impl Default for AppConfig {
             theme: Theme::Dark,
             language: Language::ZhCn,
             display_placement: DisplayPlacement::Taskbar,
+            taskbar_position: TaskbarPosition::Right,
             overlay_opacity_pct: 90,
             always_on_top: true,
             click_through: false,

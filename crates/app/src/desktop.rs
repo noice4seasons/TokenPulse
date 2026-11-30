@@ -40,8 +40,8 @@ use tokenpulse_ui_detail_web::{DetailHostError, DetailWindowHost, HostCommand};
 use tokenpulse_ui_win32::{
     self as native, format_reset_duration, is_pro_plan, OverlayMode, OverlayWindow,
     PowerSessionEvent, TrayCommand, TrayHost, TrayIconState, TrayMenuState,
-    OVERLAY_ACTION_CONTEXT_MENU, OVERLAY_ACTION_MODE_TOGGLED, OVERLAY_ACTION_OPEN_DETAIL,
-    TRAY_MESSAGE,
+    OVERLAY_ACTION_CONTEXT_MENU, OVERLAY_ACTION_MODE_TOGGLED, OVERLAY_ACTION_MOVED,
+    OVERLAY_ACTION_OPEN_DETAIL, TRAY_MESSAGE,
 };
 use windows::{
     core::{w, Error, HSTRING},
@@ -705,7 +705,9 @@ impl Desktop {
     fn setup_overlay(&mut self) -> AppResult<()> {
         if !self.state.overlay_visible {
             if let Some(o) = &self.overlay {
-                if self.state.config.display_placement != DisplayPlacement::Taskbar {
+                if self.state.config.display_placement == DisplayPlacement::Taskbar {
+                    self.state.taskbar_offset_x = o.taskbar_offset_x();
+                } else {
                     self.state.overlay_pos = Some(o.position().map_err(err)?);
                 }
             }
@@ -727,6 +729,8 @@ impl Desktop {
         o.set_topmost(config.always_on_top).map_err(err)?;
         o.set_click_through(config.click_through).map_err(err)?;
         o.set_opacity(config.overlay_opacity_pct).map_err(err)?;
+        o.set_taskbar_anchor(config.taskbar_position, self.state.taskbar_offset_x)
+            .map_err(err)?;
         o.set_placement(config.display_placement).map_err(err)?;
         self.paint_overlay()?;
         if fresh {
@@ -845,7 +849,9 @@ impl Desktop {
             return Ok(());
         }
         if let Some(o) = &self.overlay {
-            if self.state.config.display_placement != DisplayPlacement::Taskbar {
+            if self.state.config.display_placement == DisplayPlacement::Taskbar {
+                self.state.taskbar_offset_x = o.taskbar_offset_x();
+            } else {
                 self.state.overlay_pos = Some(o.position().map_err(err)?);
             }
         }
@@ -1003,6 +1009,12 @@ impl Desktop {
                     next.overlay_compact = false;
                 }
             }
+            TrayCommand::SetTaskbarPosition(position) => {
+                next.config.display_placement = DisplayPlacement::Taskbar;
+                next.config.taskbar_position = position;
+                next.taskbar_offset_x = None;
+                next.overlay_visible = true;
+            }
             TrayCommand::ToggleOverlayMode => next.overlay_compact = !next.overlay_compact,
             TrayCommand::ToggleClickThrough => {
                 next.config.click_through = !next.config.click_through
@@ -1030,6 +1042,7 @@ impl Desktop {
         TrayMenuState {
             overlay_visible: self.state.overlay_visible,
             placement: self.state.config.display_placement,
+            taskbar_position: self.state.config.taskbar_position,
             click_through: self.state.config.click_through,
             paused: self.paused,
             autostart: self.state.config.start_on_login,
@@ -1087,6 +1100,9 @@ impl Desktop {
                 self.state.overlay_compact = !self.state.overlay_compact;
                 self.persist()?;
             }
+            OVERLAY_ACTION_MOVED => {
+                self.persist()?;
+            }
             _ => {}
         }
         Ok(true)
@@ -1113,7 +1129,12 @@ impl Desktop {
                 let mut next = self.state.clone();
                 let placement_changed =
                     config.display_placement != next.config.display_placement;
+                let taskbar_position_changed =
+                    config.taskbar_position != next.config.taskbar_position;
                 next.config = config;
+                if taskbar_position_changed {
+                    next.taskbar_offset_x = None;
+                }
                 if placement_changed {
                     next.overlay_visible = true;
                     if next.config.display_placement == DisplayPlacement::DesktopWidget {

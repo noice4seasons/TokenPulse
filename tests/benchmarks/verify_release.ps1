@@ -18,7 +18,8 @@ try {
     Write-Output "PASS: 0 network crates in Cargo.lock"
 
     Write-Output "`n=== [3/5] Release Binary Size & Static String Sentinel ==="
-    $exePath = Join-Path $repoRoot "target\release\tokenpulse.exe"
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
+    $exePath = Join-Path $targetDir "release\tokenpulse.exe"
     if (-not (Test-Path $exePath)) {
         cargo build --release -p tokenpulse
     }

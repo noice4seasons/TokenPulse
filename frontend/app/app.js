@@ -5,7 +5,6 @@
 
   const I18N = {
     ZhCn: {
-      privacyOffline: '纯离线只读 · 零外网 · 零凭据',
       filterAll: '全部平台',
       rangeToday: '今日',
       range7d: '近 7 天',
@@ -23,7 +22,7 @@
       notActualBill: '非订阅实付',
       pricedCoverage: '已定价覆盖率',
       trendTitle: '日 Token 消耗趋势',
-      heatmapTitle: '近 30 天活跃热力图（5 档）',
+      heatmapTitle: '近 30 天活跃热力图',
       less: '低',
       more: '高',
       seriesCache: '缓存读取',
@@ -31,9 +30,7 @@
       seriesOutput: '输出',
       quotasTitle: '平台额度与 Credits 状态',
       accountUnconfirmed: '最近会话观测（账号未确认）',
-      agOfflineNotice: 'Antigravity 纯离线日志统计已就绪（只统计本地 Token，零凭据/零正文；本地日志不含官方剩余额度百分比）。',
-      agDisabledNotice: 'Antigravity 离线日志采集已关闭，可在右上角「设置」中开启。',
-      awaitingReset: '已到预计重置时间，等待新活动（绝不自动补满 100%）',
+      awaitingReset: '已到预计重置时间，等待新活动',
       planRestrictedPrefix: '当前套餐无权限：',
       noData: '暂无数据',
       creditsLabel: 'Credits / 套餐',
@@ -53,8 +50,6 @@
       coveragePartial: '覆盖不足',
       coverageUnknown: '等待扫描',
       emptyModels: '当前筛选范围暂无记录。',
-      footerLeft: 'TokenPulse · 独立非官方开源实现，与 OpenAI、Google 无关联',
-      footerRight: '只读本地日志 · 严禁触碰 auth.json 与对话正文 · 零额外模型 Token',
       settingsTitle: '偏好设置',
       themeLabel: '界面主题',
       themeDark: '黑曜石',
@@ -64,24 +59,23 @@
       placeTaskbar: '任务栏',
       placeDesktop: '桌面组件',
       placeFloating: '悬浮窗',
+      taskbarPosLabel: '任务栏位置',
+      taskbarLeft: '左侧',
+      taskbarRight: '右侧',
       opacityLabel: '不透明度',
-      cfgCodexEnabled: '监控 Codex 离线日志',
-      cfgAgEnabled: '监控 Antigravity 离线日志',
+      cfgCodexEnabled: '监控 Codex',
+      cfgAgEnabled: '监控 Antigravity',
       cfgAlwaysOnTop: '悬浮窗始终置顶',
-      cfgClickThrough: '悬浮窗点击穿透（仅悬浮窗生效）',
+      cfgClickThrough: '悬浮窗点击穿透',
       cfgStartOnLogin: 'Windows 开机自启动',
       cfgLowThreshold: '低额度告警阈值',
-      privacyBoundaryNote: '安全边界：本应用零外网请求、零遥测，不读取 auth.json 或对话正文；所有导出均由原生侧脱敏写盘。',
       remaining: '剩余',
       used: '已用',
       resetsIn: '重置倒计时',
       observedAt: '观测于',
-      codexOnlineTag: '纯离线 JSONL',
-      agOnlineTag: '纯离线 Transcript',
       updatedPrefix: '更新于 ',
     },
     EnUs: {
-      privacyOffline: '100% Local Read-Only · Zero Network',
       filterAll: 'All Providers',
       rangeToday: 'Today',
       range7d: 'Last 7d',
@@ -99,7 +93,7 @@
       notActualBill: 'Not subscription bill',
       pricedCoverage: 'Priced coverage',
       trendTitle: 'Daily Token Trend',
-      heatmapTitle: '30-Day Activity Heatmap (5 Tiers)',
+      heatmapTitle: '30-Day Activity Heatmap',
       less: 'Less',
       more: 'More',
       seriesCache: 'Cache Read',
@@ -107,9 +101,7 @@
       seriesOutput: 'Output',
       quotasTitle: 'Quotas & Credits Status',
       accountUnconfirmed: 'Recent local session (account unconfirmed)',
-      agOfflineNotice: 'Antigravity offline transcript tracking is active (tokens only, zero credentials/body; local logs do not include official quota %).',
-      agDisabledNotice: 'Antigravity offline tracking is disabled. Enable it in Settings.',
-      awaitingReset: 'Reset time reached — awaiting new activity (never auto-filled to 100%)',
+      awaitingReset: 'Reset time reached — awaiting new activity',
       planRestrictedPrefix: 'Plan restricted: ',
       noData: 'No Data',
       creditsLabel: 'Credits / Plan',
@@ -129,8 +121,6 @@
       coveragePartial: 'Partial',
       coverageUnknown: 'Pending',
       emptyModels: 'No records in the selected window.',
-      footerLeft: 'TokenPulse · Independent unofficial open-source project; not affiliated with OpenAI or Google',
-      footerRight: 'Read-only local logs · Never reads auth.json or prompt bodies · 0 extra model tokens',
       settingsTitle: 'Preferences',
       themeLabel: 'Theme',
       themeDark: 'Obsidian',
@@ -140,20 +130,20 @@
       placeTaskbar: 'Taskbar',
       placeDesktop: 'Desktop',
       placeFloating: 'Floating',
+      taskbarPosLabel: 'Taskbar Position',
+      taskbarLeft: 'Left',
+      taskbarRight: 'Right',
       opacityLabel: 'Opacity',
-      cfgCodexEnabled: 'Track Codex offline logs',
-      cfgAgEnabled: 'Track Antigravity offline logs',
+      cfgCodexEnabled: 'Track Codex',
+      cfgAgEnabled: 'Track Antigravity',
       cfgAlwaysOnTop: 'Always on top (floating)',
-      cfgClickThrough: 'Click-through (floating only)',
+      cfgClickThrough: 'Click-through (floating)',
       cfgStartOnLogin: 'Start on Windows login',
       cfgLowThreshold: 'Low-quota alert threshold',
-      privacyBoundaryNote: 'Security boundary: zero outbound network, zero telemetry, never reads auth.json or prompt bodies. Exports stay in native Rust.',
       remaining: 'left',
       used: 'used',
       resetsIn: 'Resets in',
       observedAt: 'Observed',
-      codexOnlineTag: 'Offline JSONL',
-      agOnlineTag: 'Offline Transcript',
       updatedPrefix: 'Updated ',
     },
   };
@@ -165,6 +155,7 @@
       theme: 'Dark',
       language: 'ZhCn',
       display_placement: 'Taskbar',
+      taskbar_position: 'Right',
       overlay_opacity_pct: 90,
       always_on_top: true,
       click_through: false,
@@ -472,7 +463,6 @@
     if (!renderedAny) {
       stack.appendChild(el('div', 'empty-state', t('noData')));
     }
-    stack.appendChild(el('div', 'honest-note', uiState.config.antigravity?.enabled ? t('agOfflineNotice') : t('agDisabledNotice')));
   }
 
   function renderModels(models) {
@@ -541,6 +531,7 @@
     document.querySelectorAll('[data-cfg-theme]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-theme') === uiState.config.theme));
     document.querySelectorAll('[data-cfg-lang]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-lang') === uiState.config.language));
     document.querySelectorAll('[data-cfg-placement]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-placement') === (uiState.config.display_placement || 'Taskbar')));
+    document.querySelectorAll('[data-cfg-taskbar-pos]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-taskbar-pos') === (uiState.config.taskbar_position || 'Right')));
 
     document.getElementById('cfg-opacity').value = String(uiState.config.overlay_opacity_pct);
     document.getElementById('cfg-opacity-val').textContent = `${uiState.config.overlay_opacity_pct}%`;
@@ -659,6 +650,12 @@
     document.querySelectorAll('[data-cfg-placement]').forEach(btn => {
       btn.addEventListener('click', () => {
         uiState.config.display_placement = btn.getAttribute('data-cfg-placement');
+        pushConfigUpdate();
+      });
+    });
+    document.querySelectorAll('[data-cfg-taskbar-pos]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        uiState.config.taskbar_position = btn.getAttribute('data-cfg-taskbar-pos');
         pushConfigUpdate();
       });
     });

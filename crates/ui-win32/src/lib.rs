@@ -7,7 +7,7 @@ pub use autostart::*;
 pub use overlay::*;
 pub use power::*;
 pub use tokenpulse_core_domain::{
-    config::{DisplayPlacement, Language, Theme},
+    config::{DisplayPlacement, Language, TaskbarPosition, Theme},
     dto::OverlaySnapshotDto,
 };
 pub use tokens::*;

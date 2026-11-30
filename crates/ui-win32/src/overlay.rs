@@ -1,6 +1,6 @@
 use crate::{
     clamp_to_visible_monitors, localized, snap_to_work_area, DisplayPlacement, Language,
-    OverlayGeometry, OverlayMode, OverlaySnapshotDto, Rgba, Theme, ThemePalette,
+    OverlayGeometry, OverlayMode, OverlaySnapshotDto, Rgba, TaskbarPosition, Theme, ThemePalette,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -38,6 +38,7 @@ use windows::{
 pub const OVERLAY_ACTION_OPEN_DETAIL: usize = 1;
 pub const OVERLAY_ACTION_CONTEXT_MENU: usize = 2;
 pub const OVERLAY_ACTION_MODE_TOGGLED: usize = 3;
+pub const OVERLAY_ACTION_MOVED: usize = 4;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -256,6 +257,7 @@ impl Frame {
 #[derive(Clone)]
 struct Model {
     placement: DisplayPlacement,
+    taskbar_position: TaskbarPosition,
     mode: OverlayMode,
     theme: Theme,
     lang: Language,
@@ -267,6 +269,7 @@ impl Default for Model {
     fn default() -> Self {
         Self {
             placement: DisplayPlacement::Floating,
+            taskbar_position: TaskbarPosition::Right,
             mode: OverlayMode::CompactCapsule,
             theme: Theme::Dark,
             lang: Language::ZhCn,
@@ -948,7 +951,7 @@ impl Renderer {
                 palette.text_secondary,
             );
             panel.text(
-                &format!("Antigravity · {}", local("离线 Token", "Offline tokens")),
+                &format!("Antigravity · {}", local("今日 Token", "Today's tokens")),
                 rect(16., y_base + 58., 220., y_base + 81.),
                 1,
                 palette.accent_ag,
@@ -1096,6 +1099,32 @@ fn save_position(x: i32, y: i32) -> Result<()> {
     }
 }
 
+fn compute_taskbar_x(
+    tb_left: i32,
+    tb_right: i32,
+    tray_left: Option<i32>,
+    width: i32,
+    gap: i32,
+    pad: i32,
+    position: TaskbarPosition,
+    offset_x: Option<i32>,
+) -> (i32, i32, i32) {
+    let right_bound = match tray_left {
+        Some(tr_left) if tr_left > tb_left + width + gap => tr_left - width - gap,
+        _ => tb_right - width - gap,
+    };
+    let min_x = tb_left + pad;
+    let max_x = right_bound.max(min_x);
+    let x = match offset_x {
+        Some(offset) => tb_left.saturating_add(offset).clamp(min_x, max_x),
+        None => match position {
+            TaskbarPosition::Left => min_x,
+            TaskbarPosition::Right => max_x,
+        },
+    };
+    (x, min_x, max_x)
+}
+
 #[derive(Default)]
 struct Graphics {
     renderer: Option<Renderer>,
@@ -1198,16 +1227,17 @@ impl Shared {
         let (_, tb, tray, shown) = taskbar_geometry()?;
         let gap = self.px(8);
         let pad = self.px(6);
-        let right_bound = match tray {
-            Some(tr) if tr.left > tb.left + width + gap => tr.left - width - gap,
-            _ => tb.right - width - gap,
-        };
-        let min_x = tb.left + pad;
-        let max_x = right_bound.max(min_x);
-        let x = match self.taskbar_offset_x.get() {
-            Some(offset) => tb.left.saturating_add(offset).clamp(min_x, max_x),
-            None => max_x,
-        };
+        let position = self.model.borrow().taskbar_position;
+        let (x, _, _) = compute_taskbar_x(
+            tb.left,
+            tb.right,
+            tray.map(|tr| tr.left),
+            width,
+            gap,
+            pad,
+            position,
+            self.taskbar_offset_x.get(),
+        );
         let y = tb.top + ((tb.bottom - tb.top) - height) / 2;
         Some((x, y, shown))
     }
@@ -1481,7 +1511,10 @@ impl Shared {
         self.layout(area.left, area.top)
     }
     fn snap(&self) -> Result<()> {
-        let placement = self.model.borrow().placement;
+        let (placement, position) = {
+            let model = self.model.borrow();
+            (model.placement, model.taskbar_position)
+        };
         let area = window_rect(self.hwnd)?;
         if placement == DisplayPlacement::Taskbar {
             if let Some((_, tb, tray, _)) = taskbar_geometry() {
@@ -1489,19 +1522,30 @@ impl Shared {
                 let h = area.bottom - area.top;
                 let gap = self.px(8);
                 let pad = self.px(6);
-                let right_bound = match tray {
-                    Some(tr) if tr.left > tb.left + w + gap => tr.left - w - gap,
-                    _ => tb.right - w - gap,
+                let (_, min_x, max_x) = compute_taskbar_x(
+                    tb.left,
+                    tb.right,
+                    tray.map(|tr| tr.left),
+                    w,
+                    gap,
+                    pad,
+                    position,
+                    None,
+                );
+                let anchor_x = match position {
+                    TaskbarPosition::Left => min_x,
+                    TaskbarPosition::Right => max_x,
                 };
-                let min_x = tb.left + pad;
-                let max_x = right_bound.max(min_x);
-                let x = area.left.clamp(min_x, max_x);
+                let mut x = area.left.clamp(min_x, max_x);
                 let y = tb.top + ((tb.bottom - tb.top) - h) / 2;
-                self.taskbar_offset_x.set(if (max_x - x).abs() <= self.px(12) {
+                let snap_tol = self.px(12);
+                let next_offset = if (anchor_x - x).abs() <= snap_tol {
+                    x = anchor_x;
                     None
                 } else {
                     Some(x.saturating_sub(tb.left))
-                });
+                };
+                self.taskbar_offset_x.set(next_offset);
                 unsafe {
                     SetWindowPos(
                         self.hwnd,
@@ -1513,6 +1557,7 @@ impl Shared {
                         SWP_NOSIZE | SWP_NOACTIVATE,
                     )?;
                 }
+                self.post_action(OVERLAY_ACTION_MOVED);
             }
             return Ok(());
         }
@@ -1536,7 +1581,9 @@ impl Shared {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
         }
-        save_position(left, top)
+        save_position(left, top)?;
+        self.post_action(OVERLAY_ACTION_MOVED);
+        Ok(())
     }
     fn drag_move(&self) -> Result<()> {
         if let Some((start, area)) = self.drag.get() {
@@ -1794,6 +1841,28 @@ impl OverlayWindow {
         let area = window_rect(self.hwnd())?;
         Ok((area.left, area.top))
     }
+    pub fn taskbar_offset_x(&self) -> Option<i32> {
+        self.state.taskbar_offset_x.get()
+    }
+    pub fn set_taskbar_anchor(
+        &self,
+        position: TaskbarPosition,
+        offset_x: Option<i32>,
+    ) -> Result<()> {
+        let pos_changed = {
+            let mut model = self.state.model.borrow_mut();
+            let prev = model.taskbar_position;
+            model.taskbar_position = position;
+            prev != position
+        };
+        let offset_changed = self.state.taskbar_offset_x.replace(offset_x) != offset_x;
+        if (pos_changed || offset_changed)
+            && self.state.model.borrow().placement == DisplayPlacement::Taskbar
+        {
+            self.state.layout(0, 0)?;
+        }
+        Ok(())
+    }
     pub fn present_commit_count(&self) -> u64 {
         self.state.count.get()
     }
@@ -2047,6 +2116,48 @@ mod tests {
         assert_eq!(ratio(Some(f64::NAN)), "—");
         assert_eq!(format_reset_duration(3 * HOUR_MS + 15 * 60_000, Language::ZhCn), "3时15分");
         assert_eq!(format_reset_duration(2 * DAY_MS + 5 * HOUR_MS, Language::EnUs), "2d 5h");
+    }
+    #[test]
+    fn taskbar_position_left_right_and_offset_clamping() {
+        let (x_right, min_x, max_x) =
+            compute_taskbar_x(0, 1920, Some(1700), 200, 8, 6, TaskbarPosition::Right, None);
+        assert_eq!((min_x, max_x, x_right), (6, 1492, 1492));
+        let (x_left, _, _) =
+            compute_taskbar_x(0, 1920, Some(1700), 200, 8, 6, TaskbarPosition::Left, None);
+        assert_eq!(x_left, 6);
+        let (x_custom, _, _) = compute_taskbar_x(
+            0,
+            1920,
+            Some(1700),
+            200,
+            8,
+            6,
+            TaskbarPosition::Left,
+            Some(320),
+        );
+        assert_eq!(x_custom, 320);
+        let (x_clamped_low, _, _) = compute_taskbar_x(
+            100,
+            2020,
+            Some(1800),
+            200,
+            8,
+            6,
+            TaskbarPosition::Right,
+            Some(-50),
+        );
+        assert_eq!(x_clamped_low, 106);
+        let (x_clamped_high, _, _) = compute_taskbar_x(
+            100,
+            2020,
+            Some(1800),
+            200,
+            8,
+            6,
+            TaskbarPosition::Left,
+            Some(5000),
+        );
+        assert_eq!(x_clamped_high, 1592);
     }
     #[test]
     #[ignore = "requires a composited Windows desktop"]
