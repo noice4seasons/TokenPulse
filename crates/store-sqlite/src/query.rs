@@ -185,6 +185,7 @@ impl StoreHandle {
                             target_label: q.target_label,
                             period_kind: q.period_kind,
                             account_confirmed: q.account_confirmed,
+                            source_device_name: None,
                         })
                         .collect(),
                     credits: credit.map(|c| CreditCardDto {
@@ -209,6 +210,10 @@ impl StoreHandle {
                 last_30_days: range(30)?.aggregate,
                 model_distribution: today.models,
                 providers,
+                devices: Vec::new(),
+                selected_device_id: None,
+                sync_last_published_at_ms: None,
+                sync_error: None,
                 updated_at_ms: now,
             })
         })

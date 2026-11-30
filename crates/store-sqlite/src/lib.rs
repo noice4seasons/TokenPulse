@@ -2,10 +2,12 @@
 pub mod export;
 pub mod query;
 mod schema;
+pub mod sync_store;
 pub mod timezone;
 pub mod writer;
 pub use export::{export, ExportFormat};
 pub use query::{CancelToken, ExactRange};
+pub use sync_store::*;
 pub use timezone::*;
 use tokenpulse_core_domain::models::ProviderId;
 pub use writer::*;

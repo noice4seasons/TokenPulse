@@ -74,6 +74,40 @@
       resetsIn: '重置倒计时',
       observedAt: '观测于',
       updatedPrefix: '更新于 ',
+      devicesTitle: '设备列表与同步状态',
+      allDevices: '全部设备',
+      btnSyncNow: '立即同步',
+      colDevice: '设备',
+      colSyncStatus: '状态',
+      colLastSync: '最近同步时间',
+      colTodayTokens: '今日 Token',
+      colRangeTokens: '所选区间 Token',
+      deviceLocalBadge: '本机',
+      statusLocal: '本机在线',
+      statusSynced: '已同步',
+      statusStale: '较久未同步',
+      statusError: '同步异常',
+      syncModeLocal: '仅本地模式',
+      syncModeFolder: '目录同步',
+      syncDevicesCount: '台设备',
+      syncPublishedPrefix: '本机已发布于 ',
+      syncSetupHint: '配置坚果云等本地同步文件夹后，可按设备汇总家里与工位电脑的用量与订阅进度。',
+      btnConfigureSync: '去配置同步',
+      syncSectionTitle: '坚果云 / 本地目录同步',
+      cfgSyncEnabled: '启用多设备目录同步',
+      cfgSyncDir: '同步文件夹',
+      btnPickFolder: '选择文件夹...',
+      syncDirUnset: '未选择（请选择坚果云同步目录）',
+      cfgDeviceName: '本机设备名称',
+      cfgGroupId: '同步组 ID',
+      cfgGroupIdHint: '多台电脑保持一致即可自动配对（仅字母、数字、-、_）',
+      cfgSyncCredits: '同步 Credits 余额与套餐',
+      syncPrivacyNote: '仅同步脱敏汇总与额度，绝不含对话文本',
+      filterDevicePrefix: '仅看设备：',
+      justNow: '刚刚',
+      minsAgo: '分钟前',
+      hoursAgo: '小时前',
+      daysAgo: '天前',
     },
     EnUs: {
       filterAll: 'All Providers',
@@ -145,12 +179,47 @@
       resetsIn: 'Resets in',
       observedAt: 'Observed',
       updatedPrefix: 'Updated ',
+      devicesTitle: 'Devices & Sync Status',
+      allDevices: 'All Devices',
+      btnSyncNow: 'Sync Now',
+      colDevice: 'Device',
+      colSyncStatus: 'Status',
+      colLastSync: 'Last Synced',
+      colTodayTokens: 'Today Tokens',
+      colRangeTokens: 'Selected Range',
+      deviceLocalBadge: 'This PC',
+      statusLocal: 'Local',
+      statusSynced: 'Synced',
+      statusStale: 'Stale',
+      statusError: 'Error',
+      syncModeLocal: 'Local Only',
+      syncModeFolder: 'Folder Sync',
+      syncDevicesCount: 'devices',
+      syncPublishedPrefix: 'Published ',
+      syncSetupHint: 'Select a Nutstore / cloud sync folder to merge usage and Codex quota progress across PCs.',
+      btnConfigureSync: 'Configure Sync',
+      syncSectionTitle: 'Nutstore / Local Folder Sync',
+      cfgSyncEnabled: 'Enable multi-device folder sync',
+      cfgSyncDir: 'Sync folder',
+      btnPickFolder: 'Choose Folder...',
+      syncDirUnset: 'Not set (choose a Nutstore sync folder)',
+      cfgDeviceName: 'This device name',
+      cfgGroupId: 'Sync group ID',
+      cfgGroupIdHint: 'Use the same ID on all PCs to pair (ASCII letters, digits, -, _)',
+      cfgSyncCredits: 'Sync Credits balance & plan',
+      syncPrivacyNote: 'Aggregates & quotas only — no prompts or logs',
+      filterDevicePrefix: 'Device: ',
+      justNow: 'Just now',
+      minsAgo: 'm ago',
+      hoursAgo: 'h ago',
+      daysAgo: 'd ago',
     },
   };
 
   const uiState = {
     provider: 'all',
     range: 'today',
+    deviceId: null,
     config: {
       theme: 'Dark',
       language: 'ZhCn',
@@ -164,6 +233,13 @@
       cooldown_minutes: 60,
       codex: { enabled: true },
       antigravity: { enabled: true, poll_interval_secs: 90 },
+      folder_sync: {
+        enabled: false,
+        sync_dir: null,
+        device_name: '',
+        group_id: 'default',
+        sync_credits: true,
+      },
     },
     snapshot: null,
   };
@@ -264,6 +340,31 @@
     if (!ms) return '—';
     const d = new Date(ms);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function fmtDateTimeLocal(ms) {
+    if (!ms) return '—';
+    const d = new Date(ms);
+    const now = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const sameDay = d.getFullYear() === now.getFullYear()
+      && d.getMonth() === now.getMonth()
+      && d.getDate() === now.getDate();
+    if (sameDay) return `${hh}:${mm}`;
+    return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${hh}:${mm}`;
+  }
+
+  function fmtRelativeTime(ms, nowMs) {
+    if (!ms) return '—';
+    const diff = Math.max(0, (nowMs || Date.now()) - ms);
+    const mins = Math.floor(diff / 60_000);
+    if (mins < 1) return t('justNow');
+    if (mins < 60) return uiState.config.language === 'EnUs' ? `${mins}${t('minsAgo')}` : `${mins} ${t('minsAgo')}`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return uiState.config.language === 'EnUs' ? `${hours}${t('hoursAgo')}` : `${hours} ${t('hoursAgo')}`;
+    const days = Math.floor(hours / 24);
+    return uiState.config.language === 'EnUs' ? `${days}${t('daysAgo')}` : `${days} ${t('daysAgo')}`;
   }
 
   function fmtDateUtc(ms) {
@@ -412,9 +513,10 @@
           fill.style.width = `${rem}%`;
           fill.style.background = quotaColor(used);
           const resetTxt = fmtResetTarget(st.Active.resets_in_ms, uiState.snapshot?.updated_at_ms);
+          const srcSuffix = q.source_device_name ? ` · ${q.source_device_name}` : '';
           meta.append(
             el('span', '', `${t('used')} ${used.toFixed(0)}%${resetTxt ? ` · ${resetTxt}` : ''}`),
-            el('span', '', `${t('observedAt')} ${fmtTime(q.observed_at_ms)}`),
+            el('span', '', `${t('observedAt')} ${fmtTime(q.observed_at_ms)}${srcSuffix}`),
           );
         } else if (st && typeof st === 'object' && 'AwaitingNewActivity' in st) {
           right.textContent = uiState.config.language === 'EnUs' ? 'Awaiting' : '等待新活动';
@@ -462,6 +564,147 @@
 
     if (!renderedAny) {
       stack.appendChild(el('div', 'empty-state', t('noData')));
+    }
+  }
+
+  function postFilter() {
+    postToHost('filter', {
+      provider: uiState.provider,
+      range: uiState.range,
+      device_id: uiState.deviceId,
+    });
+  }
+
+  function renderDevices(snap) {
+    const syncCfg = uiState.config.folder_sync || {};
+    const syncEnabled = Boolean(syncCfg.enabled && syncCfg.sync_dir);
+    const devices = Array.isArray(snap.devices) ? snap.devices : [];
+    const pill = document.getElementById('sync-status-badge');
+
+    if (syncEnabled) {
+      if (snap.sync_error) {
+        pill.className = 'badge badge-warn sync-pill';
+        pill.textContent = `${t('statusError')} · ${devices.length} ${t('syncDevicesCount')}`;
+        pill.title = snap.sync_error;
+      } else {
+        pill.className = 'badge badge-ok sync-pill';
+        pill.textContent = `${t('syncModeFolder')} · ${devices.length} ${t('syncDevicesCount')}`;
+        pill.title = syncCfg.sync_dir || '';
+      }
+    } else {
+      pill.className = 'badge badge-neutral sync-pill';
+      pill.textContent = t('syncModeLocal');
+      pill.title = '';
+    }
+
+    const errBanner = document.getElementById('sync-error-banner');
+    if (syncEnabled && snap.sync_error) {
+      errBanner.textContent = snap.sync_error;
+      errBanner.classList.remove('hidden');
+    } else {
+      errBanner.textContent = '';
+      errBanner.classList.add('hidden');
+    }
+
+    const setupHint = document.getElementById('sync-setup-hint');
+    setupHint.classList.toggle('hidden', syncEnabled);
+
+    const btnSyncNow = document.getElementById('btn-sync-now');
+    btnSyncNow.classList.toggle('hidden', !syncEnabled);
+
+    const pubNode = document.getElementById('sync-published-at');
+    if (syncEnabled && snap.sync_last_published_at_ms) {
+      pubNode.textContent = `${t('syncPublishedPrefix')}${fmtDateTimeLocal(snap.sync_last_published_at_ms)}`;
+    } else {
+      pubNode.textContent = '';
+    }
+
+    const selectedId = uiState.deviceId;
+    const chip = document.getElementById('device-filter-chip');
+    const btnAll = document.getElementById('btn-device-all');
+    if (selectedId) {
+      const matched = devices.find(d => d.device_id === selectedId || (selectedId === 'local' && d.is_local));
+      chip.textContent = `${t('filterDevicePrefix')}${matched ? matched.device_name : selectedId}`;
+      chip.classList.remove('hidden');
+      btnAll.classList.remove('hidden');
+    } else {
+      chip.classList.add('hidden');
+      btnAll.classList.add('hidden');
+    }
+
+    const tbody = document.getElementById('device-tbody');
+    tbody.replaceChildren();
+    const totalRangeTokens = devices.reduce((sum, d) => sum + Number(d.selected_range_tokens || 0), 0);
+
+    for (const dev of devices) {
+      const tr = el('tr');
+      const isSelected = selectedId != null && (selectedId === dev.device_id || (selectedId === 'local' && dev.is_local));
+      if (isSelected) tr.classList.add('device-row-active');
+
+      tr.addEventListener('click', () => {
+        if (isSelected) {
+          uiState.deviceId = null;
+        } else {
+          uiState.deviceId = dev.is_local ? 'local' : dev.device_id;
+        }
+        postFilter();
+        render();
+      });
+
+      const tdName = el('td');
+      const nameWrap = el('div', 'device-name-cell');
+      nameWrap.appendChild(el('span', '', dev.device_name || dev.device_id));
+      if (dev.is_local) {
+        nameWrap.appendChild(el('span', 'badge badge-codex', t('deviceLocalBadge')));
+      }
+      tdName.appendChild(nameWrap);
+
+      const tdStatus = el('td');
+      let statusCls = 'badge badge-neutral';
+      let statusTxt = t('statusLocal');
+      if (dev.status === 'Local') {
+        statusCls = 'badge badge-codex';
+        statusTxt = t('statusLocal');
+      } else if (dev.status === 'Synced') {
+        statusCls = 'badge badge-ok';
+        statusTxt = t('statusSynced');
+      } else if (dev.status === 'Stale') {
+        statusCls = 'badge badge-warn';
+        statusTxt = t('statusStale');
+      } else if (dev.status === 'Error') {
+        statusCls = 'badge badge-danger';
+        statusTxt = t('statusError');
+      }
+      tdStatus.appendChild(el('span', statusCls, statusTxt));
+
+      const tdSyncTime = el('td', 'tnum');
+      const timeWrap = el('div', 'sync-time-cell');
+      timeWrap.append(
+        el('span', 'sync-time-rel', fmtRelativeTime(dev.last_synced_at_ms, snap.updated_at_ms)),
+        el('span', 'sync-time-abs mono', fmtDateTimeLocal(dev.last_synced_at_ms)),
+      );
+      tdSyncTime.appendChild(timeWrap);
+
+      const tdToday = el('td', 'num tnum', fmtTokens(dev.today_tokens));
+
+      const share = totalRangeTokens > 0 ? (Number(dev.selected_range_tokens || 0) / totalRangeTokens) : 0;
+      const tdRange = el('td', 'num tnum');
+      const meter = el('div', 'mini-meter');
+      const bar = el('div', 'mini-meter-bar');
+      const fill = el('div', 'mini-meter-fill');
+      fill.style.width = `${Math.round(share * 100)}%`;
+      fill.style.background = dev.is_local ? 'var(--accent-codex)' : 'var(--accent-ag)';
+      bar.appendChild(fill);
+      meter.append(bar, el('span', '', fmtTokens(dev.selected_range_tokens)));
+      tdRange.appendChild(meter);
+
+      const tdReqs = el('td', 'num tnum', Number(dev.selected_range_requests || 0).toLocaleString());
+      const tdCost = el('td', 'num tnum', dev.selected_range_cost_micro_usd > 0
+        ? `$${(dev.selected_range_cost_micro_usd / 1_000_000).toFixed(2)}`
+        : '—');
+
+      tr.append(tdName, tdStatus, tdSyncTime, tdToday, tdRange, tdReqs, tdCost);
+      tbody.appendChild(tr);
     }
   }
 
@@ -543,6 +786,21 @@
     document.getElementById('cfg-threshold').value = String(uiState.config.low_quota_threshold_pct);
     document.getElementById('cfg-threshold-val').textContent = `${uiState.config.low_quota_threshold_pct}%`;
 
+    const fsCfg = uiState.config.folder_sync || {};
+    document.getElementById('cfg-sync-enabled').checked = Boolean(fsCfg.enabled);
+    document.getElementById('cfg-sync-enabled').disabled = !fsCfg.sync_dir;
+    document.getElementById('cfg-sync-dir-val').textContent = fsCfg.sync_dir || t('syncDirUnset');
+    const devInput = document.getElementById('cfg-sync-device-name');
+    if (document.activeElement !== devInput) {
+      devInput.value = fsCfg.device_name || '';
+    }
+    const grpInput = document.getElementById('cfg-sync-group-id');
+    if (document.activeElement !== grpInput) {
+      grpInput.value = fsCfg.group_id || 'default';
+    }
+    document.getElementById('cfg-sync-credits').checked = fsCfg.sync_credits !== false;
+    document.getElementById('btn-sync-now-drawer').disabled = !(fsCfg.enabled && fsCfg.sync_dir);
+
     const snap = uiState.snapshot;
     if (!snap) return;
 
@@ -601,6 +859,7 @@
     document.getElementById('updated-at').textContent = `${t('updatedPrefix')}${fmtTime(snap.updated_at_ms)}`;
     renderHeatmapAndTrend(snap.daily_heatmap);
     renderQuotas(snap.providers);
+    renderDevices(snap);
     renderModels(snap.model_distribution);
   }
 
@@ -613,7 +872,7 @@
     document.querySelectorAll('[data-filter]').forEach(btn => {
       btn.addEventListener('click', () => {
         uiState.provider = btn.getAttribute('data-filter');
-        postToHost('filter', { provider: uiState.provider, range: uiState.range });
+        postFilter();
         render();
       });
     });
@@ -621,17 +880,29 @@
     document.querySelectorAll('[data-range]').forEach(btn => {
       btn.addEventListener('click', () => {
         uiState.range = btn.getAttribute('data-range');
-        postToHost('filter', { provider: uiState.provider, range: uiState.range });
+        postFilter();
         render();
       });
     });
+
+    document.getElementById('btn-device-all').addEventListener('click', () => {
+      uiState.deviceId = null;
+      postFilter();
+      render();
+    });
+    document.getElementById('btn-sync-now').addEventListener('click', () => postToHost('sync_now'));
+    document.getElementById('btn-sync-now-drawer').addEventListener('click', () => postToHost('sync_now'));
+    document.getElementById('btn-pick-sync-dir').addEventListener('click', () => postToHost('pick_sync_folder'));
 
     document.getElementById('btn-refresh').addEventListener('click', () => postToHost('refresh'));
     document.getElementById('btn-export-json').addEventListener('click', () => postToHost('export_json'));
     document.getElementById('btn-export-csv').addEventListener('click', () => postToHost('export_csv'));
 
     const backdrop = document.getElementById('settings-backdrop');
-    document.getElementById('btn-settings').addEventListener('click', () => backdrop.classList.remove('hidden'));
+    const openSettings = () => backdrop.classList.remove('hidden');
+    document.getElementById('btn-settings').addEventListener('click', openSettings);
+    document.getElementById('btn-open-sync-settings').addEventListener('click', openSettings);
+    document.getElementById('sync-status-badge').addEventListener('click', openSettings);
     document.getElementById('btn-close-settings').addEventListener('click', () => backdrop.classList.add('hidden'));
     backdrop.addEventListener('click', e => { if (e.target === backdrop) backdrop.classList.add('hidden'); });
 
@@ -687,6 +958,33 @@
       uiState.config.low_quota_threshold_pct = Number(e.target.value);
       pushConfigUpdate();
     });
+    document.getElementById('cfg-sync-enabled').addEventListener('change', e => {
+      uiState.config.folder_sync = { ...(uiState.config.folder_sync || {}), enabled: e.target.checked };
+      pushConfigUpdate();
+    });
+    document.getElementById('cfg-sync-credits').addEventListener('change', e => {
+      uiState.config.folder_sync = { ...(uiState.config.folder_sync || {}), sync_credits: e.target.checked };
+      pushConfigUpdate();
+    });
+    const commitSyncText = () => {
+      const deviceName = document.getElementById('cfg-sync-device-name').value.trim();
+      const groupId = document.getElementById('cfg-sync-group-id').value.trim() || 'default';
+      const cur = uiState.config.folder_sync || {};
+      if (deviceName !== (cur.device_name || '') || groupId !== (cur.group_id || 'default')) {
+        uiState.config.folder_sync = { ...cur, device_name: deviceName, group_id: groupId };
+        pushConfigUpdate();
+      }
+    };
+    for (const id of ['cfg-sync-device-name', 'cfg-sync-group-id']) {
+      const input = document.getElementById(id);
+      input.addEventListener('change', commitSyncText);
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          commitSyncText();
+          input.blur();
+        }
+      });
+    }
 
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.addEventListener('message', event => {
@@ -694,7 +992,17 @@
         if (!msg || typeof msg !== 'object' || msg.protocol_version !== PROTOCOL_VERSION) return;
         if (msg.type === 'snapshot' && msg.snapshot) {
           uiState.snapshot = msg.snapshot;
-          if (msg.config) uiState.config = { ...uiState.config, ...msg.config };
+          uiState.deviceId = msg.snapshot.selected_device_id ?? null;
+          if (msg.config) {
+            uiState.config = {
+              ...uiState.config,
+              ...msg.config,
+              folder_sync: {
+                ...(uiState.config.folder_sync || {}),
+                ...(msg.config.folder_sync || {}),
+              },
+            };
+          }
           render();
         } else if (msg.type === 'toast' && typeof msg.message === 'string') {
           showToast(msg.message);

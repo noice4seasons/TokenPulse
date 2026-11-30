@@ -67,6 +67,52 @@ CREATE TABLE IF NOT EXISTS credit_observation(
  ingested_at_ms INTEGER NOT NULL,plan_type TEXT,service_tier TEXT,state_json TEXT NOT NULL,
  account_confirmed INTEGER NOT NULL,PRIMARY KEY(provider,scope_id,effective_ms)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS sync_peer(
+ device_id TEXT PRIMARY KEY,group_id TEXT NOT NULL,device_name TEXT NOT NULL,
+ generation INTEGER NOT NULL,seq INTEGER NOT NULL,exported_at_ms INTEGER NOT NULL,
+ imported_at_ms INTEGER NOT NULL,window_from_ms INTEGER NOT NULL,window_to_ms INTEGER NOT NULL,
+ payload_sha256 TEXT NOT NULL,status TEXT NOT NULL,error_text TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS remote_usage_bucket(
+ device_id TEXT NOT NULL REFERENCES sync_peer(device_id) ON DELETE CASCADE,
+ provider TEXT NOT NULL,display_model TEXT NOT NULL,bucket_start_ms INTEGER NOT NULL,
+ request_count INTEGER NOT NULL CHECK(request_count>=0),
+ input_tokens INTEGER NOT NULL CHECK(input_tokens>=0),
+ non_cached_input_tokens INTEGER NOT NULL CHECK(non_cached_input_tokens>=0),
+ cache_read_tokens INTEGER NOT NULL CHECK(cache_read_tokens>=0),
+ cache_creation_tokens INTEGER NOT NULL CHECK(cache_creation_tokens>=0),
+ output_tokens INTEGER NOT NULL CHECK(output_tokens>=0),
+ reasoning_output_tokens INTEGER NOT NULL CHECK(reasoning_output_tokens>=0),
+ total_tokens INTEGER NOT NULL CHECK(total_tokens>=0),
+ priced_request_count INTEGER NOT NULL CHECK(priced_request_count>=0),
+ unpriced_request_count INTEGER NOT NULL CHECK(unpriced_request_count>=0),
+ priced_tokens INTEGER NOT NULL CHECK(priced_tokens>=0),
+ cost_micro_usd INTEGER NOT NULL CHECK(cost_micro_usd>=0),
+ cache_savings_micro_usd INTEGER NOT NULL CHECK(cache_savings_micro_usd>=0),
+ PRIMARY KEY(device_id,provider,display_model,bucket_start_ms)
+) STRICT;
+CREATE INDEX IF NOT EXISTS remote_bucket_time ON remote_usage_bucket(bucket_start_ms,provider);
+CREATE TABLE IF NOT EXISTS remote_quota_observation(
+ device_id TEXT NOT NULL REFERENCES sync_peer(device_id) ON DELETE CASCADE,
+ provider TEXT NOT NULL,target_id TEXT NOT NULL,period_kind TEXT NOT NULL,
+ effective_ms INTEGER NOT NULL,event_time_ms INTEGER,resets_at_ms INTEGER,
+ ingested_at_ms INTEGER NOT NULL,observation_json TEXT NOT NULL,
+ PRIMARY KEY(device_id,provider,target_id,period_kind)
+) STRICT;
+CREATE TABLE IF NOT EXISTS remote_credit_observation(
+ device_id TEXT NOT NULL REFERENCES sync_peer(device_id) ON DELETE CASCADE,
+ provider TEXT NOT NULL,effective_ms INTEGER NOT NULL,event_time_ms INTEGER,
+ ingested_at_ms INTEGER NOT NULL,plan_type TEXT,service_tier TEXT,state_json TEXT NOT NULL,
+ account_confirmed INTEGER NOT NULL,
+ PRIMARY KEY(device_id,provider)
+) STRICT;
+CREATE TABLE IF NOT EXISTS remote_cache_candidate(
+ device_id TEXT NOT NULL REFERENCES sync_peer(device_id) ON DELETE CASCADE,
+ provider TEXT NOT NULL,timestamp_ms INTEGER NOT NULL,
+ non_cached_input_tokens INTEGER NOT NULL CHECK(non_cached_input_tokens>=0),
+ cache_read_tokens INTEGER NOT NULL CHECK(cache_read_tokens>=0),
+ PRIMARY KEY(device_id,provider)
+) STRICT;
 "#;
 
 pub(crate) fn initialize(db: &mut Connection, file: bool) -> Result<()> {
@@ -85,7 +131,12 @@ pub(crate) fn initialize(db: &mut Connection, file: bool) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if version != "1" {
+    if version == "1" {
+        tx.execute(
+            "UPDATE schema_meta SET value='2' WHERE key='schema_version'",
+            [],
+        )?;
+    } else if version != "2" {
         return Err(StoreError::Invalid("unsupported schema version"));
     }
     tx.commit()?;

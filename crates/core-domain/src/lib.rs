@@ -4,6 +4,7 @@ pub mod dto;
 pub mod models;
 pub mod pricing;
 pub mod quota;
+pub mod sync;
 
 #[cfg(test)]
 mod tests {

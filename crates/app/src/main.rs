@@ -3,6 +3,7 @@
 mod config_store;
 mod desktop;
 mod export_dialog;
+mod folder_sync;
 mod pipeline;
 mod single_instance;
 

@@ -2050,6 +2050,7 @@ mod tests {
                     },
                     observed_at_ms: None,
                     account_confirmed: true,
+                    source_device_name: None,
                 }],
                 codex_plan_type: None,
                 antigravity: vec![],
@@ -2090,6 +2091,7 @@ mod tests {
             },
             observed_at_ms: None,
             account_confirmed: false,
+            source_device_name: None,
         }];
         let (frame, delay) = model.frame(100);
         assert!(frame.hide_five_hour);

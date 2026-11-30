@@ -43,6 +43,27 @@ pub struct AggregateDto {
 pub enum PrivacyBadge {
     LocalOnly,
     VerifiedLoopbackEnabled,
+    FolderSyncEnabled,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceSyncStatus {
+    Local,
+    Synced,
+    Stale,
+    Error,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSyncSummaryDto {
+    pub device_id: String,
+    pub device_name: String,
+    pub is_local: bool,
+    pub last_synced_at_ms: i64,
+    pub today_tokens: u64,
+    pub selected_range_tokens: u64,
+    pub selected_range_requests: u64,
+    pub selected_range_cost_micro_usd: i64,
+    pub status: DeviceSyncStatus,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +74,8 @@ pub struct QuotaBarDto {
     pub state: QuotaWindowState,
     pub observed_at_ms: Option<i64>,
     pub account_confirmed: bool,
+    #[serde(default)]
+    pub source_device_name: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +143,18 @@ pub struct DashboardSnapshotDto {
     pub latest_turn_cache_hit_ratio: Option<f64>,
     /// Daily 5-tier activity heatmap cells ordered chronologically.
     pub daily_heatmap: Vec<DailyHeatmapCellDto>,
+    /// Participating devices (local + synced peers) with usage breakdown and last sync timestamps.
+    #[serde(default)]
+    pub devices: Vec<DeviceSyncSummaryDto>,
+    /// Selected device filter (`None` means all devices merged).
+    #[serde(default)]
+    pub selected_device_id: Option<String>,
+    /// Timestamp of the local device's last published snapshot to the sync folder.
+    #[serde(default)]
+    pub sync_last_published_at_ms: Option<i64>,
+    /// Human-readable sync status warning/error if folder sync encountered an issue.
+    #[serde(default)]
+    pub sync_error: Option<String>,
     pub updated_at_ms: i64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

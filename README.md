@@ -1,7 +1,7 @@
 # TokenPulse
 
 > **Ultra-lightweight, 100% offline Windows 11 native AI Token & Quota monitor for OpenAI Codex and Google Antigravity.**  
-> 面向 Windows 11 x64 的极致轻量、纯离线零外网 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2 MB**），现已发布 **`v1.0.0`** 稳定版。
+> 面向 Windows 11 x64 的极致轻量、纯离线零外网 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.2 MB**），现已发布 **`v1.1.0`**。
 
 ---
 
@@ -22,6 +22,7 @@
   - **OpenAI Codex**：移植并增强 v4 防复算状态机，离线解析 `rate_limits`（5h / 7d）与 `credits` 四态，支持普通输入 / 缓存读取 / 输出（含推理）与 API 等效估算。
   - **Google Antigravity**：流式只读解析本地 `transcript.jsonl` 数值与模型字段，实时统计离线 Token 消耗与缓存命中率。
 - **深度分析面板**：内置深色（黑曜石）/ 浅色（青瓷霜）双主题与中/英文切换，提供**最近一轮 vs 累计双维缓存命中率**、近 7 天消耗趋势、**近 30 天 5 档活跃热力图**、模型分布表及原生脱敏 JSON / CSV 导出。
+- **多设备本地目录同步（坚果云 / 网盘友好）**：默认关闭、零网络依赖；开启后采用「分设备单写者（Per-Device Shard）」原子同步脱敏汇总与 Codex 5h/7d 额度进度，详情面板支持**按设备列表分类统计、单设备筛选、同步状态与最近同步时间展示**。
 
 ### 3. 账号安全与零外网红线
 - **100% 纯离线只读**：全工作区 `Cargo.lock` **0 个 HTTP / TLS / 网络 crate**，静态二进制零云端端点，零遥测，零额外模型 Token 消耗。

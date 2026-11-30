@@ -35,6 +35,57 @@ pub struct AntigravityConfig {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct FolderSyncConfig {
+    pub enabled: bool,
+    pub sync_dir: Option<String>,
+    pub device_name: String,
+    pub group_id: String,
+    pub sync_credits: bool,
+}
+impl Default for FolderSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sync_dir: None,
+            device_name: String::new(),
+            group_id: "default".into(),
+            sync_credits: true,
+        }
+    }
+}
+impl FolderSyncConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.sync_dir = self
+            .sync_dir
+            .map(|s| s.trim().chars().take(512).collect::<String>())
+            .filter(|s| !s.is_empty());
+        self.device_name = self
+            .device_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        let cleaned_group: String = self
+            .group_id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(48)
+            .collect();
+        self.group_id = if cleaned_group.is_empty() {
+            "default".into()
+        } else {
+            cleaned_group
+        };
+        if self.sync_dir.is_none() {
+            self.enabled = false;
+        }
+        self
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub theme: Theme,
     pub language: Language,
@@ -46,6 +97,7 @@ pub struct AppConfig {
     pub start_on_login: bool,
     pub codex: CodexConfig,
     pub antigravity: AntigravityConfig,
+    pub folder_sync: FolderSyncConfig,
     pub low_quota_threshold_pct: u32,
     pub cooldown_minutes: u32,
 }
@@ -65,6 +117,7 @@ impl Default for AppConfig {
                 enabled: true,
                 poll_interval_secs: 90,
             },
+            folder_sync: FolderSyncConfig::default(),
             low_quota_threshold_pct: 10,
             cooldown_minutes: 60,
         }
@@ -74,6 +127,7 @@ impl AppConfig {
     pub fn sanitized(mut self) -> Self {
         self.overlay_opacity_pct = self.overlay_opacity_pct.clamp(30, 100);
         self.antigravity.poll_interval_secs = self.antigravity.poll_interval_secs.clamp(60, 300);
+        self.folder_sync = self.folder_sync.sanitized();
         self.low_quota_threshold_pct = self.low_quota_threshold_pct.min(100);
         self.cooldown_minutes = self.cooldown_minutes.clamp(1, 1440);
         self

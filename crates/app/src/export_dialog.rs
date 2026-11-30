@@ -2,9 +2,55 @@ use crate::config_store::atomic_write;
 use std::{ffi::OsString, mem::size_of, os::windows::ffi::OsStringExt, path::PathBuf};
 use tokenpulse_store_sqlite::{export, ExactRange, ExportFormat};
 use windows::{
-    core::{w, PWSTR},
-    Win32::{Foundation::HWND, UI::Controls::Dialogs::*},
+    core::{w, HSTRING, PWSTR},
+    Win32::{
+        Foundation::{ERROR_CANCELLED, HWND},
+        System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+        UI::{
+            Controls::Dialogs::*,
+            Shell::{
+                FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+                FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+            },
+        },
+    },
 };
+
+pub fn pick_sync_folder(owner: HWND, title: &str) -> Result<Option<String>, String> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("Failed to open folder picker: {e}"))?;
+        let opts = dialog
+            .GetOptions()
+            .map_err(|e| format!("Folder picker options error: {e}"))?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .map_err(|e| format!("Folder picker set options error: {e}"))?;
+        let _ = dialog.SetTitle(&HSTRING::from(title));
+        match dialog.Show(owner) {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(e) => return Err(format!("Folder picker failed: {e}")),
+        }
+        let item = dialog
+            .GetResult()
+            .map_err(|e| format!("Folder picker result error: {e}"))?;
+        let raw = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| format!("Folder picker path error: {e}"))?;
+        let path_str = raw
+            .to_string()
+            .map_err(|e| format!("Invalid UTF-16 folder path: {e}"))?;
+        CoTaskMemFree(Some(raw.0 as *const _));
+        let trimmed = path_str.trim().to_owned();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    }
+}
 
 pub fn save_export(
     owner: HWND,

@@ -1,0 +1,1356 @@
+use crate::{
+    json_column, parse_provider, provider,
+    query::ExactRange,
+    schema::retained,
+    timezone::{daily_bounds_utc, TimeZoneSpec, DAY_MS, HOUR_MS},
+    Result, StoreError, StoreHandle,
+};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use std::{
+    cmp::Ordering,
+    collections::{btree_map::Entry, BTreeMap},
+    sync::atomic::Ordering::Relaxed,
+};
+use tokenpulse_core_domain::{
+    dto::{
+        AggregateDto, Coverage, DailyHeatmapCellDto, DeviceSyncStatus, DeviceSyncSummaryDto,
+        ModelUsageDto, QueryGranularity,
+    },
+    models::{ProviderId, UsageMetrics},
+    quota::{CreditObservation, CreditState, QuotaObservation, QuotaPeriodKind},
+    sync::{
+        DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation, SyncHourlyBucket,
+        SyncQuotaObservation, SyncSnapshotPayload, SYNC_SNAPSHOT_VERSION,
+    },
+};
+
+const PROVIDERS: [ProviderId; 2] = [ProviderId::Antigravity, ProviderId::Codex];
+const FUTURE_TOLERANCE_MS: i64 = 300_000;
+const RESET_TOLERANCE_MS: u64 = 120_000;
+
+#[derive(Debug, Clone)]
+pub struct ExportSyncParams {
+    pub group_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub generation: u64,
+    pub seq: u64,
+    pub now_ms: i64,
+    pub window_days: u32,
+    pub include_credits: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteImportOutcome {
+    Imported,
+    Unchanged,
+    IgnoredStale,
+    ConflictQuarantined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceScope {
+    All,
+    LocalOnly,
+    Remote(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedQuota {
+    pub observation: QuotaObservation,
+    pub source_device_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalDeviceMeta {
+    pub device_id: String,
+    pub device_name: String,
+    pub last_synced_at_ms: i64,
+}
+
+impl StoreHandle {
+    pub fn export_local_sync_payload(&self, params: ExportSyncParams) -> Result<SyncSnapshotPayload> {
+        snapshot(self, move |db| export_local(db, params))
+    }
+
+    pub fn upsert_remote_sync_snapshot(
+        &self,
+        snapshot: DeviceSyncSnapshot,
+        imported_at_ms: i64,
+    ) -> Result<RemoteImportOutcome> {
+        snapshot.validate().map_err(StoreError::Invalid)?;
+        self.queued(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = import_remote(&tx, snapshot, imported_at_ms)?;
+            tx.commit()?;
+            Ok(outcome)
+        })
+    }
+
+    pub fn record_remote_peer_error(
+        &self,
+        device_id: &str,
+        group_id: &str,
+        device_name: &str,
+        now_ms: i64,
+        error_text: &str,
+    ) -> Result<()> {
+        let (device_id, group_id, device_name, error_text) = (
+            device_id.to_owned(),
+            group_id.to_owned(),
+            device_name.to_owned(),
+            error_text.to_owned(),
+        );
+        self.queued(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM sync_peer WHERE device_id=?1 AND group_id<>?2",
+                params![device_id, group_id],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_peer (device_id,group_id,device_name,generation,seq,exported_at_ms,
+                    imported_at_ms,window_from_ms,window_to_ms,payload_sha256,status,error_text)
+                 VALUES (?1,?2,?3,0,0,0,?4,0,0,'','error',?5)
+                 ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name,
+                    imported_at_ms=excluded.imported_at_ms,status='error',error_text=excluded.error_text",
+                params![device_id, group_id, device_name, now_ms, error_text],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn prune_remote_peers(
+        &self,
+        active_group_id: &str,
+        present_device_ids: &[String],
+    ) -> Result<usize> {
+        let group_id = active_group_id.to_owned();
+        let present = serde_json::to_string(present_device_ids)?;
+        self.queued(move |db| {
+            Ok(db.execute(
+                "DELETE FROM sync_peer WHERE group_id<>?1
+                   OR device_id NOT IN (SELECT value FROM json_each(?2))",
+                params![group_id, present],
+            )?)
+        })
+    }
+
+    pub fn clear_remote_peers(&self) -> Result<usize> {
+        self.queued(|db| Ok(db.execute("DELETE FROM sync_peer", [])?))
+    }
+
+    pub fn query_merged_exact_range(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        provider_filter: Option<ProviderId>,
+        device_scope: DeviceScope,
+    ) -> Result<ExactRange> {
+        snapshot(self, move |db| {
+            merged_exact(db, from_ms, to_ms, provider_filter, &device_scope)
+        })
+    }
+
+    pub fn query_merged_quotas(
+        &self,
+        provider_filter: Option<ProviderId>,
+        local_device_name: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ResolvedQuota>> {
+        let local_device_name = local_device_name.to_owned();
+        snapshot(self, move |db| {
+            resolve_quotas(db, provider_filter, Some(&local_device_name), now_ms, true)
+        })
+    }
+
+    pub fn query_merged_credit(
+        &self,
+        provider_filter: ProviderId,
+        now_ms: i64,
+    ) -> Result<Option<CreditObservation>> {
+        snapshot(self, move |db| {
+            resolve_credit(db, provider_filter, now_ms, true)
+        })
+    }
+
+    pub fn query_merged_latest_turn_cache_ratio(
+        &self,
+        provider_filter: Option<ProviderId>,
+        device_scope: DeviceScope,
+        now_ms: i64,
+    ) -> Result<Option<f64>> {
+        snapshot(self, move |db| {
+            let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
+            let local = if matches!(device_scope, DeviceScope::Remote(_)) {
+                None
+            } else {
+                local_cache_candidate(db, provider_filter, cutoff)?
+            };
+            let remote = match &device_scope {
+                DeviceScope::LocalOnly => None,
+                DeviceScope::All => remote_cache_candidate(db, provider_filter, cutoff, None)?,
+                DeviceScope::Remote(id) => {
+                    remote_cache_candidate(db, provider_filter, cutoff, Some(id))?
+                }
+            };
+            let winner = match (local, remote) {
+                (Some(local), Some(remote)) if local.timestamp_ms >= remote.timestamp_ms => {
+                    Some(local)
+                }
+                (local, remote) => remote.or(local),
+            };
+            Ok(winner.and_then(|candidate| {
+                let total = u128::from(candidate.non_cached_input_tokens)
+                    + u128::from(candidate.cache_read_tokens);
+                (total > 0).then(|| candidate.cache_read_tokens as f64 / total as f64)
+            }))
+        })
+    }
+
+    pub fn query_merged_daily_heatmap(
+        &self,
+        now_ms: i64,
+        days: u32,
+        tz: TimeZoneSpec,
+        provider_filter: Option<ProviderId>,
+        device_scope: DeviceScope,
+    ) -> Result<Vec<DailyHeatmapCellDto>> {
+        snapshot(self, move |db| {
+            let bounds = daily_bounds_utc(now_ms, days, tz)?;
+            let mut cells = Vec::with_capacity(bounds.len());
+            let mut max_tokens = 0;
+            for (start, end) in bounds {
+                let metrics = merged_exact(db, start, end, provider_filter, &device_scope)?
+                    .aggregate.metrics;
+                max_tokens = max_tokens.max(metrics.total_tokens);
+                cells.push(DailyHeatmapCellDto {
+                    date_utc_start_ms: start,
+                    total_tokens: metrics.total_tokens,
+                    request_count: metrics.request_count,
+                    level: 0,
+                });
+            }
+            for cell in &mut cells {
+                cell.level = heatmap_level(cell.total_tokens, max_tokens);
+            }
+            Ok(cells)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_device_summaries(
+        &self,
+        now_ms: i64,
+        range_from_ms: i64,
+        range_to_ms: i64,
+        today_from_ms: i64,
+        today_to_ms: i64,
+        provider_filter: Option<ProviderId>,
+        local: LocalDeviceMeta,
+    ) -> Result<Vec<DeviceSyncSummaryDto>> {
+        snapshot(self, move |db| {
+            let usage = |scope: &DeviceScope| -> Result<(UsageMetrics, UsageMetrics)> {
+                let range = merged_exact(db, range_from_ms, range_to_ms, provider_filter, scope)?;
+                let today = merged_exact(db, today_from_ms, today_to_ms, provider_filter, scope)?;
+                Ok((range.aggregate.metrics, today.aggregate.metrics))
+            };
+            let (range, today) = usage(&DeviceScope::LocalOnly)?;
+            let mut summaries = vec![DeviceSyncSummaryDto {
+                device_id: local.device_id,
+                device_name: local.device_name,
+                is_local: true,
+                last_synced_at_ms: local.last_synced_at_ms,
+                today_tokens: today.total_tokens,
+                selected_range_tokens: range.total_tokens,
+                selected_range_requests: range.request_count,
+                selected_range_cost_micro_usd: range.cost_micro_usd,
+                status: DeviceSyncStatus::Local,
+            }];
+            let mut stmt = db.prepare_cached(
+                "SELECT device_id,device_name,exported_at_ms,status
+                 FROM sync_peer ORDER BY exported_at_ms DESC,device_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let device_id: String = row.get(0)?;
+                let exported_at_ms: i64 = row.get(2)?;
+                let status = if row.get::<_, String>(3)? == "error" {
+                    DeviceSyncStatus::Error
+                } else if now_ms.saturating_sub(exported_at_ms) > 24 * HOUR_MS {
+                    DeviceSyncStatus::Stale
+                } else {
+                    DeviceSyncStatus::Synced
+                };
+                let (range, today) = usage(&DeviceScope::Remote(device_id.clone()))?;
+                summaries.push(DeviceSyncSummaryDto {
+                    device_id,
+                    device_name: row.get(1)?,
+                    is_local: false,
+                    last_synced_at_ms: exported_at_ms,
+                    today_tokens: today.total_tokens,
+                    selected_range_tokens: range.total_tokens,
+                    selected_range_requests: range.request_count,
+                    selected_range_cost_micro_usd: range.cost_micro_usd,
+                    status,
+                });
+            }
+            Ok(summaries)
+        })
+    }
+}
+
+fn snapshot<T: Send + 'static>(
+    store: &StoreHandle,
+    f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let cancel = store.cancel.clone();
+    store.read(move |db| {
+        if cancel.as_ref().is_some_and(|v| v.load(Relaxed)) {
+            return Err(StoreError::Cancelled);
+        }
+        if let Some(v) = cancel.clone() {
+            db.progress_handler(500, Some(move || v.load(Relaxed)));
+        }
+        let result = (|| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })();
+        db.progress_handler(0, None::<fn() -> bool>);
+        if cancel.as_ref().is_some_and(|v| v.load(Relaxed)) {
+            Err(StoreError::Cancelled)
+        } else {
+            result
+        }
+    })
+}
+
+const METRIC_COLUMNS: &str = "request_count,input_tokens,non_cached_input_tokens,cache_read_tokens,
+    cache_creation_tokens,output_tokens,reasoning_output_tokens,total_tokens,priced_request_count,
+    unpriced_request_count,priced_tokens,cost_micro_usd,cache_savings_micro_usd";
+const METRIC_SUMS: &str = "sum(request_count),sum(input_tokens),sum(non_cached_input_tokens),
+    sum(cache_read_tokens),sum(cache_creation_tokens),sum(output_tokens),sum(reasoning_output_tokens),
+    sum(total_tokens),sum(priced_request_count),sum(unpriced_request_count),sum(priced_tokens),
+    sum(cost_micro_usd),sum(cache_savings_micro_usd)";
+
+fn read_metrics(row: &Row<'_>, start: usize) -> rusqlite::Result<UsageMetrics> {
+    Ok(UsageMetrics {
+        request_count: row.get(start)?,
+        input_tokens: row.get(start + 1)?,
+        non_cached_input_tokens: row.get(start + 2)?,
+        cache_read_tokens: row.get(start + 3)?,
+        cache_creation_tokens: row.get(start + 4)?,
+        output_tokens: row.get(start + 5)?,
+        reasoning_output_tokens: row.get(start + 6)?,
+        total_tokens: row.get(start + 7)?,
+        priced_request_count: row.get(start + 8)?,
+        unpriced_request_count: row.get(start + 9)?,
+        priced_tokens: row.get(start + 10)?,
+        cost_micro_usd: row.get(start + 11)?,
+        cache_savings_micro_usd: row.get(start + 12)?,
+    })
+}
+
+fn export_local(db: &Connection, params: ExportSyncParams) -> Result<SyncSnapshotPayload> {
+    let window_to_ms = params
+        .now_ms
+        .checked_add(HOUR_MS - params.now_ms.rem_euclid(HOUR_MS))
+        .ok_or(StoreError::Invalid("sync window overflow"))?;
+    let window_from_ms = window_to_ms
+        .checked_sub(i64::from(params.window_days.clamp(1, 34)) * DAY_MS)
+        .ok_or(StoreError::Invalid("sync window overflow"))?;
+    let sql = format!(
+        "SELECT provider,display_model,bucket_start_ms,{METRIC_SUMS}
+         FROM usage_bucket WHERE bucket_kind='hour' AND bucket_start_ms>=?1 AND bucket_start_ms<?2
+         GROUP BY provider,display_model,bucket_start_ms HAVING sum(request_count)>0
+         ORDER BY provider,display_model,bucket_start_ms"
+    );
+    let mut stmt = db.prepare_cached(&sql)?;
+    let hourly_buckets = stmt
+        .query_map(params![window_from_ms, window_to_ms], |row| {
+            Ok(SyncHourlyBucket {
+                provider: parse_provider(&row.get::<_, String>(0)?)?,
+                display_model: row.get(1)?,
+                bucket_start_ms: row.get(2)?,
+                metrics: read_metrics(row, 3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let quotas = resolve_quotas(db, None, None, params.now_ms, false)?
+        .into_iter()
+        .map(|resolved| {
+            let q = resolved.observation;
+            SyncQuotaObservation {
+                provider: q.provider,
+                target_id: q.target_id,
+                target_label: q.target_label,
+                period_kind: q.period_kind,
+                used_pct: q.used_pct,
+                resets_at_ms: q.resets_at_ms,
+                event_time_ms: q.event_time_ms,
+                event_time_trusted: q.event_time_trusted,
+                ingested_at_ms: q.ingested_at_ms,
+                source_kind: q.source_kind,
+                account_confirmed: q.account_confirmed,
+            }
+        })
+        .collect();
+    let mut credits = Vec::new();
+    let mut latest_cache_candidates = Vec::new();
+    for p in PROVIDERS {
+        if params.include_credits {
+            if let Some(c) = resolve_credit(db, p, params.now_ms, false)? {
+                credits.push(SyncCreditObservation {
+                    provider: c.provider,
+                    event_time_ms: c.event_time_ms,
+                    ingested_at_ms: c.ingested_at_ms,
+                    plan_type: c.plan_type,
+                    service_tier: c.service_tier,
+                    state: c.state,
+                    account_confirmed: c.account_confirmed,
+                });
+            }
+        }
+        if let Some(candidate) = local_cache_candidate(db, Some(p), i64::MAX)? {
+            latest_cache_candidates.push(candidate);
+        }
+    }
+    let payload = SyncSnapshotPayload {
+        schema_version: SYNC_SNAPSHOT_VERSION,
+        group_id: params.group_id,
+        device_id: params.device_id,
+        device_name: params.device_name,
+        generation: params.generation,
+        seq: params.seq,
+        exported_at_ms: params.now_ms,
+        window_from_ms,
+        window_to_ms,
+        hourly_buckets,
+        quotas,
+        credits,
+        latest_cache_candidates,
+    };
+    payload.validate().map_err(StoreError::Invalid)?;
+    Ok(payload)
+}
+
+fn import_remote(
+    db: &Connection,
+    snapshot: DeviceSyncSnapshot,
+    imported_at_ms: i64,
+) -> Result<RemoteImportOutcome> {
+    let DeviceSyncSnapshot {
+        payload,
+        payload_sha256,
+    } = snapshot;
+    let id = &payload.device_id;
+    let previous: Option<(u64, u64, String)> = db
+        .query_row(
+            "SELECT generation,seq,payload_sha256 FROM sync_peer
+             WHERE device_id=?1 AND group_id=?2",
+            params![id, payload.group_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    // An error recorded before the first import has no accepted sequence.
+    if let Some((generation, seq, sha)) = previous.filter(|(_, _, sha)| !sha.is_empty()) {
+        match (payload.generation, payload.seq).cmp(&(generation, seq)) {
+            Ordering::Less => return Ok(RemoteImportOutcome::IgnoredStale),
+            Ordering::Equal if payload_sha256 == sha => {
+                db.execute(
+                    "UPDATE sync_peer SET device_name=?2,imported_at_ms=?3,status='synced',
+                        error_text=NULL WHERE device_id=?1",
+                    params![id, payload.device_name, imported_at_ms],
+                )?;
+                return Ok(RemoteImportOutcome::Unchanged);
+            }
+            Ordering::Equal => {
+                db.execute(
+                    "UPDATE sync_peer SET imported_at_ms=?2,status='error',error_text=?3
+                     WHERE device_id=?1",
+                    params![id, imported_at_ms, "conflicting snapshot payload for same sequence"],
+                )?;
+                return Ok(RemoteImportOutcome::ConflictQuarantined);
+            }
+            Ordering::Greater => {}
+        }
+    }
+    db.execute(
+        "INSERT INTO sync_peer (device_id,group_id,device_name,generation,seq,exported_at_ms,
+            imported_at_ms,window_from_ms,window_to_ms,payload_sha256,status,error_text)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'synced',NULL)
+         ON CONFLICT(device_id) DO UPDATE SET group_id=excluded.group_id,
+            device_name=excluded.device_name,generation=excluded.generation,seq=excluded.seq,
+            exported_at_ms=excluded.exported_at_ms,imported_at_ms=excluded.imported_at_ms,
+            window_from_ms=excluded.window_from_ms,window_to_ms=excluded.window_to_ms,
+            payload_sha256=excluded.payload_sha256,status='synced',error_text=NULL",
+        params![id, payload.group_id, payload.device_name, payload.generation, payload.seq,
+                payload.exported_at_ms, imported_at_ms, payload.window_from_ms,
+                payload.window_to_ms, payload_sha256],
+    )?;
+    for sql in [
+        "DELETE FROM remote_usage_bucket WHERE device_id=?1",
+        "DELETE FROM remote_quota_observation WHERE device_id=?1",
+        "DELETE FROM remote_credit_observation WHERE device_id=?1",
+        "DELETE FROM remote_cache_candidate WHERE device_id=?1",
+    ] {
+        db.execute(sql, [id])?;
+    }
+    let mut buckets = db.prepare_cached(&format!(
+        "INSERT INTO remote_usage_bucket (device_id,provider,display_model,bucket_start_ms,
+            {METRIC_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
+    ))?;
+    for b in payload.hourly_buckets {
+        let m = b.metrics;
+        buckets.execute(params![
+            id, provider(b.provider), b.display_model, b.bucket_start_ms, m.request_count,
+            m.input_tokens, m.non_cached_input_tokens, m.cache_read_tokens,
+            m.cache_creation_tokens, m.output_tokens, m.reasoning_output_tokens, m.total_tokens,
+            m.priced_request_count, m.unpriced_request_count, m.priced_tokens, m.cost_micro_usd,
+            m.cache_savings_micro_usd,
+        ])?;
+    }
+    let mut quotas = db.prepare_cached(
+        "INSERT INTO remote_quota_observation (device_id,provider,target_id,period_kind,
+            effective_ms,event_time_ms,resets_at_ms,ingested_at_ms,observation_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    )?;
+    for q in payload.quotas {
+        let effective = q
+            .event_time_ms
+            .filter(|_| q.event_time_trusted)
+            .unwrap_or(q.ingested_at_ms);
+        quotas.execute(params![
+            id, provider(q.provider), q.target_id, serde_json::to_string(&q.period_kind)?,
+            effective, q.event_time_ms, q.resets_at_ms, q.ingested_at_ms, serde_json::to_string(&q)?,
+        ])?;
+    }
+    let mut credits = db.prepare_cached(
+        "INSERT INTO remote_credit_observation (device_id,provider,effective_ms,event_time_ms,
+            ingested_at_ms,plan_type,service_tier,state_json,account_confirmed)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    )?;
+    for c in payload.credits {
+        credits.execute(params![
+            id, provider(c.provider), c.event_time_ms.unwrap_or(c.ingested_at_ms), c.event_time_ms,
+            c.ingested_at_ms, c.plan_type, c.service_tier, serde_json::to_string(&c.state)?,
+            c.account_confirmed,
+        ])?;
+    }
+    let mut cache = db.prepare_cached(
+        "INSERT INTO remote_cache_candidate (device_id,provider,timestamp_ms,
+            non_cached_input_tokens,cache_read_tokens) VALUES (?1,?2,?3,?4,?5)",
+    )?;
+    for c in payload.latest_cache_candidates {
+        cache.execute(params![
+            id, provider(c.provider), c.timestamp_ms, c.non_cached_input_tokens, c.cache_read_tokens,
+        ])?;
+    }
+    Ok(RemoteImportOutcome::Imported)
+}
+
+fn merged_exact(
+    db: &Connection,
+    from: i64,
+    to: i64,
+    p: Option<ProviderId>,
+    scope: &DeviceScope,
+) -> Result<ExactRange> {
+    if from >= to {
+        return Err(StoreError::Invalid("empty time range"));
+    }
+    let left = from.checked_add((HOUR_MS - from.rem_euclid(HOUR_MS)) % HOUR_MS);
+    let right = to.checked_sub(to.rem_euclid(HOUR_MS));
+    let interior = left.zip(right).filter(|(a, b)| a < b);
+    let detail = |lo: &str, hi: &str| {
+        format!(
+            "SELECT provider,display_model,{METRIC_COLUMNS} FROM entry_metrics
+             WHERE timestamp_ms>={lo} AND timestamp_ms<{hi} AND (?3 IS NULL OR provider=?3)"
+        )
+    };
+    let remote_id = match scope {
+        DeviceScope::Remote(id) => Some(id.as_str()),
+        _ => None,
+    };
+    let mut parts = Vec::new();
+    if remote_id.is_none() {
+        if let Some((a, b)) = interior {
+            parts.push(format!(
+                "SELECT provider,display_model,{METRIC_COLUMNS} FROM usage_bucket
+                 WHERE bucket_kind='hour' AND bucket_start_ms>=?4 AND bucket_start_ms<?5
+                 AND (?3 IS NULL OR provider=?3)"
+            ));
+            if from < a {
+                parts.push(detail("?1", "?4"));
+            }
+            if b < to {
+                parts.push(detail("?5", "?2"));
+            }
+        } else {
+            parts.push(detail("?1", "?2"));
+        }
+    }
+    // Remote data has no edge detail. Aligned non-empty ranges are entirely interior.
+    if interior.is_some() && !matches!(scope, DeviceScope::LocalOnly) {
+        let device_filter = if remote_id.is_some() {
+            "AND device_id=?6"
+        } else {
+            ""
+        };
+        parts.push(format!(
+            "SELECT provider,display_model,{METRIC_COLUMNS} FROM remote_usage_bucket
+             WHERE bucket_start_ms>=?4 AND bucket_start_ms<?5 AND (?3 IS NULL OR provider=?3)
+             {device_filter}"
+        ));
+    }
+
+    let mut metrics = UsageMetrics::default();
+    let mut models = Vec::new();
+    if !parts.is_empty() {
+        let sql = format!(
+            "SELECT provider,display_model,{METRIC_SUMS} FROM ({})
+             GROUP BY provider,display_model ORDER BY sum(total_tokens) DESC,provider,display_model",
+            parts.join(" UNION ALL ")
+        );
+        let mut stmt = db.prepare_cached(&sql)?;
+        let filter = p.map(provider);
+        let mut rows = match (interior, remote_id) {
+            (Some((a, b)), Some(id)) => stmt.query(params![from, to, filter, a, b, id])?,
+            (Some((a, b)), None) => stmt.query(params![from, to, filter, a, b])?,
+            (None, _) => stmt.query(params![from, to, filter])?,
+        };
+        while let Some(row) = rows.next()? {
+            let part = read_metrics(row, 2)?;
+            metrics = metrics
+                .checked_add(&part)
+                .ok_or(StoreError::Invalid("aggregate overflow"))?;
+            models.push(ModelUsageDto {
+                provider: parse_provider(&row.get::<_, String>(0)?)?,
+                display_model: row.get(1)?,
+                metrics: part,
+            });
+        }
+    }
+    let partial = remote_id.is_none() && from < retained(db)?;
+    let coverage = exact_coverage(db, partial, p, scope)?;
+    Ok(ExactRange {
+        aggregate: AggregateDto {
+            from_ms: from,
+            to_ms: to,
+            metrics,
+            coverage,
+        },
+        models,
+        available_granularity: if partial {
+            QueryGranularity::Day
+        } else {
+            QueryGranularity::Hour
+        },
+    })
+}
+
+fn exact_coverage(
+    db: &Connection,
+    partial: bool,
+    p: Option<ProviderId>,
+    scope: &DeviceScope,
+) -> Result<Coverage> {
+    if let DeviceScope::Remote(id) = scope {
+        let status: Option<String> =
+            db.query_row("SELECT status FROM sync_peer WHERE device_id=?1", [id], |r| r.get(0))
+                .optional()?;
+        return Ok(match status.as_deref() {
+            Some("synced") => Coverage::Complete,
+            Some(_) => Coverage::Partial,
+            None => Coverage::Unknown,
+        });
+    }
+    if partial {
+        return Ok(Coverage::Partial);
+    }
+    let gaps: Option<bool> = db.query_row(
+        "SELECT max(scan_incomplete) FROM usage_source WHERE ?1 IS NULL OR provider=?1",
+        [p.map(provider)],
+        |row| row.get(0),
+    )?;
+    Ok(match gaps {
+        None => Coverage::Unknown,
+        Some(true) => Coverage::Partial,
+        Some(false) if matches!(scope, DeviceScope::All) => {
+            let errors: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_peer WHERE status<>'synced')",
+                [],
+                |row| row.get(0),
+            )?;
+            if errors {
+                Coverage::Partial
+            } else {
+                Coverage::Complete
+            }
+        }
+        Some(false) => Coverage::Complete,
+    })
+}
+
+fn trusted_quota_time(q: &QuotaObservation) -> Option<i64> {
+    q.event_time_ms.filter(|_| q.event_time_trusted)
+}
+
+fn quota_order(candidate: &QuotaObservation, current: &QuotaObservation) -> Ordering {
+    let candidate_time = trusted_quota_time(candidate);
+    let current_time = trusted_quota_time(current);
+    let trust_order = candidate_time.is_some().cmp(&current_time.is_some());
+    if trust_order != Ordering::Equal {
+        return trust_order;
+    }
+    if let (Some(a), Some(b)) = (candidate.resets_at_ms, current.resets_at_ms) {
+        if a.abs_diff(b) > RESET_TOLERANCE_MS {
+            return a.cmp(&b);
+        }
+    }
+    candidate
+        .event_time_ms
+        .cmp(&current.event_time_ms)
+        .then_with(|| match (candidate.used_pct, current.used_pct) {
+            (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        })
+        .then_with(|| candidate.ingested_at_ms.cmp(&current.ingested_at_ms))
+}
+
+fn period_key(period: QuotaPeriodKind) -> (u8, Option<u64>) {
+    match period {
+        QuotaPeriodKind::FiveHour => (0, None),
+        QuotaPeriodKind::Weekly => (1, None),
+        QuotaPeriodKind::Unknown(minutes) => (2, minutes),
+    }
+}
+
+fn resolve_quotas(
+    db: &Connection,
+    p: Option<ProviderId>,
+    local_device_name: Option<&str>,
+    now_ms: i64,
+    include_remote: bool,
+) -> Result<Vec<ResolvedQuota>> {
+    let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
+    let mut winners = BTreeMap::new();
+    let mut consider = |observation: QuotaObservation, source_device_name: Option<String>| {
+        let (period_rank, minutes) = period_key(observation.period_kind);
+        let key = (
+            provider(observation.provider),
+            period_rank,
+            observation.target_id.clone(),
+            minutes,
+        );
+        let candidate = ResolvedQuota {
+            observation,
+            source_device_name,
+        };
+        match winners.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(candidate);
+            }
+            Entry::Occupied(mut entry) => {
+                if quota_order(&candidate.observation, &entry.get().observation).is_gt() {
+                    entry.insert(candidate);
+                }
+            }
+        }
+    };
+    // Reset tolerance is pairwise. Traverse records in a reproducible order.
+    let mut local = db.prepare_cached(
+        "SELECT observation_json FROM quota_observation
+         WHERE (?1 IS NULL OR provider=?1) AND (event_time_ms IS NULL OR event_time_ms<=?2)
+         ORDER BY provider,scope_id,target_id,period_kind,effective_ms",
+    )?;
+    let mut rows = local.query(params![p.map(provider), cutoff])?;
+    while let Some(row) = rows.next()? {
+        let observation = serde_json::from_str(&row.get::<_, String>(0)?).map_err(json_column)?;
+        consider(observation, local_device_name.map(str::to_owned));
+    }
+    if include_remote {
+        let mut remote = db.prepare_cached(
+            "SELECT q.observation_json,q.device_id,p.device_name FROM remote_quota_observation q
+             JOIN sync_peer p ON p.device_id=q.device_id
+             WHERE (?1 IS NULL OR q.provider=?1) AND (q.event_time_ms IS NULL OR q.event_time_ms<=?2)
+             ORDER BY q.device_id,q.provider,q.target_id,q.period_kind",
+        )?;
+        let mut rows = remote.query(params![p.map(provider), cutoff])?;
+        while let Some(row) = rows.next()? {
+            let q: SyncQuotaObservation =
+                serde_json::from_str(&row.get::<_, String>(0)?).map_err(json_column)?;
+            consider(
+                QuotaObservation {
+                    provider: q.provider,
+                    scope_id: row.get(1)?,
+                    account_confirmed: q.account_confirmed,
+                    target_id: q.target_id,
+                    target_label: q.target_label,
+                    period_kind: q.period_kind,
+                    used_pct: q.used_pct,
+                    resets_at_ms: q.resets_at_ms,
+                    event_time_ms: q.event_time_ms,
+                    event_time_trusted: q.event_time_trusted,
+                    ingested_at_ms: q.ingested_at_ms,
+                    source_kind: q.source_kind,
+                },
+                Some(row.get(2)?),
+            );
+        }
+    }
+    Ok(winners.into_values().collect())
+}
+
+fn resolve_credit(
+    db: &Connection,
+    p: ProviderId,
+    now_ms: i64,
+    include_remote: bool,
+) -> Result<Option<CreditObservation>> {
+    const LOCAL: &str =
+        "SELECT scope_id,event_time_ms,ingested_at_ms,plan_type,service_tier,state_json,
+            account_confirmed,effective_ms,0 AS is_remote
+         FROM credit_observation WHERE provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
+    const REMOTE: &str =
+        "SELECT device_id,event_time_ms,ingested_at_ms,plan_type,service_tier,state_json,
+            account_confirmed,effective_ms,1 AS is_remote
+         FROM remote_credit_observation
+         WHERE provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
+    const ORDER: &str = "ORDER BY effective_ms DESC,ingested_at_ms DESC,is_remote,scope_id";
+    let sql = if include_remote {
+        format!("{LOCAL} UNION ALL {REMOTE} {ORDER}")
+    } else {
+        format!("{LOCAL} {ORDER}")
+    };
+    let mut stmt = db.prepare_cached(&sql)?;
+    let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
+    let mut rows = stmt.query(params![provider(p), cutoff])?;
+    let mut latest = None;
+    let mut state = None;
+    let mut plan = None;
+    let mut tier = None;
+    while let Some(row) = rows.next()? {
+        if plan.is_none() {
+            plan = row.get(3)?;
+        }
+        if tier.is_none() {
+            tier = row.get(4)?;
+        }
+        if state.is_none() {
+            let observation = CreditObservation {
+                provider: p,
+                scope_id: row.get(0)?,
+                event_time_ms: row.get(1)?,
+                ingested_at_ms: row.get(2)?,
+                plan_type: None,
+                service_tier: None,
+                state: serde_json::from_str(&row.get::<_, String>(5)?).map_err(json_column)?,
+                account_confirmed: row.get(6)?,
+            };
+            if observation.state != CreditState::Unknown {
+                state = Some(observation);
+            } else if latest.is_none() {
+                latest = Some(observation);
+            }
+        }
+        if state.is_some() && plan.is_some() && tier.is_some() {
+            break;
+        }
+    }
+    // The observation metadata follows the selected state.
+    Ok(state.or(latest).map(|mut c| {
+        c.plan_type = plan;
+        c.service_tier = tier;
+        c
+    }))
+}
+
+fn read_cache_candidate(row: &Row<'_>) -> rusqlite::Result<SyncCacheCandidate> {
+    Ok(SyncCacheCandidate {
+        provider: parse_provider(&row.get::<_, String>(0)?)?,
+        timestamp_ms: row.get(1)?,
+        non_cached_input_tokens: row.get(2)?,
+        cache_read_tokens: row.get(3)?,
+    })
+}
+
+fn local_cache_candidate(
+    db: &Connection,
+    p: Option<ProviderId>,
+    cutoff: i64,
+) -> Result<Option<SyncCacheCandidate>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT provider,timestamp_ms,non_cached_input_tokens,cache_read_tokens FROM usage_entry
+         WHERE (?1 IS NULL OR provider=?1) AND timestamp_ms<=?2
+         AND (non_cached_input_tokens+cache_read_tokens)>0
+         ORDER BY timestamp_ms DESC,rowid DESC LIMIT 1",
+    )?;
+    Ok(stmt
+        .query_row(params![p.map(provider), cutoff], read_cache_candidate)
+        .optional()?)
+}
+
+fn remote_cache_candidate(
+    db: &Connection,
+    p: Option<ProviderId>,
+    cutoff: i64,
+    device_id: Option<&str>,
+) -> Result<Option<SyncCacheCandidate>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT provider,timestamp_ms,non_cached_input_tokens,cache_read_tokens
+         FROM remote_cache_candidate WHERE (?1 IS NULL OR provider=?1) AND timestamp_ms<=?2
+         AND (?3 IS NULL OR device_id=?3) AND (non_cached_input_tokens+cache_read_tokens)>0
+         ORDER BY timestamp_ms DESC,device_id,provider LIMIT 1",
+    )?;
+    Ok(stmt
+        .query_row(params![p.map(provider), cutoff, device_id], read_cache_candidate)
+        .optional()?)
+}
+
+fn heatmap_level(tokens: u64, max_tokens: u64) -> u8 {
+    if tokens == 0 || max_tokens == 0 {
+        return 0;
+    }
+    let ratio = tokens as f64 / max_tokens as f64;
+    if ratio <= 0.25 {
+        1
+    } else if ratio <= 0.50 {
+        2
+    } else if ratio <= 0.75 {
+        3
+    } else {
+        4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CommitBatch, CommitMode, CommitOutcome, SourceState};
+    use std::sync::{atomic::AtomicBool, Arc};
+    use tokenpulse_core_domain::{
+        models::{PricingPrecision, TokenVector, UsageEntry},
+        quota::QuotaSourceKind,
+    };
+
+    const NOW: i64 = DAY_MS + 4 * HOUR_MS;
+    const CODEX: ProviderId = ProviderId::Codex;
+
+    fn export_params(include_credits: bool) -> ExportSyncParams {
+        ExportSyncParams {
+            group_id: "group".into(),
+            device_id: "local".into(),
+            device_name: "Local workstation".into(),
+            generation: 1,
+            seq: 7,
+            now_ms: NOW,
+            window_days: 2,
+            include_credits,
+        }
+    }
+
+    fn remote(id: &str, token_count: u64) -> DeviceSyncSnapshot {
+        let mut hourly_buckets = Vec::new();
+        if token_count != 0 {
+            hourly_buckets.push(SyncHourlyBucket {
+                provider: CODEX,
+                display_model: "GPT".into(),
+                bucket_start_ms: HOUR_MS,
+                metrics: UsageMetrics {
+                    request_count: 1,
+                    input_tokens: token_count,
+                    non_cached_input_tokens: token_count,
+                    total_tokens: token_count,
+                    priced_request_count: 1,
+                    priced_tokens: token_count,
+                    cost_micro_usd: 12,
+                    ..UsageMetrics::default()
+                },
+            });
+        }
+        DeviceSyncSnapshot {
+            payload: SyncSnapshotPayload {
+                schema_version: SYNC_SNAPSHOT_VERSION,
+                group_id: "group".into(),
+                device_id: id.into(),
+                device_name: format!("Device {id}"),
+                generation: 1,
+                seq: 2,
+                exported_at_ms: NOW,
+                window_from_ms: 0,
+                window_to_ms: NOW + HOUR_MS,
+                hourly_buckets,
+                quotas: Vec::new(),
+                credits: Vec::new(),
+                latest_cache_candidates: Vec::new(),
+            },
+            payload_sha256: "a".repeat(64),
+        }
+    }
+
+    fn quota(period: QuotaPeriodKind, event: i64, reset: i64, used_pct: f64) -> SyncQuotaObservation {
+        SyncQuotaObservation {
+            provider: CODEX,
+            target_id: "main".into(),
+            target_label: "Main".into(),
+            period_kind: period,
+            used_pct: Some(used_pct),
+            resets_at_ms: Some(reset),
+            event_time_ms: Some(event),
+            event_time_trusted: true,
+            ingested_at_ms: NOW,
+            source_kind: QuotaSourceKind::LocalLogSession,
+            account_confirmed: true,
+        }
+    }
+
+    fn local_quota(q: SyncQuotaObservation, scope: &str) -> QuotaObservation {
+        QuotaObservation {
+            provider: q.provider,
+            scope_id: scope.into(),
+            target_id: q.target_id,
+            target_label: q.target_label,
+            period_kind: q.period_kind,
+            used_pct: q.used_pct,
+            resets_at_ms: q.resets_at_ms,
+            event_time_ms: q.event_time_ms,
+            event_time_trusted: q.event_time_trusted,
+            ingested_at_ms: q.ingested_at_ms,
+            source_kind: q.source_kind,
+            account_confirmed: q.account_confirmed,
+        }
+    }
+
+    fn turn(id: &str, timestamp_ms: i64) -> UsageEntry {
+        UsageEntry {
+            raw_model: "Private raw label".into(),
+            display_model: "GPT".into(),
+            request_id: Some(id.into()),
+            identity_key: id.into(),
+            identity_origin: "session".into(),
+            identity_aliases: Vec::new(),
+            timestamp_ms,
+            provider: CODEX,
+            tokens: TokenVector {
+                input_tokens: 8,
+                non_cached_input_tokens: 6,
+                cache_read_tokens: 2,
+                ..TokenVector::default()
+            },
+            cost_micro_usd: Some(3),
+            cache_savings_micro_usd: Some(1),
+            price_rule_id: Some("rule".into()),
+            pricing_precision: PricingPrecision::Exact { rule_id: "rule".into() },
+            single_request_evidence: true,
+        }
+    }
+
+    fn commit_local(
+        store: &StoreHandle,
+        source_id: &str,
+        entries: Vec<UsageEntry>,
+        quotas: Vec<QuotaObservation>,
+        credits: Vec<CreditObservation>,
+    ) {
+        let outcome = store.commit(CommitBatch {
+            expected: Default::default(),
+            source: SourceState {
+                source_id: source_id.into(),
+                provider: CODEX,
+                current_path_hash: "hash".into(),
+                volume_serial: "volume".into(),
+                file_index: source_id.into(),
+                creation_time_100ns: None,
+                generation: 1,
+                committed_offset: 1,
+                version_token: "v1".into(),
+                checkpoint_json: "{}".into(),
+                resume_state_json: "{}".into(),
+                sealed_before_ms: None,
+                updated_at_ms: NOW,
+            },
+            mode: CommitMode::Tail,
+            entries,
+            identity_links: Vec::new(),
+            identity_seeds: Vec::new(),
+            quotas,
+            credits,
+        }).unwrap();
+        assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    }
+
+    fn credit(event: i64, state: CreditState, plan: Option<&str>, tier: Option<&str>) -> CreditObservation {
+        CreditObservation {
+            provider: CODEX,
+            scope_id: "private-scope".into(),
+            event_time_ms: Some(event),
+            ingested_at_ms: NOW,
+            plan_type: plan.map(str::to_owned),
+            service_tier: tier.map(str::to_owned),
+            state,
+            account_confirmed: true,
+        }
+    }
+
+    #[test]
+    fn export_is_local_only_and_aggregates_across_sources() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        let local = quota(QuotaPeriodKind::FiveHour, NOW - 2, NOW + HOUR_MS, 21.0);
+        let balance = CreditState::Limited { balance_text: Some(" 1.000 ".into()) };
+        commit_local(
+            &store,
+            "one",
+            vec![turn("first", HOUR_MS + 1), turn("next-hour", NOW + HOUR_MS)],
+            vec![local_quota(local.clone(), "first-session")],
+            vec![credit(NOW - 2, balance.clone(), Some("Pro"), None)],
+        );
+        commit_local(
+            &store,
+            "two",
+            vec![turn("second", HOUR_MS + 2)],
+            vec![local_quota(
+                quota(QuotaPeriodKind::FiveHour, NOW - 3, NOW + HOUR_MS, 50.0),
+                "second-session",
+            )],
+            vec![credit(NOW - 1, CreditState::Unknown, None, Some("Tier"))],
+        );
+        let mut peer = remote("remote", 200);
+        peer.payload.quotas.push(quota(QuotaPeriodKind::Weekly, NOW, NOW + 7 * DAY_MS, 40.0));
+        peer.payload.credits.push(SyncCreditObservation {
+            provider: CODEX,
+            event_time_ms: Some(NOW),
+            ingested_at_ms: NOW,
+            plan_type: Some("Remote Pro".into()),
+            service_tier: None,
+            state: CreditState::Unlimited,
+            account_confirmed: false,
+        });
+        peer.payload.latest_cache_candidates.push(SyncCacheCandidate {
+            provider: CODEX,
+            timestamp_ms: NOW + 2 * HOUR_MS,
+            non_cached_input_tokens: 1,
+            cache_read_tokens: 9,
+        });
+        store.upsert_remote_sync_snapshot(peer, NOW).unwrap();
+
+        let payload = store.export_local_sync_payload(export_params(true)).unwrap();
+        assert_eq!(payload.window_to_ms, NOW + HOUR_MS);
+        assert_eq!(payload.window_from_ms, NOW + HOUR_MS - 2 * DAY_MS);
+        assert_eq!(payload.hourly_buckets.len(), 1);
+        assert_eq!(payload.hourly_buckets[0].metrics.request_count, 2);
+        assert_eq!(payload.hourly_buckets[0].metrics.total_tokens, 16);
+        assert_eq!(payload.quotas, vec![local]);
+        assert_eq!(payload.credits.len(), 1);
+        assert_eq!(payload.credits[0].state, balance);
+        assert_eq!(payload.credits[0].plan_type.as_deref(), Some("Pro"));
+        assert_eq!(payload.credits[0].service_tier.as_deref(), Some("Tier"));
+        assert_eq!(payload.latest_cache_candidates.len(), 1);
+        assert_eq!(payload.latest_cache_candidates[0].timestamp_ms, NOW + HOUR_MS);
+        assert!(store.export_local_sync_payload(export_params(false)).unwrap().credits.is_empty());
+
+        let merged = store.query_merged_credit(CODEX, NOW).unwrap().unwrap();
+        assert_eq!(merged.state, CreditState::Unlimited);
+        assert_eq!(merged.plan_type.as_deref(), Some("Remote Pro"));
+        assert_eq!(merged.service_tier.as_deref(), Some("Tier"));
+        let json = serde_json::to_string(&payload).unwrap();
+        for private in ["private-scope", "first-session", "Private raw label", "Remote Pro"] {
+            assert!(!json.contains(private));
+        }
+    }
+
+    #[test]
+    fn remote_import_is_atomic_and_recovers_from_sequence_conflicts() {
+        use RemoteImportOutcome::*;
+        let store = StoreHandle::open_in_memory().unwrap();
+        let original = remote("peer", 20);
+        let scope = DeviceScope::Remote("peer".into());
+        let current = || store.query_merged_exact_range(0, DAY_MS, None, scope.clone()).unwrap();
+        assert_eq!(store.upsert_remote_sync_snapshot(original.clone(), NOW).unwrap(), Imported);
+        let mut duplicate = original.clone();
+        duplicate.payload.device_name = "Renamed".into();
+        assert_eq!(store.upsert_remote_sync_snapshot(duplicate, NOW + 1).unwrap(), Unchanged);
+
+        let mut stale = remote("peer", 200);
+        stale.payload.generation = 0;
+        stale.payload.seq = u64::MAX;
+        assert_eq!(store.upsert_remote_sync_snapshot(stale, NOW + 2).unwrap(), IgnoredStale);
+        let mut older_sequence = remote("peer", 200);
+        older_sequence.payload.seq -= 1;
+        assert_eq!(store.upsert_remote_sync_snapshot(older_sequence, NOW + 3).unwrap(), IgnoredStale);
+
+        let mut conflict = remote("peer", 100);
+        conflict.payload_sha256 = "b".repeat(64);
+        for time in [NOW + 4, NOW + 5] {
+            assert_eq!(store.upsert_remote_sync_snapshot(conflict.clone(), time).unwrap(), ConflictQuarantined);
+            assert_eq!(current().aggregate.coverage, Coverage::Partial);
+            assert_eq!(current().aggregate.metrics.total_tokens, 20);
+        }
+        assert_eq!(store.upsert_remote_sync_snapshot(original, NOW + 6).unwrap(), Unchanged);
+        assert_eq!(current().aggregate.coverage, Coverage::Complete);
+
+        conflict.payload.seq += 1;
+        let mut invalid = conflict.clone();
+        invalid.payload.hourly_buckets.push(invalid.payload.hourly_buckets[0].clone());
+        assert!(store.upsert_remote_sync_snapshot(invalid, NOW + 7).is_err());
+        assert_eq!(current().aggregate.metrics.total_tokens, 20);
+        assert_eq!(store.upsert_remote_sync_snapshot(conflict, NOW + 8).unwrap(), Imported);
+        assert_eq!(current().aggregate.metrics.total_tokens, 100);
+    }
+
+    #[test]
+    fn quotas_merge_across_devices_and_follow_window_resets() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        let short_reset = NOW + HOUR_MS;
+        let weekly_reset = NOW + 6 * DAY_MS;
+        let five_hour = QuotaPeriodKind::FiveHour;
+        let weekly = QuotaPeriodKind::Weekly;
+        commit_local(
+            &store, "source", Vec::new(),
+            vec![
+                local_quota(quota(five_hour, NOW - 1, short_reset, 90.0), "a"),
+                local_quota(quota(weekly, NOW - 2, weekly_reset, 40.0), "b"),
+            ],
+            Vec::new(),
+        );
+        let mut peer = remote("peer", 0);
+        let mut untrusted = quota(five_hour, NOW, short_reset + 8 * HOUR_MS, 100.0);
+        untrusted.event_time_trusted = false;
+        let mut future = remote("future", 0);
+        future.payload.quotas = vec![
+            untrusted,
+            quota(weekly, NOW + FUTURE_TOLERANCE_MS + 1, weekly_reset + DAY_MS, 100.0),
+        ];
+        store.upsert_remote_sync_snapshot(future, NOW).unwrap();
+        peer.payload.quotas = vec![
+            quota(five_hour, NOW - 2, short_reset + 120_000, 100.0),
+            quota(weekly, NOW - 1, weekly_reset, 50.0),
+        ];
+        store.upsert_remote_sync_snapshot(peer.clone(), NOW).unwrap();
+
+        let merged = || store.query_merged_quotas(Some(CODEX), "This PC", NOW).unwrap();
+        let rows = merged();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].observation.period_kind, five_hour);
+        assert_eq!(rows[0].source_device_name.as_deref(), Some("This PC"));
+        assert_eq!(rows[1].observation.period_kind, weekly);
+        assert_eq!(rows[1].source_device_name.as_deref(), Some("Device peer"));
+
+        peer.payload.seq += 1;
+        peer.payload.quotas[0].resets_at_ms = Some(short_reset + 120_001);
+        peer.payload.quotas[0].used_pct = Some(2.0);
+        store.upsert_remote_sync_snapshot(peer, NOW).unwrap();
+        let rows = merged();
+        assert_eq!(rows[0].observation.used_pct, Some(2.0));
+        assert_eq!(rows[0].source_device_name.as_deref(), Some("Device peer"));
+        assert_eq!(rows[1].observation.used_pct, Some(50.0));
+    }
+
+    #[test]
+    fn usage_merges_full_remote_hours_with_local_edges_and_filters() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        commit_local(
+            &store, "source",
+            vec![turn("left", 100), turn("interior", HOUR_MS + 50), turn("right", 2 * HOUR_MS + 5)],
+            Vec::new(), Vec::new(),
+        );
+        let mut one = remote("one", 50);
+        let mut edge = one.payload.hourly_buckets[0].clone();
+        edge.bucket_start_ms = 0;
+        one.payload.hourly_buckets.push(edge);
+        one.payload.latest_cache_candidates.push(SyncCacheCandidate {
+            provider: CODEX,
+            timestamp_ms: 3 * HOUR_MS,
+            non_cached_input_tokens: 1,
+            cache_read_tokens: 3,
+        });
+        store.upsert_remote_sync_snapshot(one, NOW).unwrap();
+        let mut two = remote("two", 10);
+        two.payload.hourly_buckets[0].provider = ProviderId::Antigravity;
+        two.payload.hourly_buckets[0].display_model = "Other".into();
+        store.upsert_remote_sync_snapshot(two, NOW).unwrap();
+
+        let range = |scope, p| store.query_merged_exact_range(1, 2 * HOUR_MS + 20, p, scope).unwrap();
+        let all = range(DeviceScope::All, None);
+        assert_eq!(all.aggregate.metrics.total_tokens, 84);
+        assert_eq!(all.aggregate.metrics.request_count, 5);
+        assert_eq!(all.models.iter().map(|m| m.metrics.total_tokens).collect::<Vec<_>>(), [74, 10]);
+        assert_eq!(all.aggregate.coverage, Coverage::Complete);
+        assert_eq!(range(DeviceScope::All, Some(CODEX)).aggregate.metrics.total_tokens, 74);
+        assert_eq!(range(DeviceScope::Remote("one".into()), None).aggregate.metrics.total_tokens, 50);
+        assert_eq!(range(DeviceScope::LocalOnly, None), store.query_exact_range(1, 2 * HOUR_MS + 20, None).unwrap());
+        assert!(store.query_merged_exact_range(1, HOUR_MS, None, DeviceScope::Remote("one".into())).unwrap().models.is_empty());
+        assert_eq!(store.query_merged_exact_range(0, HOUR_MS, None, DeviceScope::Remote("missing".into())).unwrap().aggregate.coverage, Coverage::Unknown);
+
+        store.record_remote_peer_error("one", "group", "One", NOW, "read failed").unwrap();
+        assert_eq!(range(DeviceScope::All, None).aggregate.coverage, Coverage::Partial);
+        assert_eq!(range(DeviceScope::Remote("one".into()), None).aggregate.metrics.total_tokens, 50);
+        assert_eq!(store.query_merged_latest_turn_cache_ratio(Some(CODEX), DeviceScope::All, NOW).unwrap(), Some(0.75));
+        assert_eq!(store.query_merged_latest_turn_cache_ratio(None, DeviceScope::LocalOnly, NOW).unwrap(), Some(0.25));
+        let days = store.query_merged_daily_heatmap(
+            NOW, 2, TimeZoneSpec::FixedOffset { offset_minutes: 0 }, None, DeviceScope::Remote("one".into()),
+        ).unwrap();
+        assert_eq!((days[0].total_tokens, days[0].level, days[1].level), (100, 4, 0));
+        let cancelled = store.with_cancellation(Arc::new(AtomicBool::new(true)));
+        assert!(matches!(
+            cancelled.query_merged_exact_range(0, DAY_MS, None, DeviceScope::All),
+            Err(StoreError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn device_summaries_are_ordered_and_peer_removal_cascades() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        commit_local(&store, "source", vec![turn("today", NOW)], Vec::new(), Vec::new());
+        let mut old = remote("old", 20);
+        old.payload.exported_at_ms = NOW - DAY_MS - 1;
+        let mut threshold = remote("threshold", 12);
+        threshold.payload.exported_at_ms = NOW - DAY_MS;
+        let mut other_group = remote("other", 40);
+        other_group.payload.group_id = "different".into();
+        store.upsert_remote_sync_snapshot(old, NOW - 1).unwrap();
+        store.upsert_remote_sync_snapshot(threshold, NOW).unwrap();
+        store.upsert_remote_sync_snapshot(other_group, NOW).unwrap();
+
+        store.record_remote_peer_error("error", "group", "Broken", NOW, "missing file").unwrap();
+        let summaries = || store.query_device_summaries(
+            NOW, 0, 2 * DAY_MS, DAY_MS, 2 * DAY_MS, Some(CODEX),
+            LocalDeviceMeta {
+                device_id: "local".into(),
+                device_name: "This PC".into(),
+                last_synced_at_ms: NOW - 10,
+            },
+        ).unwrap();
+        let rows = summaries();
+        assert_eq!(rows.iter().map(|row| row.device_id.as_str()).collect::<Vec<_>>(),
+                   ["local", "other", "threshold", "old", "error"]);
+        assert!(rows[0].is_local);
+        assert_eq!(rows[0].status, DeviceSyncStatus::Local);
+        assert_eq!(rows[0].today_tokens, 8);
+        assert_eq!(rows[0].last_synced_at_ms, NOW - 10);
+        assert_eq!(rows[2].status, DeviceSyncStatus::Synced);
+        assert_eq!(rows[3].status, DeviceSyncStatus::Stale);
+        assert_eq!(rows[3].last_synced_at_ms, NOW - DAY_MS - 1);
+        assert_eq!(rows[3].selected_range_tokens, 20);
+        assert_eq!(rows[3].selected_range_requests, 1);
+        assert_eq!(rows[3].selected_range_cost_micro_usd, 12);
+        assert_eq!(rows[4].status, DeviceSyncStatus::Error);
+        assert_eq!(rows[4].selected_range_tokens, 0);
+
+        let mut recovery = remote("error", 15);
+        recovery.payload.generation = 0;
+        recovery.payload.seq = 0;
+        assert_eq!(store.upsert_remote_sync_snapshot(recovery, NOW).unwrap(), RemoteImportOutcome::Imported);
+        assert_eq!(store.prune_remote_peers("group", &["old".into(), "other".into()]).unwrap(), 3);
+        assert_eq!(summaries().len(), 2);
+        assert_eq!(store.clear_remote_peers().unwrap(), 1);
+        assert_eq!(store.clear_remote_peers().unwrap(), 0);
+        assert_eq!(summaries().len(), 1);
+        assert!(store.query_merged_exact_range(0, DAY_MS, None, DeviceScope::All).unwrap().models.is_empty());
+    }
+}
+
+
+

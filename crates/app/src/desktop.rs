@@ -1,13 +1,14 @@
 use crate::{
-    config_store::{load_state, save_state, AppPaths, PersistedState},
-    export_dialog::save_export,
+    config_store::{default_device_name, load_state, save_state, AppPaths, PersistedState},
+    export_dialog::{pick_sync_folder, save_export},
+    folder_sync::{sync_folder_once, validate_sync_root, SyncRuntimeState},
     pipeline::{sync_antigravity_once, sync_codex_once},
     single_instance::{activate_message_id, InstanceGuard},
 };
 use std::{
     cell::RefCell,
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -19,8 +20,8 @@ use std::{
 use tokenpulse_core_domain::{
     config::{AppConfig, DisplayPlacement, Language, Theme},
     dto::{
-        Coverage, DashboardSnapshotDto, OverlaySnapshotDto, PrivacyBadge, QuotaBarDto,
-        PROTOCOL_VERSION,
+        Coverage, CreditCardDto, DashboardSnapshotDto, OverlaySnapshotDto, PrivacyBadge,
+        ProviderCardDto, QuotaBarDto, PROTOCOL_VERSION,
     },
     models::ProviderId,
     quota::{
@@ -35,7 +36,9 @@ use tokenpulse_scheduler::{
     power::{CancelToken, CancellationController, PauseReason, ResumeAction},
     watcher::{DirectoryWatcher, WatchEvent},
 };
-use tokenpulse_store_sqlite::{ExactRange, ExportFormat, StoreHandle, TimeZoneSpec};
+use tokenpulse_store_sqlite::{
+    DeviceScope, ExactRange, ExportFormat, LocalDeviceMeta, StoreHandle, TimeZoneSpec,
+};
 use tokenpulse_ui_detail_web::{DetailHostError, DetailWindowHost, HostCommand};
 use tokenpulse_ui_win32::{
     self as native, format_reset_duration, is_pro_plan, OverlayMode, OverlayWindow,
@@ -97,13 +100,25 @@ impl Gate {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
+struct SyncShared {
+    device_id: String,
+    device_name: String,
+    generation: u64,
+    seq: u64,
+    last_published_at_ms: Option<i64>,
+    last_error: Option<String>,
+    sync_enabled: bool,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
 struct Filter {
     provider: Option<ProviderId>,
     days: u32,
+    device_id: Option<String>,
 }
 impl Filter {
-    fn new(provider: &str, range: &str) -> AppResult<Self> {
+    fn new(provider: &str, range: &str, device_id: Option<String>) -> AppResult<Self> {
         Ok(Self {
             provider: match provider {
                 "all" => None,
@@ -117,7 +132,16 @@ impl Filter {
                 "30d" => 30,
                 _ => return Err("Invalid range".into()),
             },
+            device_id,
         })
+    }
+    fn device_scope(&self, local_device_id: &str) -> DeviceScope {
+        match self.device_id.as_deref() {
+            None => DeviceScope::All,
+            Some("local") => DeviceScope::LocalOnly,
+            Some(id) if id == local_device_id => DeviceScope::LocalOnly,
+            Some(id) => DeviceScope::Remote(id.to_owned()),
+        }
     }
 }
 
@@ -131,11 +155,21 @@ fn utc_bounds(now: i64, days: u32) -> (i64, i64) {
     (end - i64::from(days.max(1)) * DAY, end)
 }
 
+fn forbidden_sync_roots(app_data_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![app_data_dir.to_path_buf()];
+    if let Ok(codex) = CodexRoots::from_env() {
+        roots.push(codex.home);
+    }
+    if let Ok(ag) = AntigravityRoots::from_env() {
+        roots.push(ag.brain_dir);
+    }
+    roots
+}
+
 struct Frame {
     overlay: OverlaySnapshotDto,
     ag_today_tokens: Option<u64>,
     quotas: Vec<QuotaObservation>,
-    scope: Option<String>,
 }
 
 fn effective(q: &QuotaObservation) -> i64 {
@@ -144,52 +178,41 @@ fn effective(q: &QuotaObservation) -> i64 {
         .unwrap_or(q.ingested_at_ms)
 }
 
-fn cached_frame(store: &StoreHandle, now: i64) -> AppResult<Frame> {
+fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<Frame> {
     let (lo, hi) = utc_bounds(now, 1);
     let today = store
-        .query_exact_range(lo, hi, None)
+        .query_merged_exact_range(lo, hi, None, DeviceScope::All)
         .map_err(err)?
         .aggregate;
     let ag = store
-        .query_exact_range(lo, hi, Some(ProviderId::Antigravity))
+        .query_merged_exact_range(lo, hi, Some(ProviderId::Antigravity), DeviceScope::All)
         .map_err(err)?
         .aggregate;
-    let mut quotas = store
-        .latest_quotas(Some(ProviderId::Codex), None)
+    let resolved_quotas = store
+        .query_merged_quotas(Some(ProviderId::Codex), &sync.device_name, now)
         .map_err(err)?;
-    let scope = quotas
-        .iter()
-        .max_by_key(|q| effective(q))
-        .map(|q| q.scope_id.clone());
-    let scope = match scope {
-        Some(id) => Some(id),
-        None => store
-            .latest_credits(Some(ProviderId::Codex), None)
-            .map_err(err)?
-            .into_iter()
-            .max_by_key(|c| c.event_time_ms.unwrap_or(c.ingested_at_ms))
-            .map(|c| c.scope_id),
-    };
-    quotas.retain(|q| Some(&q.scope_id) == scope.as_ref());
     let codex_plan_type = store
-        .latest_credits(Some(ProviderId::Codex), scope.clone())
+        .query_merged_credit(ProviderId::Codex, now)
         .map_err(err)?
-        .into_iter()
-        .max_by_key(|c| c.event_time_ms.unwrap_or(c.ingested_at_ms))
         .and_then(|c| c.plan_type);
     let metrics = today.metrics;
     let prompt =
         u128::from(metrics.non_cached_input_tokens) + u128::from(metrics.cache_read_tokens);
     let overlay = OverlaySnapshotDto {
         protocol_version: PROTOCOL_VERSION,
-        codex: quotas
+        codex: resolved_quotas
             .iter()
-            .map(|q| QuotaBarDto {
-                target_label: q.target_label.clone(),
-                period_kind: q.period_kind,
-                state: q.window_state(now),
-                observed_at_ms: Some(effective(q)),
-                account_confirmed: q.account_confirmed,
+            .map(|rq| QuotaBarDto {
+                target_label: rq.observation.target_label.clone(),
+                period_kind: rq.observation.period_kind,
+                state: rq.observation.window_state(now),
+                observed_at_ms: Some(effective(&rq.observation)),
+                account_confirmed: rq.observation.account_confirmed,
+                source_device_name: if sync.sync_enabled {
+                    rq.source_device_name.clone()
+                } else {
+                    None
+                },
             })
             .collect(),
         codex_plan_type,
@@ -197,54 +220,144 @@ fn cached_frame(store: &StoreHandle, now: i64) -> AppResult<Frame> {
         today_tokens: (today.coverage != Coverage::Unknown).then_some(metrics.total_tokens),
         today_coverage: today.coverage,
         cache_hit_ratio: (prompt > 0).then(|| metrics.cache_read_tokens as f64 / prompt as f64),
-        latest_turn_cache_hit_ratio: store.latest_turn_cache_hit_ratio(None).map_err(err)?,
-        privacy_badge: PrivacyBadge::LocalOnly,
+        latest_turn_cache_hit_ratio: store
+            .query_merged_latest_turn_cache_ratio(None, DeviceScope::All, now)
+            .map_err(err)?,
+        privacy_badge: if sync.sync_enabled {
+            PrivacyBadge::FolderSyncEnabled
+        } else {
+            PrivacyBadge::LocalOnly
+        },
         updated_at_ms: now,
     };
+    let quotas = resolved_quotas
+        .into_iter()
+        .map(|rq| rq.observation)
+        .collect();
     Ok(Frame {
         overlay,
         quotas,
-        scope,
         ag_today_tokens: (ag.coverage != Coverage::Unknown).then_some(ag.metrics.total_tokens),
     })
 }
 
-fn selected_range(store: &StoreHandle, now: i64, filter: Filter) -> AppResult<ExactRange> {
+fn selected_range(
+    store: &StoreHandle,
+    sync: &SyncShared,
+    now: i64,
+    filter: &Filter,
+) -> AppResult<ExactRange> {
     let (lo, hi) = utc_bounds(now, filter.days);
     store
-        .query_exact_range(lo, hi, filter.provider)
+        .query_merged_exact_range(lo, hi, filter.provider, filter.device_scope(&sync.device_id))
         .map_err(err)
 }
 
 fn dashboard(
     store: &StoreHandle,
+    sync: &SyncShared,
     now: i64,
-    scope: Option<String>,
-    filter: Filter,
+    filter: &Filter,
 ) -> AppResult<DashboardSnapshotDto> {
-    let mut d = store
-        .query_dashboard_snapshot(now, calendar(), scope)
+    let scope = filter.device_scope(&sync.device_id);
+    let (today_lo, today_hi) = utc_bounds(now, 1);
+    let (d7_lo, d7_hi) = utc_bounds(now, 7);
+    let (d30_lo, d30_hi) = utc_bounds(now, 30);
+    let (sel_lo, sel_hi) = utc_bounds(now, filter.days);
+
+    let today_range = store
+        .query_merged_exact_range(today_lo, today_hi, filter.provider, scope.clone())
         .map_err(err)?;
-    if let Some(p) = filter.provider {
-        for aggregate in [&mut d.today, &mut d.last_7_days, &mut d.last_30_days] {
-            *aggregate = store
-                .query_exact_range(aggregate.from_ms, aggregate.to_ms, Some(p))
-                .map_err(err)?
-                .aggregate;
+    let last_7_days = store
+        .query_merged_exact_range(d7_lo, d7_hi, filter.provider, scope.clone())
+        .map_err(err)?
+        .aggregate;
+    let last_30_days = store
+        .query_merged_exact_range(d30_lo, d30_hi, filter.provider, scope.clone())
+        .map_err(err)?
+        .aggregate;
+    let model_distribution = if filter.days <= 1 {
+        today_range.models
+    } else {
+        store
+            .query_merged_exact_range(sel_lo, sel_hi, filter.provider, scope.clone())
+            .map_err(err)?
+            .models
+    };
+    let mut providers = Vec::new();
+    for p in [ProviderId::Codex, ProviderId::Antigravity] {
+        if filter.provider.is_some_and(|wanted| wanted != p) {
+            continue;
         }
-        d.priced_token_coverage_ratio = d.today.metrics.priced_token_coverage_ratio();
-        d.latest_turn_cache_hit_ratio = store.latest_turn_cache_hit_ratio(Some(p)).map_err(err)?;
-        d.providers.retain(|card| card.provider == p);
-    }
-    if filter.provider.is_some() || filter.days > 1 {
-        d.model_distribution = selected_range(store, now, filter)?.models;
-    }
-    if filter.provider.is_some() {
-        d.daily_heatmap = store
-            .query_daily_heatmap(now, 30, calendar(), filter.provider)
+        let quotas = store
+            .query_merged_quotas(Some(p), &sync.device_name, now)
             .map_err(err)?;
+        let credit = store.query_merged_credit(p, now).map_err(err)?;
+        providers.push(ProviderCardDto {
+            provider: p,
+            availability: ProviderAvailability::CachedOnly,
+            quotas: quotas
+                .into_iter()
+                .map(|rq| QuotaBarDto {
+                    state: rq.observation.window_state(now),
+                    observed_at_ms: Some(effective(&rq.observation)),
+                    target_label: rq.observation.target_label,
+                    period_kind: rq.observation.period_kind,
+                    account_confirmed: rq.observation.account_confirmed,
+                    source_device_name: if sync.sync_enabled {
+                        rq.source_device_name
+                    } else {
+                        None
+                    },
+                })
+                .collect(),
+            credits: credit.map(|c| CreditCardDto {
+                state: c.state,
+                plan_type: c.plan_type,
+                service_tier: c.service_tier,
+                event_time_ms: c.event_time_ms,
+                ingested_at_ms: c.ingested_at_ms,
+                account_confirmed: c.account_confirmed,
+            }),
+        });
     }
-    Ok(d)
+    let latest_turn_cache_hit_ratio = store
+        .query_merged_latest_turn_cache_ratio(filter.provider, scope.clone(), now)
+        .map_err(err)?;
+    let daily_heatmap = store
+        .query_merged_daily_heatmap(now, 30, calendar(), filter.provider, scope)
+        .map_err(err)?;
+    let devices = store
+        .query_device_summaries(
+            now,
+            sel_lo,
+            sel_hi,
+            today_lo,
+            today_hi,
+            filter.provider,
+            LocalDeviceMeta {
+                device_id: sync.device_id.clone(),
+                device_name: sync.device_name.clone(),
+                last_synced_at_ms: sync.last_published_at_ms.unwrap_or(now),
+            },
+        )
+        .map_err(err)?;
+    Ok(DashboardSnapshotDto {
+        protocol_version: PROTOCOL_VERSION,
+        priced_token_coverage_ratio: today_range.aggregate.metrics.priced_token_coverage_ratio(),
+        latest_turn_cache_hit_ratio,
+        daily_heatmap,
+        today: today_range.aggregate,
+        last_7_days,
+        last_30_days,
+        model_distribution,
+        providers,
+        devices,
+        selected_device_id: filter.device_id.clone(),
+        sync_last_published_at_ms: sync.last_published_at_ms,
+        sync_error: sync.last_error.clone(),
+        updated_at_ms: now,
+    })
 }
 
 enum Read {
@@ -256,6 +369,7 @@ enum Read {
 enum Work {
     Watch(WatchEvent),
     Refresh { full: bool },
+    SyncNow,
     Stop,
 }
 impl From<WatchEvent> for Work {
@@ -266,6 +380,7 @@ impl From<WatchEvent> for Work {
 enum Event {
     Cached(Box<Frame>),
     Synced(CancelToken, Box<(Frame, DashboardSnapshotDto)>),
+    SyncSeqAdvanced(u64),
     Detail(u64, Arc<AtomicBool>, Box<DashboardSnapshotDto>),
     Export(u64, Arc<AtomicBool>, ExportFormat, Box<ExactRange>),
     Web(u64, HostCommand),
@@ -294,19 +409,24 @@ impl Mailbox {
     }
 }
 
-fn read_loop(store: StoreHandle, rx: Receiver<Read>, ui: Mailbox, shutdown: Arc<AtomicBool>) {
+fn read_loop(
+    store: StoreHandle,
+    sync_shared: Arc<Mutex<SyncShared>>,
+    rx: Receiver<Read>,
+    ui: Mailbox,
+    shutdown: Arc<AtomicBool>,
+) {
     let reader = store.with_cancellation(shutdown.clone());
-    let mut scope = None;
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         let now = now_ms();
+        let sync = sync_shared.lock().unwrap().clone();
         match job {
             Read::Stop => break,
-            Read::Initial => match cached_frame(&reader, now) {
+            Read::Initial => match cached_frame(&reader, &sync, now) {
                 Ok(frame) => {
-                    scope.clone_from(&frame.scope);
                     ui.post(Event::Cached(Box::new(frame)));
                 }
                 Err(e) => {
@@ -319,13 +439,12 @@ fn read_loop(store: StoreHandle, rx: Receiver<Read>, ui: Mailbox, shutdown: Arc<
                     continue;
                 }
                 let live = store.with_cancellation(flag);
-                let result = cached_frame(&live, now).and_then(|f| {
-                    let d = dashboard(&live, now, f.scope.clone(), Filter::default())?;
+                let result = cached_frame(&live, &sync, now).and_then(|f| {
+                    let d = dashboard(&live, &sync, now, &Filter::default())?;
                     Ok((f, d))
                 });
                 token.publish_if_current(|| match result {
                     Ok(pair) => {
-                        scope.clone_from(&pair.0.scope);
                         ui.post(Event::Synced(token.clone(), Box::new(pair)));
                     }
                     Err(error) => ui.post(Event::Error(error)),
@@ -337,10 +456,10 @@ fn read_loop(store: StoreHandle, rx: Receiver<Read>, ui: Mailbox, shutdown: Arc<
                 }
                 let reader = store.with_cancellation(flag.clone());
                 let result = if let Some(format) = format {
-                    selected_range(&reader, now, filter)
+                    selected_range(&reader, &sync, now, &filter)
                         .map(|r| Event::Export(id, flag.clone(), format, Box::new(r)))
                 } else {
-                    dashboard(&reader, now, scope.clone(), filter)
+                    dashboard(&reader, &sync, now, &filter)
                         .map(|d| Event::Detail(id, flag.clone(), Box::new(d)))
                 };
                 if !flag.load(Ordering::Acquire) {
@@ -353,7 +472,9 @@ fn read_loop(store: StoreHandle, rx: Receiver<Read>, ui: Mailbox, shutdown: Arc<
 
 fn scan_loop(
     store: &StoreHandle,
+    data_dir: &Path,
     settings: &Mutex<AppConfig>,
+    sync_shared: &Mutex<SyncShared>,
     gate: &Gate,
     tx: Sender<Work>,
     rx: Receiver<Work>,
@@ -362,11 +483,18 @@ fn scan_loop(
 ) -> AppResult<()> {
     let codex = CodexRoots::from_env().map_err(err);
     let ag = AntigravityRoots::from_env().map_err(err);
+    let forbidden_roots = forbidden_sync_roots(data_dir);
     let mut scanners: HashMap<String, AntigravityScanner> = HashMap::new();
     let mut watcher: Option<DirectoryWatcher<Work>> = None;
+    let mut sync_watcher: Option<(PathBuf, DirectoryWatcher<Work>)> = None;
+    let mut sync_runtime = {
+        let s = sync_shared.lock().unwrap();
+        SyncRuntimeState::new(s.device_id.clone(), s.generation, s.seq)
+    };
     let mut queue = DebounceQueue::new(Default::default());
     let mut periodic = Instant::now() + FALLBACK;
     let mut full = false;
+    let mut force_sync = false;
     let mut started = false;
     loop {
         let now = Instant::now();
@@ -379,6 +507,7 @@ fn scan_loop(
         if !queue.drain_ready(now).is_empty() {
             if let Some((token, flag)) = gate.begin() {
                 let rebuild = std::mem::take(&mut full);
+                let publish_now = std::mem::take(&mut force_sync);
                 // The fixed pipeline API has no scan-cancellation parameter.
                 // A call already inside a file may finish and commit. Check the
                 // generation again before starting another provider or publishing.
@@ -421,6 +550,76 @@ fn scan_loop(
                     }
                 }
                 if !token.is_cancelled() {
+                    let sync_now_ms = now_ms();
+                    let sync_res = sync_folder_once(
+                        &config.folder_sync,
+                        &mut sync_runtime,
+                        &live,
+                        &forbidden_roots,
+                        sync_now_ms,
+                        publish_now,
+                    );
+                    let dev_name = if config.folder_sync.device_name.trim().is_empty() {
+                        default_device_name()
+                    } else {
+                        config.folder_sync.device_name.clone()
+                    };
+                    match sync_res {
+                        Ok(outcome) => {
+                            {
+                                let mut shared = sync_shared.lock().unwrap();
+                                shared.device_name = dev_name;
+                                shared.seq = sync_runtime.seq;
+                                shared.last_published_at_ms = outcome.published_at_ms;
+                                shared.sync_enabled = config.folder_sync.enabled
+                                    && config.folder_sync.sync_dir.is_some();
+                                shared.last_error = if outcome.peer_errors > 0 {
+                                    Some(format!(
+                                        "{} peer snapshot(s) failed validation",
+                                        outcome.peer_errors
+                                    ))
+                                } else {
+                                    None
+                                };
+                            }
+                            if outcome.seq_advanced {
+                                ui.post(Event::SyncSeqAdvanced(sync_runtime.seq));
+                            }
+                            match outcome.active_watch_dir {
+                                Some(watch_dir) => {
+                                    let needs_rebind = sync_watcher
+                                        .as_ref()
+                                        .is_none_or(|(dir, _)| dir != &watch_dir);
+                                    if needs_rebind {
+                                        if let Some((_, mut old_w)) = sync_watcher.take() {
+                                            let _ = old_w.stop();
+                                        }
+                                        if let Ok(w) =
+                                            DirectoryWatcher::start(&watch_dir, tx.clone())
+                                        {
+                                            sync_watcher = Some((watch_dir, w));
+                                        }
+                                    } else if let Some((_, w)) = &mut sync_watcher {
+                                        let _ = w.refresh();
+                                    }
+                                }
+                                None => {
+                                    if let Some((_, mut old_w)) = sync_watcher.take() {
+                                        let _ = old_w.stop();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let mut shared = sync_shared.lock().unwrap();
+                            shared.device_name = dev_name;
+                            shared.sync_enabled = config.folder_sync.enabled
+                                && config.folder_sync.sync_dir.is_some();
+                            shared.last_error = Some(e);
+                        }
+                    }
+                }
+                if !token.is_cancelled() {
                     reads.send(Read::Snapshot(token, flag)).map_err(err)?;
                 }
             }
@@ -436,11 +635,37 @@ fn scan_loop(
                 full |= rebuild;
                 queue.reconcile_all(Instant::now());
             }
+            Ok(Work::SyncNow) => {
+                started = true;
+                force_sync = true;
+                queue.reconcile_all(Instant::now());
+            }
             Ok(Work::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+    // Best-effort final publish on clean shutdown so latest session activity syncs to Nutstore.
+    let final_cfg = settings.lock().unwrap().folder_sync.clone();
+    if final_cfg.enabled && final_cfg.sync_dir.is_some() {
+        if let Ok(outcome) = sync_folder_once(
+            &final_cfg,
+            &mut sync_runtime,
+            store,
+            &forbidden_roots,
+            now_ms(),
+            true,
+        ) {
+            if outcome.seq_advanced {
+                let mut shared = sync_shared.lock().unwrap();
+                shared.seq = sync_runtime.seq;
+                shared.last_published_at_ms = outcome.published_at_ms;
+            }
+        }
+    }
     if let Some(mut w) = watcher {
+        w.stop().map_err(err)?;
+    }
+    if let Some((_, mut w)) = sync_watcher {
         w.stop().map_err(err)?;
     }
     Ok(())
@@ -449,6 +674,7 @@ fn scan_loop(
 struct Workers {
     tx: Sender<Work>,
     settings: Arc<Mutex<AppConfig>>,
+    sync_shared: Arc<Mutex<SyncShared>>,
     reads: Sender<Read>,
     gate: Arc<Gate>,
     shutdown: Arc<AtomicBool>,
@@ -457,7 +683,9 @@ struct Workers {
 impl Workers {
     fn start(
         path: PathBuf,
+        data_dir: PathBuf,
         config: AppConfig,
+        sync_shared: SyncShared,
         ui: Mailbox,
         gate: Arc<Gate>,
         tx: Sender<Work>,
@@ -472,6 +700,9 @@ impl Workers {
         let reader_tx = reads.clone();
         let settings = Arc::new(Mutex::new(config));
         let worker_settings = settings.clone();
+        let shared = Arc::new(Mutex::new(sync_shared));
+        let reader_shared = shared.clone();
+        let worker_shared = shared.clone();
         let join = thread::Builder::new()
             .name("TokenPulse sync".into())
             .spawn(move || {
@@ -481,11 +712,13 @@ impl Workers {
                     let target = ui.clone();
                     let reader = thread::Builder::new()
                         .name("TokenPulse cache".into())
-                        .spawn(move || read_loop(source, queries, target, stop))
+                        .spawn(move || read_loop(source, reader_shared, queries, target, stop))
                         .map_err(err)?;
                     let outcome = scan_loop(
                         &store,
+                        &data_dir,
                         &worker_settings,
+                        &worker_shared,
                         &cancel,
                         requests,
                         rx,
@@ -506,6 +739,7 @@ impl Workers {
         Ok(Self {
             tx,
             settings,
+            sync_shared: shared,
             reads,
             gate,
             shutdown,
@@ -871,6 +1105,10 @@ impl Desktop {
         }
         let providers_changed = next.config.codex != before.config.codex
             || next.config.antigravity != before.config.antigravity;
+        let sync_changed = next.config.folder_sync != before.config.folder_sync;
+        if next.config.folder_sync.device_name.trim().is_empty() {
+            next.config.folder_sync.device_name = default_device_name();
+        }
         self.state = next;
         if let Err(e) = self.setup_overlay().and_then(|()| self.persist()) {
             self.state = before;
@@ -880,13 +1118,24 @@ impl Desktop {
             self.setup_overlay()?;
             return Err(e);
         }
-        if providers_changed {
+        if providers_changed || sync_changed {
             *self.workers.settings.lock().unwrap() = self.state.config.clone();
+            {
+                let mut shared = self.workers.sync_shared.lock().unwrap();
+                shared.device_name = self.state.config.folder_sync.device_name.clone();
+                shared.sync_enabled = self.state.config.folder_sync.enabled
+                    && self.state.config.folder_sync.sync_dir.is_some();
+                if !shared.sync_enabled {
+                    shared.last_error = None;
+                }
+            }
             self.workers.gate.interrupt(|c| c.invalidate());
-            self.workers
-                .tx
-                .send(Work::Refresh { full: false })
-                .map_err(err)?;
+            let work = if sync_changed {
+                Work::SyncNow
+            } else {
+                Work::Refresh { full: false }
+            };
+            self.workers.tx.send(work).map_err(err)?;
         }
         self.tray_status()?;
         self.read_detail(None)
@@ -896,7 +1145,12 @@ impl Desktop {
             let flag = self.workers.gate.sql_cancel.lock().unwrap().clone();
             self.workers
                 .reads
-                .send(Read::Detail(self.view_revision, self.filter, format, flag))
+                .send(Read::Detail(
+                    self.view_revision,
+                    self.filter.clone(),
+                    format,
+                    flag,
+                ))
                 .map_err(err)?;
         }
         Ok(())
@@ -1120,8 +1374,12 @@ impl Desktop {
                 self.command(TrayCommand::RefreshNow)?;
                 self.read_detail(None)?;
             }
-            HostCommand::Filter { provider, range } => {
-                self.filter = Filter::new(&provider, &range)?;
+            HostCommand::Filter {
+                provider,
+                range,
+                device_id,
+            } => {
+                self.filter = Filter::new(&provider, &range, device_id)?;
                 self.view_revision += 1;
                 self.read_detail(None)?;
             }
@@ -1142,6 +1400,54 @@ impl Desktop {
                     }
                 }
                 self.apply(next)?;
+            }
+            HostCommand::PickSyncFolder => {
+                let title = if self.state.config.language == Language::ZhCn {
+                    "选择坚果云 / 本地同步目录"
+                } else {
+                    "Select Nutstore / Local Sync Folder"
+                };
+                if let Some(dir) = pick_sync_folder(detail_hwnd()?, title)? {
+                    let forbidden = forbidden_sync_roots(&self.paths.data_dir);
+                    match validate_sync_root(Path::new(&dir), &forbidden) {
+                        Ok(valid) => {
+                            let mut next = self.state.clone();
+                            next.config.folder_sync.sync_dir =
+                                Some(valid.to_string_lossy().into_owned());
+                            next.config.folder_sync.enabled = true;
+                            self.apply(next)?;
+                            if let Some(host) = &self.detail {
+                                let msg = if self.state.config.language == Language::ZhCn {
+                                    "已设置同步目录并开始同步"
+                                } else {
+                                    "Sync folder saved — syncing now"
+                                };
+                                let _ = host.push_toast(msg);
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(host) = &self.detail {
+                                let msg = if self.state.config.language == Language::ZhCn {
+                                    "目录无效：请选择本地坚果云/网盘文件夹，避免网络共享、符号链接或客户端日志目录"
+                                } else {
+                                    "Invalid folder: choose a local Nutstore/sync folder (not UNC, symlink, or app data directory)"
+                                };
+                                let _ = host.push_toast(msg);
+                            }
+                        }
+                    }
+                }
+            }
+            HostCommand::SyncNow => {
+                self.workers.tx.send(Work::SyncNow).map_err(err)?;
+                if let Some(host) = &self.detail {
+                    let msg = if self.state.config.language == Language::ZhCn {
+                        "正在触发目录同步..."
+                    } else {
+                        "Syncing folder..."
+                    };
+                    let _ = host.push_toast(msg);
+                }
             }
             HostCommand::ToggleOverlay => {
                 self.command(TrayCommand::ToggleOverlay)?;
@@ -1174,13 +1480,22 @@ impl Desktop {
                 self.paint_overlay()?;
                 self.tray_status()?;
                 if self.ready {
-                    if self.filter.provider.is_none() && self.filter.days <= 1 {
+                    if self.filter.provider.is_none()
+                        && self.filter.days <= 1
+                        && self.filter.device_id.is_none()
+                    {
                         self.push(dashboard.clone())?;
                     } else {
                         self.read_detail(None)?;
                     }
                 }
                 self.latest = Some(dashboard);
+            }
+            Event::SyncSeqAdvanced(seq) => {
+                if seq > self.state.sync_seq {
+                    self.state.sync_seq = seq;
+                    let _ = self.persist();
+                }
             }
             Event::Detail(id, flag, d)
                 if id == self.view_revision && !flag.load(Ordering::Acquire) =>
@@ -1381,9 +1696,25 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         state.config.language,
     )
     .ok();
+    let sync_shared = SyncShared {
+        device_id: state.device_id.clone(),
+        device_name: if state.config.folder_sync.device_name.trim().is_empty() {
+            default_device_name()
+        } else {
+            state.config.folder_sync.device_name.clone()
+        },
+        generation: state.sync_generation,
+        seq: state.sync_seq,
+        last_published_at_ms: None,
+        last_error: None,
+        sync_enabled: state.config.folder_sync.enabled
+            && state.config.folder_sync.sync_dir.is_some(),
+    };
     let workers = Workers::start(
         paths.db_path.clone(),
+        paths.data_dir.clone(),
         state.config.clone(),
+        sync_shared,
         ui.clone(),
         gate,
         tx,
@@ -1420,6 +1751,12 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
     }
     // Always join before destroying the HWND that receives cross-thread wakeups.
     let stopped = app.workers.stop();
+    {
+        let final_seq = app.workers.sync_shared.lock().unwrap().seq;
+        if final_seq > app.state.sync_seq {
+            app.state.sync_seq = final_seq;
+        }
+    }
     let closed = app
         .detail
         .take()

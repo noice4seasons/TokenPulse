@@ -202,6 +202,8 @@ mod tests {
             ("export_json", HostCommand::ExportJson),
             ("export_csv", HostCommand::ExportCsv),
             ("toggle_overlay", HostCommand::ToggleOverlay),
+            ("pick_sync_folder", HostCommand::PickSyncFolder),
+            ("sync_now", HostCommand::SyncNow),
         ] {
             assert_eq!(check(&message(name, Value::Null)), Ok(cmd));
         }
@@ -214,11 +216,23 @@ mod tests {
                     )),
                     Ok(HostCommand::Filter {
                         provider: provider.into(),
-                        range: range.into()
+                        range: range.into(),
+                        device_id: None,
                     })
                 );
             }
         }
+        assert_eq!(
+            check(&message(
+                "filter",
+                json!({ "provider": "all", "range": "7d", "device_id": "dev-1234" })
+            )),
+            Ok(HostCommand::Filter {
+                provider: "all".into(),
+                range: "7d".into(),
+                device_id: Some("dev-1234".into()),
+            })
+        );
         for (provider, range, reason) in [
             ("other", "7d", SecurityRejectReason::InvalidProvider),
             ("all", "365d", SecurityRejectReason::InvalidRange),

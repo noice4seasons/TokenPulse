@@ -28,8 +28,9 @@
 | `%CODEX_HOME%\sessions`、`archived_sessions`、`session-cleanup-archive`（默认 `%USERPROFILE%\.codex\...`） | **只读**（共享读打开，拒绝 UNC/远程卷/重解析点） | 增量采集 Codex Token、离线 `rate_limits` 与 `credits` |
 | `%CODEX_HOME%\.codex-global-state.json` | **只读**（体积上限 8 MiB） | 仅读取 `electron-persisted-atom-state.default-service-tier` |
 | `%USERPROFILE%\.gemini\antigravity\brain\<cid>\.system_generated\logs\transcript.jsonl` | **只读**（仅反序列化 7 个数值/模型字段，跳过正文） | 增量采集 Antigravity 离线 Token、模型分布与缓存命中率 |
-| `%LOCALAPPDATA%\TokenPulse\usage.db`（WAL 模式） | 读写 | 持久化脱敏汇总指标、小时/天/月聚合桶、断点哈希与额度观测 |
-| `%LOCALAPPDATA%\TokenPulse\config.json` | 读写 | 持久化主题、语言、悬浮窗位置/透明度/模式与通知阈值 |
+| `%LOCALAPPDATA%\TokenPulse\usage.db`（WAL 模式） | 读写 | 持久化脱敏汇总指标、小时/天/月聚合桶、断点哈希、额度观测与隔离的远端同步投影表 |
+| `%LOCALAPPDATA%\TokenPulse\config.json` | 读写 | 持久化主题、语言、悬浮窗位置/透明度/模式、通知阈值与可选目录同步配置（含本机随机 `device_id`） |
+| 用户显式选择的本地同步目录（默认关闭，如坚果云同步文件夹内 `<sync_dir>\groups\<group_id>\devices\<device_id>\snapshot-v1.json`） | 仅在用户显式开启目录同步后读写 | 采用「分设备单写者」原子写模式，仅同步近 31 天 UTC 小时级脱敏统计、最新缓存命中候选、Codex 额度窗口与（可选）Credits/套餐状态；绝不写入任何对话正文、本地文件路径、路径哈希、NTFS 文件指纹或账号凭据，也不发起任何直连外网请求（由坚果云等本地同步客户端负责传输） |
 | `%LOCALAPPDATA%\TokenPulse\webview2\` | 读写（仅打开详情页时活跃） | 本应用独立专属 WebView2 `UserDataFolder`，关闭详情页即退出专属进程 |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`TokenPulse`) | 仅用户显式启用开机自启时写入 | 当前用户级自启动，无需管理员权限 |
 

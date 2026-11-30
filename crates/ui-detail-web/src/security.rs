@@ -15,11 +15,17 @@ pub fn is_allowed_top_level_navigation(url: &str) -> bool {
 pub enum HostCommand {
     Ready,
     Refresh,
-    Filter { provider: String, range: String },
+    Filter {
+        provider: String,
+        range: String,
+        device_id: Option<String>,
+    },
     UpdateConfig(AppConfig),
     ExportJson,
     ExportCsv,
     ToggleOverlay,
+    PickSyncFolder,
+    SyncNow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +80,8 @@ struct Envelope<T> {
 struct Filter {
     provider: String,
     range: String,
+    #[serde(default)]
+    device_id: Option<String>,
 }
 
 pub fn validate_incoming_message(
@@ -105,14 +113,35 @@ pub fn validate_incoming_message(
     // a JSON map would silently overwrite duplicate config and filter fields.
     match msg.command.as_str() {
         "filter" => {
-            let Filter { provider, range } = payload::<Filter>(raw_json, msg.payload.as_ref())?;
+            let Filter {
+                provider,
+                range,
+                device_id,
+            } = payload::<Filter>(raw_json, msg.payload.as_ref())?;
             if !matches!(provider.as_str(), "all" | "codex" | "antigravity") {
                 return Err(InvalidProvider);
             }
             if !matches!(range.as_str(), "today" | "7d" | "30d") {
                 return Err(InvalidRange);
             }
-            Ok(HostCommand::Filter { provider, range })
+            let device_id = match device_id.as_deref() {
+                None | Some("") | Some("all") => None,
+                Some("local") => Some("local".to_owned()),
+                Some(id)
+                    if id.len() <= 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+                {
+                    Some(id.to_owned())
+                }
+                _ => return Err(InvalidPayload),
+            };
+            Ok(HostCommand::Filter {
+                provider,
+                range,
+                device_id,
+            })
         }
         "update_config" => Ok(HostCommand::UpdateConfig(
             payload::<AppConfig>(raw_json, msg.payload.as_ref())?.sanitized(),
@@ -124,6 +153,8 @@ pub fn validate_incoming_message(
                 "export_json" => HostCommand::ExportJson,
                 "export_csv" => HostCommand::ExportCsv,
                 "toggle_overlay" => HostCommand::ToggleOverlay,
+                "pick_sync_folder" => HostCommand::PickSyncFolder,
+                "sync_now" => HostCommand::SyncNow,
                 _ => return Err(UnknownCommand),
             };
             if msg.payload.is_some() {

@@ -14,6 +14,7 @@
           <img src="./logo.svg" alt="TokenPulse">
           <span>TokenPulse</span>
         </div>
+        <span id="sync-status-badge" class="badge badge-neutral sync-pill" role="button" tabindex="0"></span>
         <span id="status-toast" class="status-toast" aria-live="polite"></span>
       </div>
 
@@ -122,6 +123,42 @@
         </article>
       </section>
 
+      <!-- Devices Row: Multi-Device Breakdown & Sync Timestamps -->
+      <section id="device-sync-card" class="card">
+        <div class="card-head">
+          <div class="device-head-left">
+            <span class="card-label card-label-strong" data-i18n="devicesTitle"></span>
+            <span id="device-filter-chip" class="badge badge-codex hidden"></span>
+          </div>
+          <div class="device-head-right">
+            <span id="sync-published-at" class="mono muted-xs"></span>
+            <button id="btn-device-all" class="action-btn action-btn-sm hidden" data-i18n="allDevices"></button>
+            <button id="btn-sync-now" class="action-btn action-btn-sm hidden" data-i18n="btnSyncNow"></button>
+          </div>
+        </div>
+        <div id="sync-error-banner" class="sync-banner sync-banner-warn hidden"></div>
+        <div class="table-wrap">
+          <table class="model-table device-table">
+            <thead>
+              <tr>
+                <th data-i18n="colDevice"></th>
+                <th data-i18n="colSyncStatus"></th>
+                <th data-i18n="colLastSync"></th>
+                <th class="num" data-i18n="colTodayTokens"></th>
+                <th class="num" data-i18n="colRangeTokens"></th>
+                <th class="num" data-i18n="colReqs"></th>
+                <th class="num" data-i18n="colCost"></th>
+              </tr>
+            </thead>
+            <tbody id="device-tbody"></tbody>
+          </table>
+        </div>
+        <div id="sync-setup-hint" class="sync-banner sync-banner-info hidden">
+          <span data-i18n="syncSetupHint"></span>
+          <button id="btn-open-sync-settings" class="action-btn action-btn-sm" data-i18n="btnConfigureSync"></button>
+        </div>
+      </section>
+
       <!-- Bottom Row: Model Distribution -->
       <section class="card">
         <div class="card-head">
@@ -219,6 +256,37 @@
             <input id="cfg-threshold" type="range" min="5" max="40" step="5" value="10">
             <span id="cfg-threshold-val" class="mono">10%</span>
           </div>
+        </div>
+
+        <div class="setting-divider"></div>
+        <div class="setting-section-title" data-i18n="syncSectionTitle"></div>
+        <label class="setting-toggle">
+          <span data-i18n="cfgSyncEnabled"></span>
+          <input id="cfg-sync-enabled" type="checkbox">
+        </label>
+        <div class="setting-col">
+          <div class="setting-row">
+            <span data-i18n="cfgSyncDir"></span>
+            <button id="btn-pick-sync-dir" class="action-btn action-btn-sm" data-i18n="btnPickFolder"></button>
+          </div>
+          <div id="cfg-sync-dir-val" class="sync-path-box mono">—</div>
+        </div>
+        <div class="setting-col">
+          <label class="setting-sublabel" for="cfg-sync-device-name" data-i18n="cfgDeviceName"></label>
+          <input id="cfg-sync-device-name" class="text-input" type="text" maxlength="48" placeholder="家里台式机 / 工位电脑">
+        </div>
+        <div class="setting-col">
+          <label class="setting-sublabel" for="cfg-sync-group-id" data-i18n="cfgGroupId"></label>
+          <input id="cfg-sync-group-id" class="text-input mono" type="text" maxlength="48" placeholder="default">
+          <span class="muted-xs" data-i18n="cfgGroupIdHint"></span>
+        </div>
+        <label class="setting-toggle">
+          <span data-i18n="cfgSyncCredits"></span>
+          <input id="cfg-sync-credits" type="checkbox">
+        </label>
+        <div class="setting-row">
+          <span class="muted-xs" data-i18n="syncPrivacyNote"></span>
+          <button id="btn-sync-now-drawer" class="action-btn action-btn-sm" data-i18n="btnSyncNow"></button>
         </div>
       </div>
     </aside>

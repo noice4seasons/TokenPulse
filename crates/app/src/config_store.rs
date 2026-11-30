@@ -1,13 +1,54 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::hash_map::RandomState,
     env, fs,
+    hash::{BuildHasher, Hasher},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokenpulse_core_domain::config::{AppConfig, DisplayPlacement};
 
 const CURRENT_CONFIG_SCHEMA: u32 = 2;
+
+fn generate_device_id() -> String {
+    let mut parts = [0u64; 2];
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for (idx, slot) in parts.iter_mut().enumerate() {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(now);
+        hasher.write_u32(std::process::id());
+        hasher.write_usize(idx);
+        *slot = hasher.finish();
+    }
+    format!("dev-{:016x}{:016x}", parts[0], parts[1])
+}
+
+pub fn default_device_name() -> String {
+    env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(32)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "My PC".into())
+}
+
+fn is_valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 pub struct AppPaths {
     #[allow(dead_code)]
@@ -45,6 +86,9 @@ pub struct PersistedState {
     pub overlay_pos: Option<(i32, i32)>,
     pub taskbar_offset_x: Option<i32>,
     pub config_schema_version: u32,
+    pub device_id: String,
+    pub sync_generation: u64,
+    pub sync_seq: u64,
 }
 
 impl Default for PersistedState {
@@ -56,6 +100,9 @@ impl Default for PersistedState {
             overlay_pos: None,
             taskbar_offset_x: None,
             config_schema_version: CURRENT_CONFIG_SCHEMA,
+            device_id: String::new(),
+            sync_generation: 1,
+            sync_seq: 0,
         }
     }
 }
@@ -66,16 +113,31 @@ pub fn load_state(path: &Path) -> PersistedState {
     let mut state: PersistedState = raw
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default();
+    let mut dirty = false;
     if existed && state.config_schema_version < CURRENT_CONFIG_SCHEMA {
         // V1.0 defaulted offline Antigravity to false with no UI switch and had only Floating mode.
         state.config.antigravity.enabled = true;
         state.config.display_placement = DisplayPlacement::Taskbar;
         state.config_schema_version = CURRENT_CONFIG_SCHEMA;
-        state.config = state.config.sanitized();
-        let _ = save_state(path, &state);
+        dirty = true;
     } else {
         state.config_schema_version = CURRENT_CONFIG_SCHEMA;
-        state.config = state.config.sanitized();
+    }
+    if !is_valid_device_id(&state.device_id) {
+        state.device_id = generate_device_id();
+        dirty = true;
+    }
+    if state.sync_generation == 0 {
+        state.sync_generation = 1;
+        dirty = true;
+    }
+    if state.config.folder_sync.device_name.trim().is_empty() {
+        state.config.folder_sync.device_name = default_device_name();
+        dirty = true;
+    }
+    state.config = state.config.sanitized();
+    if dirty {
+        let _ = save_state(path, &state);
     }
     state
 }
