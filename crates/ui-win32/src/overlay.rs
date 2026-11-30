@@ -1769,11 +1769,22 @@ pub struct OverlayWindow {
 impl OverlayWindow {
     pub fn create(mode: OverlayMode, position: Option<(i32, i32)>) -> Result<Self> {
         unsafe {
-            let instance = GetModuleHandleW(None)?;
+            let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+            let app_icon = LoadImageW(
+                instance,
+                windows::core::PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
             let class = WNDCLASSW {
                 style: CS_DBLCLKS,
                 lpfnWndProc: Some(wndproc),
-                hInstance: instance.into(),
+                hInstance: instance,
+                hIcon: app_icon,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 lpszClassName: CLASS,
                 ..Default::default()

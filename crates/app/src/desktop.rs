@@ -849,10 +849,21 @@ impl HostWindow {
     fn create() -> AppResult<Self> {
         unsafe {
             let instance = GetModuleHandleW(None).map_err(err)?.into();
+            let app_icon = LoadImageW(
+                instance,
+                windows::core::PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
             let class = WNDCLASSW {
                 lpfnWndProc: Some(host_proc),
                 lpszClassName: w!("TokenPulse.AppHost"),
                 hInstance: instance,
+                hIcon: app_icon,
                 ..Default::default()
             };
             let registered = RegisterClassW(&class) != 0;

@@ -728,6 +728,15 @@ fn period_key(period: QuotaPeriodKind) -> (u8, Option<u64>) {
     }
 }
 
+fn quota_slot_target_id(observation: &QuotaObservation) -> Option<String> {
+    match (observation.provider, observation.period_kind) {
+        // Codex moves the weekly window between `secondary` (dual-window plans) and
+        // `primary` (Pro single-window plans). Merge known periods regardless of slot name.
+        (ProviderId::Codex, QuotaPeriodKind::FiveHour | QuotaPeriodKind::Weekly) => None,
+        _ => Some(observation.target_id.clone()),
+    }
+}
+
 fn resolve_quotas(
     db: &Connection,
     p: Option<ProviderId>,
@@ -742,7 +751,7 @@ fn resolve_quotas(
         let key = (
             provider(observation.provider),
             period_rank,
-            observation.target_id.clone(),
+            quota_slot_target_id(&observation),
             minutes,
         );
         let candidate = ResolvedQuota {
@@ -1246,6 +1255,64 @@ mod tests {
         assert_eq!(rows[0].observation.used_pct, Some(2.0));
         assert_eq!(rows[0].source_device_name.as_deref(), Some("Device peer"));
         assert_eq!(rows[1].observation.used_pct, Some(50.0));
+    }
+
+    #[test]
+    fn codex_known_period_merges_primary_and_secondary_slots() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        let mut local_weekly = quota(QuotaPeriodKind::Weekly, NOW - 10, NOW + 3 * DAY_MS, 16.0);
+        local_weekly.target_id = "primary".into();
+        local_weekly.target_label = "Primary".into();
+        let mut stale_local_secondary =
+            quota(QuotaPeriodKind::Weekly, NOW - 20 * DAY_MS, NOW - 17 * DAY_MS, 26.0);
+        stale_local_secondary.target_id = "secondary".into();
+        stale_local_secondary.target_label = "Secondary".into();
+        let mut unknown_a = quota(QuotaPeriodKind::Unknown(Some(60)), NOW - 10, NOW + HOUR_MS, 10.0);
+        unknown_a.target_id = "primary".into();
+        let mut unknown_b = quota(QuotaPeriodKind::Unknown(Some(60)), NOW - 10, NOW + HOUR_MS, 20.0);
+        unknown_b.target_id = "secondary".into();
+        commit_local(
+            &store,
+            "source",
+            Vec::new(),
+            vec![
+                local_quota(local_weekly.clone(), "new-session"),
+                local_quota(stale_local_secondary.clone(), "old-session"),
+                local_quota(unknown_a, "u-a"),
+                local_quota(unknown_b, "u-b"),
+            ],
+            Vec::new(),
+        );
+
+        let mut peer = remote("peer", 0);
+        peer.payload.quotas = vec![stale_local_secondary];
+        store.upsert_remote_sync_snapshot(peer, NOW).unwrap();
+
+        let merged = store.query_merged_quotas(Some(CODEX), "This PC", NOW).unwrap();
+        let weekly: Vec<_> = merged
+            .iter()
+            .filter(|q| q.observation.period_kind == QuotaPeriodKind::Weekly)
+            .collect();
+        assert_eq!(weekly.len(), 1);
+        assert_eq!(weekly[0].observation.target_id, "primary");
+        assert_eq!(weekly[0].observation.used_pct, Some(16.0));
+        assert_eq!(weekly[0].source_device_name.as_deref(), Some("This PC"));
+
+        // Unknown periods keep distinct target_id slots intact.
+        let unknown_count = merged
+            .iter()
+            .filter(|q| q.observation.period_kind == QuotaPeriodKind::Unknown(Some(60)))
+            .count();
+        assert_eq!(unknown_count, 2);
+
+        // Local sync export also collapses stale secondary weekly slots.
+        let exported = store.export_local_sync_payload(export_params(false)).unwrap();
+        let exported_weekly: Vec<_> = exported
+            .quotas
+            .iter()
+            .filter(|q| q.period_kind == QuotaPeriodKind::Weekly)
+            .collect();
+        assert_eq!(exported_weekly, vec![&local_weekly]);
     }
 
     #[test]

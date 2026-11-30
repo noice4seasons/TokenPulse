@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "tokenpulse"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "hex",
  "serde",

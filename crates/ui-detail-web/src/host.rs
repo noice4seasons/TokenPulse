@@ -43,6 +43,7 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn GetSystemMetricsForDpi(nindex: i32, dpi: u32) -> i32;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,7 @@ impl From<Error> for DetailHostError {
 type HostResult<T> = std::result::Result<T, DetailHostError>;
 
 const CLASS: PCWSTR = w!("TokenPulse.Detail.Web");
+const APP_ICON_RESOURCE_ID: PCWSTR = PCWSTR(1 as *const u16);
 const DISPATCH_COMMAND: u32 = WM_APP + 1;
 thread_local! {
     static OPEN_GENERATION: Rc<Cell<u64>> = Rc::new(Cell::new(0));
@@ -142,6 +144,8 @@ struct Session {
 
 struct State {
     hwnd: Cell<HWND>,
+    icon_big: Cell<HICON>,
+    icon_small: Cell<HICON>,
     open_generation: Rc<Cell<u64>>,
     opened: u64,
     session: RefCell<Option<Session>>,
@@ -150,7 +154,79 @@ struct State {
     close_error: RefCell<Option<DetailHostError>>,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        unsafe {
+            let big = self.icon_big.replace(HICON::default());
+            if !big.is_invalid() {
+                let _ = DestroyIcon(big);
+            }
+            let small = self.icon_small.replace(HICON::default());
+            if !small.is_invalid() {
+                let _ = DestroyIcon(small);
+            }
+        }
+    }
+}
+
+unsafe fn load_app_icon(instance: HINSTANCE, width: i32, height: i32, shared: bool) -> HICON {
+    let mut flags = LR_DEFAULTCOLOR;
+    if shared {
+        flags |= LR_SHARED;
+        if width == 0 && height == 0 {
+            flags |= LR_DEFAULTSIZE;
+        }
+    }
+    LoadImageW(
+        instance,
+        APP_ICON_RESOURCE_ID,
+        IMAGE_ICON,
+        width,
+        height,
+        flags,
+    )
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
+}
+
 impl State {
+    unsafe fn apply_window_icons(&self, hwnd: HWND, dpi: u32) {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return;
+        };
+        let instance: HINSTANCE = module.into();
+        let eff_dpi = if dpi == 0 { 96 } else { dpi };
+        let big_w = GetSystemMetricsForDpi(SM_CXICON.0, eff_dpi).max(16);
+        let big_h = GetSystemMetricsForDpi(SM_CYICON.0, eff_dpi).max(16);
+        let sm_w = GetSystemMetricsForDpi(SM_CXSMICON.0, eff_dpi).max(16);
+        let sm_h = GetSystemMetricsForDpi(SM_CYSMICON.0, eff_dpi).max(16);
+        let big = load_app_icon(instance, big_w, big_h, false);
+        if !big.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(big.0 as isize),
+            );
+            let prev = self.icon_big.replace(big);
+            if !prev.is_invalid() {
+                let _ = DestroyIcon(prev);
+            }
+        }
+        let small = load_app_icon(instance, sm_w, sm_h, false);
+        if !small.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(small.0 as isize),
+            );
+            let prev = self.icon_small.replace(small);
+            if !prev.is_invalid() {
+                let _ = DestroyIcon(prev);
+            }
+        }
+    }
     fn current(&self) -> bool {
         self.open_generation.get() == self.opened
     }
@@ -301,6 +377,8 @@ impl DetailWindowHost {
             let host = Self {
                 state: Rc::new(State {
                     hwnd: Cell::new(HWND::default()),
+                    icon_big: Cell::new(HICON::default()),
+                    icon_small: Cell::new(HICON::default()),
                     open_generation,
                     opened,
                     session: RefCell::new(None),
@@ -534,6 +612,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             };
         }
         WM_DPICHANGED => {
+            let new_dpi = (wp.0 & 0xFFFF) as u32;
+            state.apply_window_icons(hwnd, new_dpi);
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(
                 hwnd,
@@ -563,14 +643,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 unsafe fn create_window(state: &Rc<State>) -> WinResult<()> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-    let class = WNDCLASSW {
+    let class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
+        hIcon: load_app_icon(instance, 0, 0, true),
+        hIconSm: load_app_icon(
+            instance,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            true,
+        ),
         hCursor: LoadCursorW(None, IDC_ARROW)?,
         lpszClassName: CLASS,
         ..Default::default()
     };
-    if RegisterClassW(&class) == 0 {
+    if RegisterClassExW(&class) == 0 {
         let e = Error::from_win32();
         if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
             return Err(e);
@@ -591,6 +679,7 @@ unsafe fn create_window(state: &Rc<State>) -> WinResult<()> {
         Some(Rc::as_ptr(state).cast()),
     )?;
     let dpi = GetDpiForWindow(hwnd);
+    state.apply_window_icons(hwnd, dpi);
     SetWindowPos(
         hwnd,
         None,
