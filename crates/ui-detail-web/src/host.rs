@@ -538,6 +538,21 @@ impl DetailWindowHost {
         self.post(&serde_json::json!({"protocol_version": PROTOCOL_VERSION, "type": "toast", "message": msg}))
     }
 
+    pub fn push_update_status(&self, status: &impl Serialize) -> HostResult<()> {
+        #[derive(Serialize)]
+        struct UpdateStatus<'a, T: Serialize> {
+            protocol_version: u32,
+            #[serde(rename = "type")]
+            kind: &'static str,
+            status: &'a T,
+        }
+        self.post(&UpdateStatus {
+            protocol_version: PROTOCOL_VERSION,
+            kind: "update_status",
+            status,
+        })
+    }
+
     /// Returns a teardown failure from WM_CLOSE, if there was one.
     pub fn take_close_error(&self) -> Option<DetailHostError> {
         self.state.close_error.take()

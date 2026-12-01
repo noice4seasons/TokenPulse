@@ -2,12 +2,12 @@ use crate::{
     config_store::{default_device_name, load_state, save_state, AppPaths, PersistedState},
     export_dialog::{pick_sync_folder, save_export},
     folder_sync::{sync_folder_once, validate_sync_root, SyncRuntimeState},
-    pipeline::{sync_antigravity_once, sync_codex_once},
+    pipeline::{sync_antigravity_once, sync_codex_once, ScanScope},
     single_instance::{activate_message_id, InstanceGuard},
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -34,7 +34,7 @@ use tokenpulse_provider_codex::CodexRoots;
 use tokenpulse_scheduler::{
     debounce::{DebounceQueue, DirtyKey},
     power::{CancelToken, CancellationController, PauseReason, ResumeAction},
-    watcher::{DirectoryWatcher, WatchEvent},
+    watcher::{DirectoryWatcher, WatchEvent, WatchTarget},
 };
 use tokenpulse_store_sqlite::{
     DeviceScope, ExactRange, ExportFormat, LocalDeviceMeta, StoreHandle, TimeZoneSpec,
@@ -66,7 +66,8 @@ use windows::{
 const WM_SYNC_DONE: u32 = WM_APP + 0x42;
 const WM_OVERLAY_ACTION: u32 = WM_APP + 0x43;
 const TRAY_ID: u16 = 1;
-const FALLBACK: Duration = Duration::from_secs(60);
+const WATCH_HEALTH_INTERVAL: Duration = Duration::from_secs(60);
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(300);
 const BENCH_TIMER: usize = 1;
 type AppResult<T> = Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
@@ -268,22 +269,19 @@ fn dashboard(
     let today_range = store
         .query_merged_exact_range(today_lo, today_hi, filter.provider, scope.clone())
         .map_err(err)?;
-    let last_7_days = store
+    let week = store
         .query_merged_exact_range(d7_lo, d7_hi, filter.provider, scope.clone())
-        .map_err(err)?
-        .aggregate;
-    let last_30_days = store
+        .map_err(err)?;
+    let month = store
         .query_merged_exact_range(d30_lo, d30_hi, filter.provider, scope.clone())
-        .map_err(err)?
-        .aggregate;
-    let model_distribution = if filter.days <= 1 {
-        today_range.models
-    } else {
-        store
-            .query_merged_exact_range(sel_lo, sel_hi, filter.provider, scope.clone())
-            .map_err(err)?
-            .models
+        .map_err(err)?;
+    let model_distribution = match filter.days {
+        7 => week.models,
+        30 => month.models,
+        _ => today_range.models,
     };
+    let last_7_days = week.aggregate;
+    let last_30_days = month.aggregate;
     let mut providers = Vec::new();
     for p in [ProviderId::Codex, ProviderId::Antigravity] {
         if filter.provider.is_some_and(|wanted| wanted != p) {
@@ -380,9 +378,17 @@ impl From<WatchEvent> for Work {
 }
 enum Event {
     Cached(Box<Frame>),
-    Synced(CancelToken, Box<(Frame, DashboardSnapshotDto)>),
+    Synced(CancelToken, Box<Frame>),
     SyncSeqAdvanced(u64),
-    UpdateStaged(crate::updater::StagedUpdate),
+    AutoUpdateStaged(crate::updater::StagedUpdate),
+    ManualUpdateChecked {
+        from_tray: bool,
+        result: Result<crate::updater::UpdateCheckOutcome, String>,
+    },
+    ManualUpdateStaged {
+        from_tray: bool,
+        result: Result<crate::updater::StagedUpdate, String>,
+    },
     Detail(u64, Arc<AtomicBool>, Box<DashboardSnapshotDto>),
     Export(u64, Arc<AtomicBool>, ExportFormat, Box<ExactRange>),
     Web(u64, HostCommand),
@@ -393,6 +399,32 @@ enum Event {
     Exit,
     Error(String),
     Fatal(String),
+}
+
+#[derive(Clone, serde::Serialize)]
+struct UpdateUiStatus {
+    state: &'static str,
+    current_version: &'static str,
+    latest_tag: Option<String>,
+    error: Option<String>,
+}
+
+impl Default for UpdateUiStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle",
+            current_version: crate::updater::APP_VERSION,
+            latest_tag: None,
+            error: None,
+        }
+    }
+}
+
+struct FlagGuard(Arc<AtomicBool>);
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -441,14 +473,9 @@ fn read_loop(
                     continue;
                 }
                 let live = store.with_cancellation(flag);
-                let result = cached_frame(&live, &sync, now).and_then(|f| {
-                    let d = dashboard(&live, &sync, now, &Filter::default())?;
-                    Ok((f, d))
-                });
+                let result = cached_frame(&live, &sync, now);
                 token.publish_if_current(|| match result {
-                    Ok(pair) => {
-                        ui.post(Event::Synced(token.clone(), Box::new(pair)));
-                    }
+                    Ok(frame) => ui.post(Event::Synced(token.clone(), Box::new(frame))),
                     Err(error) => ui.post(Event::Error(error)),
                 });
             }
@@ -472,6 +499,66 @@ fn read_loop(
     }
 }
 
+#[derive(Default)]
+struct ChangedFiles {
+    all: bool,
+    paths: BTreeSet<PathBuf>,
+}
+impl ChangedFiles {
+    fn add(&mut self, base: &Path, paths: Vec<PathBuf>) {
+        if !self.all {
+            self.paths
+                .extend(paths.into_iter().map(|path| base.join(path)));
+            if self.paths.len() > 1024 {
+                self.paths.clear();
+                self.all = true;
+            }
+        }
+    }
+    fn scope<'a>(&'a self, cancelled: &'a dyn Fn() -> bool) -> ScanScope<'a> {
+        ScanScope {
+            paths: (!self.all).then_some(&self.paths),
+            cancelled,
+        }
+    }
+    fn pending(&self) -> bool {
+        self.all || !self.paths.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct PendingScan {
+    codex: ChangedFiles,
+    ag: ChangedFiles,
+    maintenance: bool,
+}
+impl PendingScan {
+    fn reconcile(&mut self) {
+        self.codex.all = true;
+        self.ag.all = true;
+        self.maintenance = true;
+    }
+}
+
+// Reconcile newly bound roots and keep polling if notifications are unavailable.
+fn refresh_log_watch(
+    watcher: &mut Option<DirectoryWatcher<Work>>,
+    start: impl FnOnce() -> std::io::Result<DirectoryWatcher<Work>>,
+    ui: &Mailbox,
+) -> bool {
+    let result = match watcher {
+        Some(w) => w.refresh_changed(),
+        None => start().map(|new| {
+            *watcher = Some(new);
+            true
+        }),
+    };
+    result.unwrap_or_else(|e| {
+        ui.post(Event::Error(err(e)));
+        true
+    })
+}
+
 fn scan_loop(
     store: &StoreHandle,
     data_dir: &Path,
@@ -488,21 +575,29 @@ fn scan_loop(
     let forbidden_roots = forbidden_sync_roots(data_dir);
     let mut scanners: HashMap<String, AntigravityScanner> = HashMap::new();
     let mut watcher: Option<DirectoryWatcher<Work>> = None;
+    let mut ag_watcher: Option<DirectoryWatcher<Work>> = None;
     let mut sync_watcher: Option<(PathBuf, DirectoryWatcher<Work>)> = None;
     let mut sync_runtime = {
         let s = sync_shared.lock().unwrap();
         SyncRuntimeState::new(s.device_id.clone(), s.generation, s.seq)
     };
     let mut queue = DebounceQueue::new(Default::default());
-    let mut periodic = Instant::now() + FALLBACK;
+    let mut periodic = Instant::now() + WATCH_HEALTH_INTERVAL;
+    let mut pending = PendingScan::default();
+    let mut next_inventory = Instant::now() + INVENTORY_INTERVAL;
     let mut full = false;
     let mut force_sync = false;
     let mut started = false;
     loop {
         let now = Instant::now();
         if now >= periodic {
-            periodic = now + FALLBACK;
+            periodic = now + WATCH_HEALTH_INTERVAL;
             if started {
+                pending.maintenance = true;
+                if now >= next_inventory {
+                    pending.reconcile();
+                    next_inventory = now + INVENTORY_INTERVAL;
+                }
                 queue.reconcile_all(now);
             }
         }
@@ -510,23 +605,27 @@ fn scan_loop(
             if let Some((token, flag)) = gate.begin() {
                 let rebuild = std::mem::take(&mut full);
                 let publish_now = std::mem::take(&mut force_sync);
-                // The fixed pipeline API has no scan-cancellation parameter.
-                // A call already inside a file may finish and commit. Check the
-                // generation again before starting another provider or publishing.
+                let mut changes = std::mem::take(&mut pending);
+                let cancelled = || token.is_cancelled();
                 let live = store.with_cancellation(flag.clone());
                 let config = settings.lock().unwrap().clone();
                 if config.codex.enabled {
                     let result = codex.as_ref().map_err(Clone::clone).and_then(|codex| {
-                        let watch_result = match &mut watcher {
-                            Some(w) => w.refresh(),
-                            None => DirectoryWatcher::start(&codex.home, tx.clone())
-                                .map(|w| watcher = Some(w)),
-                        };
-                        if let Err(e) = watch_result {
-                            ui.post(Event::Error(err(e)));
+                        if changes.maintenance {
+                            changes.codex.all |= refresh_log_watch(
+                                &mut watcher,
+                                || DirectoryWatcher::codex(&codex.home, tx.clone()),
+                                ui,
+                            );
                         }
-                        if !token.is_cancelled() && codex.scan_roots().iter().any(|p| p.is_dir()) {
-                            sync_codex_once(codex, &live, now_ms(), rebuild)?;
+                        if changes.codex.pending() && !cancelled() {
+                            sync_codex_once(
+                                codex,
+                                &live,
+                                now_ms(),
+                                rebuild,
+                                changes.codex.scope(&cancelled),
+                            )?;
                         }
                         Ok(())
                     });
@@ -538,10 +637,27 @@ fn scan_loop(
                 } else {
                     watcher.take();
                 }
+                if !config.antigravity.enabled {
+                    ag_watcher.take();
+                }
                 if !token.is_cancelled() && config.antigravity.enabled {
                     let result = ag.as_ref().map_err(Clone::clone).and_then(|ag| {
-                        if ag.brain_dir.is_dir() {
-                            sync_antigravity_once(ag, &live, &mut scanners, now_ms(), rebuild)?;
+                        if changes.maintenance {
+                            changes.ag.all |= refresh_log_watch(
+                                &mut ag_watcher,
+                                || DirectoryWatcher::antigravity(&ag.brain_dir, tx.clone()),
+                                ui,
+                            );
+                        }
+                        if changes.ag.pending() && !cancelled() {
+                            sync_antigravity_once(
+                                ag,
+                                &live,
+                                &mut scanners,
+                                now_ms(),
+                                rebuild,
+                                changes.ag.scope(&cancelled),
+                            )?;
                         }
                         Ok(())
                     });
@@ -597,12 +713,21 @@ fn scan_loop(
                                             let _ = old_w.stop();
                                         }
                                         if let Ok(w) =
-                                            DirectoryWatcher::start(&watch_dir, tx.clone())
+                                            DirectoryWatcher::devices(&watch_dir, tx.clone())
                                         {
                                             sync_watcher = Some((watch_dir, w));
+                                            // Import files replaced between the directory scan and registration.
+                                            queue.mark_dirty(DirtyKey::Source(()), Instant::now());
                                         }
-                                    } else if let Some((_, w)) = &mut sync_watcher {
-                                        let _ = w.refresh();
+                                    } else if changes.maintenance {
+                                        if let Some((_, w)) = &mut sync_watcher {
+                                            if w.refresh_changed().unwrap_or(false) {
+                                                queue.mark_dirty(
+                                                    DirtyKey::Source(()),
+                                                    Instant::now(),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 None => {
@@ -615,8 +740,8 @@ fn scan_loop(
                         Err(e) => {
                             let mut shared = sync_shared.lock().unwrap();
                             shared.device_name = dev_name;
-                            shared.sync_enabled = config.folder_sync.enabled
-                                && config.folder_sync.sync_dir.is_some();
+                            shared.sync_enabled =
+                                config.folder_sync.enabled && config.folder_sync.sync_dir.is_some();
                             shared.last_error = Some(e);
                         }
                     }
@@ -628,16 +753,36 @@ fn scan_loop(
         }
         let deadline = queue.next_deadline().unwrap_or(periodic).min(periodic);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Work::Watch(WatchEvent::Dirty(_))) => {
-                queue.mark_dirty(DirtyKey::Source(()), Instant::now())
+            Ok(Work::Watch(event)) => {
+                match event {
+                    WatchEvent::Files(WatchTarget::Codex(root), paths) => {
+                        if let Ok(roots) = &codex {
+                            pending.codex.add(&roots.home.join(root.name()), paths);
+                        }
+                    }
+                    WatchEvent::Files(WatchTarget::Antigravity, paths) => {
+                        if let Ok(roots) = &ag {
+                            pending.ag.add(&roots.brain_dir, paths);
+                        }
+                    }
+                    WatchEvent::Dirty(_) | WatchEvent::DirectoryChanged(WatchTarget::Codex(_)) => {
+                        pending.codex.all = true
+                    }
+                    WatchEvent::DirectoryChanged(WatchTarget::Antigravity) => pending.ag.all = true,
+                    WatchEvent::Files(WatchTarget::Devices, _)
+                    | WatchEvent::DirectoryChanged(WatchTarget::Devices) => {}
+                    WatchEvent::OverflowReconcile => pending.reconcile(),
+                }
+                queue.mark_dirty(DirtyKey::Source(()), Instant::now());
             }
-            Ok(Work::Watch(WatchEvent::OverflowReconcile)) => queue.reconcile_all(Instant::now()),
             Ok(Work::Refresh { full: rebuild }) => {
+                pending.reconcile();
                 started = true;
                 full |= rebuild;
                 queue.reconcile_all(Instant::now());
             }
             Ok(Work::SyncNow) => {
+                pending.reconcile();
                 started = true;
                 force_sync = true;
                 queue.reconcile_all(Instant::now());
@@ -952,9 +1097,11 @@ struct Desktop {
     ready: bool,
     filter: Filter,
     frame: Option<Frame>,
-    latest: Option<DashboardSnapshotDto>,
     paused: bool,
     bench: bool,
+    update_in_flight: Arc<AtomicBool>,
+    update_status: UpdateUiStatus,
+    available_update: Option<crate::updater::UpdateCandidate>,
     pending_update: Option<crate::updater::StagedUpdate>,
     ui: Mailbox,
     workers: Workers,
@@ -1201,6 +1348,123 @@ impl Desktop {
         }
         Ok(())
     }
+    fn push_update_status(&self) {
+        if let Some(host) = self.detail.as_ref().filter(|_| self.ready) {
+            let _ = host.push_update_status(&self.update_status);
+        }
+    }
+    fn push_detail_toast(&self, msg: &str) {
+        if let Some(host) = self.detail.as_ref().filter(|_| self.ready) {
+            let _ = host.push_toast(msg);
+        }
+    }
+    fn start_manual_update_check(&mut self, from_tray: bool) {
+        if self.bench {
+            return;
+        }
+        if self
+            .update_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let msg = if self.state.config.language == Language::ZhCn {
+                "正在检查或下载更新，请稍候..."
+            } else {
+                "An update check or download is already in progress..."
+            };
+            self.push_detail_toast(msg);
+            if from_tray && !self.ready {
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        &HSTRING::from(msg),
+                        w!("TokenPulse"),
+                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                    );
+                }
+            }
+            return;
+        }
+        self.update_status = UpdateUiStatus {
+            state: "checking",
+            current_version: crate::updater::APP_VERSION,
+            latest_tag: None,
+            error: None,
+        };
+        self.push_update_status();
+        let ui = self.ui.clone();
+        let flag = self.update_in_flight.clone();
+        let spawn = thread::Builder::new()
+            .name("TokenPulse update check".into())
+            .spawn(move || {
+                let _guard = FlagGuard(flag);
+                let result = crate::updater::check_for_update();
+                drop(_guard);
+                ui.post(Event::ManualUpdateChecked { from_tray, result });
+            });
+        if let Err(e) = spawn {
+            self.update_in_flight.store(false, Ordering::Release);
+            let err_msg = e.to_string();
+            self.update_status = UpdateUiStatus {
+                state: "error",
+                current_version: crate::updater::APP_VERSION,
+                latest_tag: None,
+                error: Some(err_msg),
+            };
+            self.push_update_status();
+        }
+    }
+    fn start_manual_update_apply(&mut self, from_tray: bool) {
+        if self.bench {
+            return;
+        }
+        if self
+            .update_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let msg = if self.state.config.language == Language::ZhCn {
+                "正在下载或检查更新，请稍候..."
+            } else {
+                "An update operation is already in progress..."
+            };
+            self.push_detail_toast(msg);
+            return;
+        }
+        let candidate = self.available_update.clone();
+        self.update_status = UpdateUiStatus {
+            state: "downloading",
+            current_version: crate::updater::APP_VERSION,
+            latest_tag: candidate.as_ref().map(|c| c.tag.clone()),
+            error: None,
+        };
+        self.push_update_status();
+        let ui = self.ui.clone();
+        let flag = self.update_in_flight.clone();
+        let spawn = thread::Builder::new()
+            .name("TokenPulse update apply".into())
+            .spawn(move || {
+                let _guard = FlagGuard(flag);
+                let result = match candidate {
+                    Some(rel) => crate::updater::stage_release(&rel),
+                    None => crate::updater::check_and_stage_update()
+                        .and_then(|opt| opt.ok_or_else(|| "already up to date".into())),
+                };
+                drop(_guard);
+                ui.post(Event::ManualUpdateStaged { from_tray, result });
+            });
+        if let Err(e) = spawn {
+            self.update_in_flight.store(false, Ordering::Release);
+            let err_msg = e.to_string();
+            self.update_status = UpdateUiStatus {
+                state: "error",
+                current_version: crate::updater::APP_VERSION,
+                latest_tag: self.available_update.as_ref().map(|c| c.tag.clone()),
+                error: Some(err_msg),
+            };
+            self.push_update_status();
+        }
+    }
     fn reap(&mut self) -> AppResult<()> {
         if self.detail.as_ref().is_some_and(|host| host.is_closed()) {
             let closed = self.detail.take().unwrap();
@@ -1307,6 +1571,10 @@ impl Desktop {
             TrayCommand::ToggleAutostart => {
                 next.config.start_on_login = !next.config.start_on_login
             }
+            TrayCommand::CheckUpdate => {
+                self.start_manual_update_check(true);
+                return Ok(true);
+            }
             TrayCommand::ToggleTheme => {
                 next.config.theme = match next.config.theme {
                     Theme::Dark => Theme::Light,
@@ -1396,9 +1664,7 @@ impl Desktop {
         match cmd {
             HostCommand::Ready => {
                 self.ready = true;
-                if let Some(d) = &self.latest {
-                    self.push(d.clone())?;
-                }
+                self.push_update_status();
                 self.read_detail(None)?;
             }
             HostCommand::Refresh => {
@@ -1486,6 +1752,12 @@ impl Desktop {
             HostCommand::OpenRepository => {
                 crate::updater::open_github_repository()?;
             }
+            HostCommand::CheckUpdate => {
+                self.start_manual_update_check(false);
+            }
+            HostCommand::ApplyUpdate => {
+                self.start_manual_update_apply(false);
+            }
             HostCommand::ExportJson | HostCommand::ExportCsv => {
                 let format = if matches!(cmd, HostCommand::ExportJson) {
                     ExportFormat::Json
@@ -1508,22 +1780,11 @@ impl Desktop {
                     .send(Work::Refresh { full: false })
                     .map_err(err)?;
             }
-            Event::Synced(token, pair) if !token.is_cancelled() => {
-                let (frame, dashboard) = *pair;
-                self.frame = Some(frame);
+            Event::Synced(token, frame) if !token.is_cancelled() => {
+                self.frame = Some(*frame);
                 self.paint_overlay()?;
                 self.tray_status()?;
-                if self.ready {
-                    if self.filter.provider.is_none()
-                        && self.filter.days <= 1
-                        && self.filter.device_id.is_none()
-                    {
-                        self.push(dashboard.clone())?;
-                    } else {
-                        self.read_detail(None)?;
-                    }
-                }
-                self.latest = Some(dashboard);
+                self.read_detail(None)?;
             }
             Event::SyncSeqAdvanced(seq) => {
                 if seq > self.state.sync_seq {
@@ -1531,10 +1792,168 @@ impl Desktop {
                     let _ = self.persist();
                 }
             }
-            Event::UpdateStaged(staged) if !self.bench => {
+            Event::AutoUpdateStaged(staged) if !self.bench => {
                 if self.state.config.auto_update {
                     self.pending_update = Some(staged);
                     return Ok(false);
+                }
+            }
+            Event::ManualUpdateChecked { from_tray, result } if !self.bench => {
+                let zh = self.state.config.language == Language::ZhCn;
+                match result {
+                    Ok(crate::updater::UpdateCheckOutcome::UpToDate { latest_tag, .. }) => {
+                        self.available_update = None;
+                        self.update_status = UpdateUiStatus {
+                            state: "up_to_date",
+                            current_version: crate::updater::APP_VERSION,
+                            latest_tag,
+                            error: None,
+                        };
+                        self.push_update_status();
+                        let msg = if zh {
+                            format!("当前已是最新版本 (v{})", crate::updater::APP_VERSION)
+                        } else {
+                            format!("Already up to date (v{})", crate::updater::APP_VERSION)
+                        };
+                        self.push_detail_toast(&msg);
+                        if from_tray && !self.ready {
+                            unsafe {
+                                MessageBoxW(
+                                    None,
+                                    &HSTRING::from(&msg),
+                                    w!("TokenPulse"),
+                                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                                );
+                            }
+                        }
+                    }
+                    Ok(crate::updater::UpdateCheckOutcome::UpdateAvailable(candidate)) => {
+                        let tag = candidate.tag.clone();
+                        self.available_update = Some(candidate);
+                        self.update_status = UpdateUiStatus {
+                            state: "available",
+                            current_version: crate::updater::APP_VERSION,
+                            latest_tag: Some(tag.clone()),
+                            error: None,
+                        };
+                        self.push_update_status();
+                        let toast = if zh {
+                            format!("发现新版本 {tag}（当前 v{}）", crate::updater::APP_VERSION)
+                        } else {
+                            format!(
+                                "Update available: {tag} (current v{})",
+                                crate::updater::APP_VERSION
+                            )
+                        };
+                        self.push_detail_toast(&toast);
+                        if from_tray && !self.ready {
+                            let prompt = if zh {
+                                format!(
+                                    "发现新版本 {tag}（当前 v{}）。\n是否立即下载并更新重启？",
+                                    crate::updater::APP_VERSION
+                                )
+                            } else {
+                                format!(
+                                    "A new version {tag} is available (current v{}).\nDownload, verify, and restart now?",
+                                    crate::updater::APP_VERSION
+                                )
+                            };
+                            let answer = unsafe {
+                                MessageBoxW(
+                                    None,
+                                    &HSTRING::from(&prompt),
+                                    w!("TokenPulse"),
+                                    MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                                )
+                            };
+                            if answer == IDYES {
+                                self.start_manual_update_apply(true);
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        self.update_status = UpdateUiStatus {
+                            state: "error",
+                            current_version: crate::updater::APP_VERSION,
+                            latest_tag: None,
+                            error: Some(err_msg.clone()),
+                        };
+                        self.push_update_status();
+                        let toast = if zh {
+                            "检查更新失败，请在设置中查看详情".to_owned()
+                        } else {
+                            "Update check failed — see Settings for details".to_owned()
+                        };
+                        self.push_detail_toast(&toast);
+                        if from_tray && !self.ready {
+                            let prompt = if zh {
+                                format!("检查更新失败：\n{err_msg}")
+                            } else {
+                                format!("Update check failed:\n{err_msg}")
+                            };
+                            unsafe {
+                                MessageBoxW(
+                                    None,
+                                    &HSTRING::from(&prompt),
+                                    w!("TokenPulse"),
+                                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Event::ManualUpdateStaged { from_tray, result } if !self.bench => {
+                let zh = self.state.config.language == Language::ZhCn;
+                match result {
+                    Ok(staged) => {
+                        let tag = staged.tag.clone();
+                        self.update_status = UpdateUiStatus {
+                            state: "restarting",
+                            current_version: crate::updater::APP_VERSION,
+                            latest_tag: Some(tag.clone()),
+                            error: None,
+                        };
+                        self.push_update_status();
+                        let msg = if zh {
+                            format!("更新 {tag} 校验通过，正在重启...")
+                        } else {
+                            format!("Update {tag} verified — restarting...")
+                        };
+                        self.push_detail_toast(&msg);
+                        self.pending_update = Some(staged);
+                        return Ok(false);
+                    }
+                    Err(err_msg) => {
+                        self.update_status = UpdateUiStatus {
+                            state: "error",
+                            current_version: crate::updater::APP_VERSION,
+                            latest_tag: self.available_update.as_ref().map(|c| c.tag.clone()),
+                            error: Some(err_msg.clone()),
+                        };
+                        self.push_update_status();
+                        let toast = if zh {
+                            "下载或安装更新失败，请重试".to_owned()
+                        } else {
+                            "Update download or install failed — please retry".to_owned()
+                        };
+                        self.push_detail_toast(&toast);
+                        if from_tray && !self.ready {
+                            let prompt = if zh {
+                                format!("更新失败：\n{err_msg}")
+                            } else {
+                                format!("Update failed:\n{err_msg}")
+                            };
+                            unsafe {
+                                MessageBoxW(
+                                    None,
+                                    &HSTRING::from(&prompt),
+                                    w!("TokenPulse"),
+                                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Event::Detail(id, flag, d)
@@ -1770,14 +2189,14 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         tx,
         rx,
     )?;
-    if bench.is_none() {
+    let update_in_flight = if bench.is_none() {
         if cached_catalog.is_some() {
             let _ = workers.tx.send(Work::Reprice);
         }
         let needs_pricing_fetch = cached_catalog
             .as_ref()
             .is_none_or(|c| !crate::pricing_sync::is_cache_fresh(c, now_ms()));
-        if needs_pricing_fetch {
+        if state.config.refresh_pricing_on_startup && needs_pricing_fetch {
             let data_dir = paths.data_dir.clone();
             let work_tx = workers.tx.clone();
             let _ = thread::Builder::new()
@@ -1791,17 +2210,31 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
                     }
                 });
         }
-        if state.config.auto_update {
+        let update_in_flight = Arc::new(AtomicBool::new(false));
+        if state.config.auto_update
+            && update_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
             let update_ui = ui.clone();
-            let _ = thread::Builder::new()
+            let flag = update_in_flight.clone();
+            let spawn = thread::Builder::new()
                 .name("TokenPulse updater".into())
                 .spawn(move || {
+                    let _guard = FlagGuard(flag);
                     if let Ok(Some(staged)) = crate::updater::check_and_stage_update() {
-                        update_ui.post(Event::UpdateStaged(staged));
+                        drop(_guard);
+                        update_ui.post(Event::AutoUpdateStaged(staged));
                     }
                 });
+            if spawn.is_err() {
+                update_in_flight.store(false, Ordering::Release);
+            }
         }
-    }
+        update_in_flight
+    } else {
+        Arc::new(AtomicBool::new(false))
+    };
     let mut app = Desktop {
         hwnd: host.hwnd,
         paths,
@@ -1814,9 +2247,11 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         ready: false,
         filter: Filter::default(),
         frame: None,
-        latest: None,
         paused: false,
         bench: bench.is_some(),
+        update_in_flight,
+        update_status: UpdateUiStatus::default(),
+        available_update: None,
         pending_update: None,
         ui,
         workers,

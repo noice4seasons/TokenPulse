@@ -179,6 +179,16 @@ html, body {
   cursor: pointer;
 }
 .action-btn:hover { border-color: var(--border-strong); }
+.action-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.action-btn-primary {
+  background: var(--accent-codex);
+  border-color: var(--accent-codex);
+  color: #ffffff;
+}
+.action-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  border-color: var(--accent-codex);
+}
 
 .badge {
   display: inline-flex;
@@ -528,6 +538,43 @@ table.device-table tbody tr.device-row-active td:first-child {
 }
 .text-input:focus {
   border-color: var(--accent-codex);
+}
+.update-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.update-status-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+.update-status-box.update-status-ok {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.update-status-box.update-status-available {
+  background: var(--accent-codex-soft);
+  border-color: var(--accent-codex);
+  color: var(--text-primary);
+}
+.update-status-box.update-status-error {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.update-status-text {
+  width: 100%;
 }
 
 @media (max-width: 920px) {

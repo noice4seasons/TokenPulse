@@ -27,6 +27,8 @@ pub enum HostCommand {
     PickSyncFolder,
     SyncNow,
     OpenRepository,
+    CheckUpdate,
+    ApplyUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +159,8 @@ pub fn validate_incoming_message(
                 "pick_sync_folder" => HostCommand::PickSyncFolder,
                 "sync_now" => HostCommand::SyncNow,
                 "open_repository" => HostCommand::OpenRepository,
+                "check_update" => HostCommand::CheckUpdate,
+                "apply_update" => HostCommand::ApplyUpdate,
                 _ => return Err(UnknownCommand),
             };
             if msg.payload.is_some() {

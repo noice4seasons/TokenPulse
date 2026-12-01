@@ -24,8 +24,17 @@ impl WatchRoot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WatchTarget {
+    Codex(WatchRoot),
+    Antigravity,
+    Devices,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
+    Files(WatchTarget, Vec<std::path::PathBuf>),
+    DirectoryChanged(WatchTarget),
     Dirty(WatchRoot),
     OverflowReconcile,
 }
@@ -35,11 +44,12 @@ pub use platform::DirectoryWatcher;
 
 #[cfg(windows)]
 mod platform {
-    use super::{WatchEvent, WatchRoot};
+    use super::{WatchEvent, WatchRoot, WatchTarget};
     use std::cell::UnsafeCell;
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsString};
     use std::fs::{File, OpenOptions};
     use std::io;
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Component, Path, PathBuf, Prefix};
@@ -262,7 +272,7 @@ mod platform {
             result.map(|()| bytes)
         }
 
-        fn classify(&self, count: u32, root: WatchRoot) -> Option<WatchEvent> {
+        fn classify(&self, count: u32, target: WatchTarget, detailed: bool) -> Option<WatchEvent> {
             // SAFETY: completion returned; no read is reissued until parsing ends.
             let all = unsafe {
                 std::slice::from_raw_parts(
@@ -270,13 +280,18 @@ mod platform {
                     std::mem::size_of::<Buffer>(),
                 )
             };
-            match all
+            let result = all
                 .get(..count as usize)
-                .and_then(|bytes| relevant(bytes, self.directories))
-            {
-                Some(true) => Some(WatchEvent::Dirty(root)),
-                Some(false) => None,
+                .and_then(|bytes| changes(bytes, self.directories, target));
+            match result {
                 None => Some(WatchEvent::OverflowReconcile),
+                Some(paths) if paths.is_empty() => None,
+                Some(_) if !detailed => match target {
+                    WatchTarget::Codex(root) => Some(WatchEvent::Dirty(root)),
+                    _ => unreachable!(),
+                },
+                Some(_) if self.directories => Some(WatchEvent::DirectoryChanged(target)),
+                Some(paths) => Some(WatchEvent::Files(target, paths)),
             }
         }
     }
@@ -292,18 +307,10 @@ mod platform {
         }
     }
 
-    fn matches_ascii(name: &[u8], ascii: &[u8]) -> bool {
-        name.len() == ascii.len() * 2
-            && name
-                .chunks_exact(2)
-                .zip(ascii)
-                .all(|(unit, b)| unit[1] == 0 && unit[0].eq_ignore_ascii_case(b))
-    }
-
     // FILE_NOTIFY_INFORMATION has three DWORDs followed by a non-NUL-terminated
     // UTF-16 name. Use byte offsets to avoid alignment and flexible-array casts.
-    fn relevant(mut bytes: &[u8], directories: bool) -> Option<bool> {
-        let mut dirty = false;
+    fn changes(mut bytes: &[u8], directories: bool, target: WatchTarget) -> Option<Vec<PathBuf>> {
+        let mut paths = Vec::new();
         loop {
             let next = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
             let len = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
@@ -312,21 +319,31 @@ mod platform {
             }
             let end = 12usize.checked_add(len)?;
             let name = bytes.get(12..end)?;
-            let mut start = 0;
-            let mut credential = false;
-            for (i, unit) in name.chunks_exact(2).enumerate() {
-                if unit == [92, 0] || unit == [47, 0] {
-                    credential |= matches_ascii(&name[start..i * 2], b"auth.json");
-                    start = (i + 1) * 2;
-                }
+            let wide: Vec<u16> = name
+                .chunks_exact(2)
+                .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                .collect();
+            let relative = PathBuf::from(OsString::from_wide(&wide));
+            let safe = relative.components().all(|part| matches!(part, Component::Normal(name)
+                if !name.eq_ignore_ascii_case("auth.json") && !name.eq_ignore_ascii_case("state.vscdb")));
+            let relevant = directories
+                || match target {
+                    WatchTarget::Codex(_) => relative
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl")),
+                    WatchTarget::Antigravity => {
+                        relative.components().count() == 4
+                            && relative.ends_with(".system_generated/logs/transcript.jsonl")
+                    }
+                    WatchTarget::Devices => {
+                        relative.components().count() == 2 && relative.ends_with("snapshot-v1.json")
+                    }
+                };
+            if safe && relevant {
+                paths.push(relative);
             }
-            let leaf = &name[start..];
-            credential |= matches_ascii(leaf, b"auth.json");
-            dirty |= !credential
-                && (directories
-                    || leaf.len() >= 12 && matches_ascii(&leaf[leaf.len() - 12..], b".jsonl"));
             if next == 0 {
-                return Some(dirty);
+                return Some(paths);
             }
             if next < end || next % 4 != 0 {
                 return None;
@@ -353,7 +370,8 @@ mod platform {
     fn listen<T: From<WatchEvent>>(
         files: [File; 2],
         stop: &OwnedHandle,
-        root: WatchRoot,
+        target: WatchTarget,
+        detailed: bool,
         tx: &Sender<T>,
         ready: mpsc::SyncSender<io::Result<()>>,
     ) -> io::Result<()> {
@@ -398,7 +416,7 @@ mod platform {
             let stream = &mut streams[*selected];
             order.swap(0, 1);
             let hint = match stream.result() {
-                Ok(bytes) => stream.classify(bytes, root),
+                Ok(bytes) => stream.classify(bytes, target, detailed),
                 Err(error) if overflow(&error) => Some(WatchEvent::OverflowReconcile),
                 Err(error) => return Err(error.into()),
             };
@@ -433,16 +451,57 @@ mod platform {
     pub struct DirectoryWatcher<T = WatchEvent> {
         home: PathBuf,
         sender: Sender<T>,
-        workers: [Option<Worker>; 3],
+        workers: Vec<(WatchTarget, PathBuf, Option<Worker>)>,
+        detailed: bool,
     }
 
     impl<T: From<WatchEvent> + Send + 'static> DirectoryWatcher<T> {
         pub fn start(home: &Path, sender: Sender<T>) -> io::Result<Self> {
+            Self::codex_roots(home, sender, false)
+        }
+
+        pub fn codex(home: &Path, sender: Sender<T>) -> io::Result<Self> {
+            Self::codex_roots(home, sender, true)
+        }
+
+        fn codex_roots(home: &Path, sender: Sender<T>, detailed: bool) -> io::Result<Self> {
+            let roots = WatchRoot::ALL
+                .into_iter()
+                .map(|root| (WatchTarget::Codex(root), home.join(root.name()), None))
+                .collect();
+            Self::bind(home, sender, roots, detailed)
+        }
+
+        pub fn antigravity(brain: &Path, sender: Sender<T>) -> io::Result<Self> {
+            Self::bind(
+                brain,
+                sender,
+                vec![(WatchTarget::Antigravity, brain.into(), None)],
+                true,
+            )
+        }
+
+        pub fn devices(dir: &Path, sender: Sender<T>) -> io::Result<Self> {
+            Self::bind(
+                dir,
+                sender,
+                vec![(WatchTarget::Devices, dir.into(), None)],
+                true,
+            )
+        }
+
+        fn bind(
+            home: &Path,
+            sender: Sender<T>,
+            workers: Vec<(WatchTarget, PathBuf, Option<Worker>)>,
+            detailed: bool,
+        ) -> io::Result<Self> {
             local_home(home)?;
             let mut watcher = Self {
                 home: home.to_owned(),
                 sender,
-                workers: [None, None, None],
+                workers,
+                detailed,
             };
             watcher.refresh()?;
             Ok(watcher)
@@ -451,17 +510,23 @@ mod platform {
         /// Call before each full reconciliation so newly present roots are
         /// armed before the scan takes its snapshot.
         pub fn refresh(&mut self) -> io::Result<()> {
-            for root in WatchRoot::ALL {
-                let slot = &mut self.workers[root.index()];
-                let path = self.home.join(root.name());
+            self.refresh_changed().map(|_| ())
+        }
+
+        pub fn refresh_changed(&mut self) -> io::Result<bool> {
+            let mut changed = false;
+            for (target, path, slot) in &mut self.workers {
+                let target = *target;
+                let detailed = self.detailed;
                 let opened = (|| -> io::Result<_> {
                     let ancestors = open_ancestors(&self.home)?;
-                    Ok((ancestors, open_directory(&path)?))
+                    Ok((ancestors, open_directory(path)?))
                 })();
                 let (ancestors, first) = match opened {
                     Ok(opened) => opened,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         if let Some(old) = slot.take() {
+                            changed = true;
                             old.signal()?;
                             old.join()?;
                         }
@@ -480,7 +545,7 @@ mod platform {
                     old.signal()?;
                     old.join()?;
                 }
-                let second = match open_directory(&path) {
+                let second = match open_directory(path) {
                     Ok(file) => file,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(e),
@@ -489,6 +554,7 @@ mod platform {
                     let _ = self.sender.send(WatchEvent::OverflowReconcile.into());
                     continue;
                 }
+                changed = true;
                 let files = [first, second];
                 drop(ancestors);
                 let stop = Arc::new(event()?);
@@ -498,9 +564,9 @@ mod platform {
                 let tx = self.sender.clone();
                 let (ready, armed) = mpsc::sync_channel(1);
                 let join = thread::Builder::new()
-                    .name(format!("watch-{}", root.name()))
+                    .name(format!("watch-{target:?}"))
                     .spawn(move || {
-                        let result = listen(files, &signal, root, &tx, ready);
+                        let result = listen(files, &signal, target, detailed, &tx, ready);
                         done.store(true, Ordering::Release);
                         if result.is_err() {
                             let _ = tx.send(WatchEvent::OverflowReconcile.into());
@@ -516,16 +582,20 @@ mod platform {
                     .recv()
                     .map_err(|_| io::Error::other("directory worker exited during startup"))??;
             }
-            Ok(())
+            Ok(changed)
         }
     }
 
     impl<T> DirectoryWatcher<T> {
         pub fn stop(&mut self) -> io::Result<()> {
-            for worker in self.workers.iter().flatten() {
+            for worker in self
+                .workers
+                .iter()
+                .filter_map(|(_, _, worker)| worker.as_ref())
+            {
                 worker.signal()?;
             }
-            for slot in &mut self.workers {
+            for (_, _, slot) in &mut self.workers {
                 if let Some(worker) = slot.take() {
                     worker.join()?;
                 }
@@ -545,6 +615,45 @@ mod platform {
         use super::*;
 
         #[test]
+        fn detailed_listeners_emit_relative_paths_for_their_own_layout() {
+            use std::time::Duration;
+            let tmp = tempfile::tempdir().unwrap();
+            let cases = [
+                (
+                    WatchTarget::Antigravity,
+                    "chat/.system_generated/logs/transcript.jsonl",
+                ),
+                (WatchTarget::Devices, "peer/snapshot-v1.json"),
+                (
+                    WatchTarget::Codex(WatchRoot::Sessions),
+                    "year/month/session.jsonl",
+                ),
+            ];
+            for (target, relative) in cases {
+                let home = tmp.path();
+                let dir = match target {
+                    WatchTarget::Codex(root) => home.join(root.name()),
+                    _ => home.to_owned(),
+                };
+                let path = dir.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let (tx, rx) = mpsc::channel::<WatchEvent>();
+                let _watch = match target {
+                    WatchTarget::Antigravity => DirectoryWatcher::antigravity(home, tx),
+                    WatchTarget::Devices => DirectoryWatcher::devices(home, tx),
+                    WatchTarget::Codex(_) => DirectoryWatcher::codex(home, tx),
+                }
+                .unwrap();
+                let temp = path.with_extension("tmp");
+                std::fs::write(&temp, b"fixture").unwrap();
+                std::fs::rename(&temp, &path).unwrap();
+                let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(matches!(event, WatchEvent::Files(t, paths)
+                    if t == target && paths.iter().all(|p| p == Path::new(relative))));
+            }
+        }
+
+        #[test]
         fn lost_and_truncated_notifications_request_reconciliation() {
             assert!(overflow(&Error::from_hresult(HRESULT::from_win32(
                 ERROR_NOTIFY_ENUM_DIR.0
@@ -553,7 +662,7 @@ mod platform {
             let stream = Stream::new(open_directory(tmp.path()).unwrap(), false).unwrap();
             for count in [0, 1, 8, u32::MAX] {
                 assert_eq!(
-                    stream.classify(count, WatchRoot::Sessions),
+                    stream.classify(count, WatchTarget::Codex(WatchRoot::Sessions), true),
                     Some(WatchEvent::OverflowReconcile)
                 );
             }

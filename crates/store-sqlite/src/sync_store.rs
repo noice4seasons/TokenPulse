@@ -218,18 +218,69 @@ impl StoreHandle {
     ) -> Result<Vec<DailyHeatmapCellDto>> {
         snapshot(self, move |db| {
             let bounds = daily_bounds_utc(now_ms, days, tz)?;
-            let mut cells = Vec::with_capacity(bounds.len());
-            let mut max_tokens = 0;
-            for (start, end) in bounds {
-                let metrics = merged_exact(db, start, end, provider_filter, &device_scope)?
-                    .aggregate.metrics;
-                max_tokens = max_tokens.max(metrics.total_tokens);
-                cells.push(DailyHeatmapCellDto {
+            // Whole hours survive local detail compaction. For fractional-hour
+            // time zones, use local entries on the two edges of each civil day.
+            // Peer snapshots carry whole hours only, as in merged_exact.
+            let intervals: Vec<_> = bounds
+                .iter()
+                .map(|&(start, end)| {
+                    let left = start
+                        .saturating_add((HOUR_MS - start.rem_euclid(HOUR_MS)) % HOUR_MS)
+                        .min(end);
+                    let right = (end - end.rem_euclid(HOUR_MS)).max(left);
+                    [start, left, right, end]
+                })
+                .collect();
+            let mut cells: Vec<_> = bounds
+                .iter()
+                .map(|&(start, _)| DailyHeatmapCellDto {
                     date_utc_start_ms: start,
-                    total_tokens: metrics.total_tokens,
-                    request_count: metrics.request_count,
+                    total_tokens: 0,
+                    request_count: 0,
                     level: 0,
-                });
+                })
+                .collect();
+            let include_local = !matches!(device_scope, DeviceScope::Remote(_));
+            let include_remote = device_scope != DeviceScope::LocalOnly;
+            let remote_id = match &device_scope {
+                DeviceScope::Remote(id) => Some(id),
+                _ => None,
+            };
+            let mut stmt = db.prepare_cached(
+                "WITH days AS MATERIALIZED (
+                    SELECT key AS day, value->>0 AS start, value->>1 AS lo,
+                           value->>2 AS hi, value->>3 AS end FROM json_each(?1)
+                 ), parts AS (
+                    SELECT day,total_tokens,request_count FROM days CROSS JOIN usage_bucket
+                      ON bucket_kind='hour' AND bucket_start_ms>=lo AND bucket_start_ms<hi
+                      WHERE ?2 AND (?3 IS NULL OR provider=?3)
+                    UNION ALL
+                    SELECT day,total_tokens,request_count FROM days CROSS JOIN remote_usage_bucket
+                      ON bucket_start_ms>=lo AND bucket_start_ms<hi
+                      WHERE ?4 AND (?5 IS NULL OR device_id=?5) AND (?3 IS NULL OR provider=?3)
+                    UNION ALL
+                    SELECT day,total_tokens,request_count FROM days CROSS JOIN entry_metrics
+                      ON timestamp_ms>=start AND timestamp_ms<lo
+                      WHERE ?2 AND start<lo AND (?3 IS NULL OR provider=?3)
+                    UNION ALL
+                    SELECT day,total_tokens,request_count FROM days CROSS JOIN entry_metrics
+                      ON timestamp_ms>=hi AND timestamp_ms<end
+                      WHERE ?2 AND hi<end AND (?3 IS NULL OR provider=?3)
+                 ) SELECT day,sum(total_tokens),sum(request_count) FROM parts GROUP BY day",
+            )?;
+            let mut rows = stmt.query(params![
+                serde_json::to_string(&intervals)?,
+                include_local,
+                provider_filter.map(provider),
+                include_remote,
+                remote_id
+            ])?;
+            let mut max_tokens = 0;
+            while let Some(row) = rows.next()? {
+                let cell = &mut cells[row.get::<_, usize>(0)?];
+                cell.total_tokens = row.get(1)?;
+                cell.request_count = row.get(2)?;
+                max_tokens = max_tokens.max(cell.total_tokens);
             }
             for cell in &mut cells {
                 cell.level = heatmap_level(cell.total_tokens, max_tokens);
@@ -1313,6 +1364,66 @@ mod tests {
             .filter(|q| q.period_kind == QuotaPeriodKind::Weekly)
             .collect();
         assert_eq!(exported_weekly, vec![&local_weekly]);
+    }
+
+    #[test]
+    fn batched_heatmap_matches_exact_local_days_and_peer_scope() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        commit_local(
+            &store,
+            "source",
+            vec![
+                turn("previous", -HOUR_MS),
+                turn("edge", -1),
+                turn("hour", HOUR_MS),
+                turn("next", DAY_MS - HOUR_MS / 2),
+            ],
+            vec![],
+            vec![],
+        );
+        store
+            .upsert_remote_sync_snapshot(remote("peer", 50), NOW)
+            .unwrap();
+        for tz in [
+            TimeZoneSpec::FixedOffset { offset_minutes: 0 },
+            TimeZoneSpec::FixedOffset {
+                offset_minutes: 330,
+            },
+            TimeZoneSpec::DstRule {
+                std_offset_minutes: 0,
+                dst_offset_minutes: 60,
+                spring_transition_utc_ms: HOUR_MS,
+                fall_transition_utc_ms: 2 * DAY_MS,
+            },
+        ] {
+            let bounds = daily_bounds_utc(NOW, 3, tz).unwrap();
+            for scope in [
+                DeviceScope::All,
+                DeviceScope::LocalOnly,
+                DeviceScope::Remote("peer".into()),
+            ] {
+                for p in [None, Some(CODEX), Some(ProviderId::Antigravity)] {
+                    let cells = store
+                        .query_merged_daily_heatmap(NOW, 3, tz, p, scope.clone())
+                        .unwrap();
+                    for (cell, &(start, end)) in cells.iter().zip(&bounds) {
+                        let metrics = store
+                            .query_merged_exact_range(start, end, p, scope.clone())
+                            .unwrap()
+                            .aggregate
+                            .metrics;
+                        assert_eq!(
+                            (
+                                cell.date_utc_start_ms,
+                                cell.total_tokens,
+                                cell.request_count
+                            ),
+                            (start, metrics.total_tokens, metrics.request_count)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

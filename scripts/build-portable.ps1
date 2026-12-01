@@ -18,8 +18,6 @@ try {
     $stageDir = Join-Path $distRoot "TokenPulse-win11-x64-portable"
     $zipPath = Join-Path $distRoot "TokenPulse-win11-x64-portable.zip"
 
-    if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
-    if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
     Write-Output "[2/4] Staging portable files..."
@@ -41,7 +39,7 @@ Quick Start:
 Security & Privacy:
 - 100% local read-only monitoring for OpenAI Codex & Google Antigravity logs.
 - Zero third-party network crates, zero telemetry, zero extra model tokens, zero local data uploaded.
-- Startup-only read-only HTTPS GET via Windows WinHTTP for public OpenRouter API pricing cache and optional GitHub Releases auto-update (configurable in Settings).
+- New installations start offline. Startup price refresh (OpenRouter) and automatic updates (GitHub) have separate opt-in settings. You can also check for updates manually.
 - Never reads auth.json, OAuth tokens, or prompt/response bodies.
 - See SECURITY_AND_PRIVACY.md and THIRD_PARTY_NOTICES.md for full details.
 
@@ -51,7 +49,9 @@ Note:
     Set-Content -Path (Join-Path $stageDir "README.txt") -Value $readmeTxt -Encoding UTF8
 
     Write-Output "[3/4] Compressing portable ZIP..."
-    Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+    $packageFiles = @("tokenpulse.exe", "LICENSE", "THIRD_PARTY_NOTICES.md", "SECURITY_AND_PRIVACY.md", "README.txt") |
+        ForEach-Object { Join-Path $stageDir $_ }
+    Compress-Archive -LiteralPath $packageFiles -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
     Write-Output "[4/4] Verifying package budget (< 10 MB) & SHA-256..."
     $exeInfo = Get-Item (Join-Path $stageDir "tokenpulse.exe")

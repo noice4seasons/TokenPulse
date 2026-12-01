@@ -1,7 +1,8 @@
 # TokenPulse
 
-> **Ultra-lightweight, 100% offline Windows 11 native AI Token & Quota monitor for OpenAI Codex and Google Antigravity.**  
-> 面向 Windows 11 x64 的极致轻量、纯离线零外网 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.5 MB**），现已发布 **`v1.2.1`**。
+> **Ultra-lightweight, offline-first Windows 11 native AI Token & Quota monitor for OpenAI Codex and Google Antigravity.**
+>
+> 面向 Windows 11 x64 的极致轻量、默认离线的 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.5 MB**），现已发布 **`v1.2.1`**。
 
 ---
 
@@ -24,8 +25,8 @@
 - **深度分析面板**：内置深色（黑曜石）/ 浅色（青瓷霜）双主题与中/英文切换，提供**最近一轮 vs 累计双维缓存命中率**、近 7 天消耗趋势、**近 30 天 5 档活跃热力图**、模型分布表及原生脱敏 JSON / CSV 导出。
 - **多设备本地目录同步（坚果云 / 网盘友好）**：默认关闭、零网络依赖；开启后采用「分设备单写者（Per-Device Shard）」原子同步脱敏汇总与 Codex 5h/7d 额度进度，详情面板支持**按设备列表分类统计、单设备筛选、同步状态与最近同步时间展示**。
 
-### 3. 账号安全与零外网红线
-- **100% 纯离线只读**：全工作区 `Cargo.lock` **0 个 HTTP / TLS / 网络 crate**，静态二进制零云端端点，零遥测，零额外模型 Token 消耗。
+### 3. 账号安全与可选联网
+- **默认离线**：用量和额度在本机统计。启动时检查软件更新（GitHub）和刷新模型价格（OpenRouter）是两个独立开关，新配置均默认关闭。也可手动检查更新。已有配置保留已保存的更新设置。
 - **绝不触碰敏感凭据与正文**：不读取 `auth.json` / OAuth Token，不采集或落盘任何对话正文；缺失或已到期的额度状态诚实展示，绝不伪造费用或自动补满 `100%`。
   - *说明：Antigravity 的本地日志文件仅包含 Token 与模型统计，不包含官方剩余额度百分比；遵循零凭据与不盲信自签证书的安全边界，V1 仅统计其离线 Token 消耗。*
 
@@ -52,7 +53,7 @@
 # 运行全工作区单元测试与安全拒绝测试
 cargo test --workspace
 
-# 运行隐私哨兵、零外网审计与本机双平台端到端核验
+# 运行隐私哨兵、联网依赖审计与本机双平台端到端核验
 powershell -ExecutionPolicy Bypass -File tests/benchmarks/verify_release.ps1
 
 # 构建 Windows 11 x64 便携版 ZIP 与 SHA-256 校验文件

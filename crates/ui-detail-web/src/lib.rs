@@ -205,13 +205,17 @@ mod tests {
             ("pick_sync_folder", HostCommand::PickSyncFolder),
             ("sync_now", HostCommand::SyncNow),
             ("open_repository", HostCommand::OpenRepository),
+            ("check_update", HostCommand::CheckUpdate),
+            ("apply_update", HostCommand::ApplyUpdate),
         ] {
             assert_eq!(check(&message(name, Value::Null)), Ok(cmd));
         }
-        assert_eq!(
-            check(&message("open_repository", json!("https://evil.com"))),
-            Err(SecurityRejectReason::InvalidPayload)
-        );
+        for name in ["open_repository", "check_update", "apply_update"] {
+            assert_eq!(
+                check(&message(name, json!("https://evil.com"))),
+                Err(SecurityRejectReason::InvalidPayload)
+            );
+        }
         for provider in ["all", "codex", "antigravity"] {
             for range in ["today", "7d", "30d"] {
                 assert_eq!(

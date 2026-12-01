@@ -102,8 +102,19 @@
       cfgSyncCredits: '同步 Credits 余额与套餐',
       syncPrivacyNote: '仅同步脱敏汇总与额度，绝不含对话文本',
       updateSectionTitle: '自动更新与仓库',
+      cfgRefreshPricing: '启动时联网刷新模型价格',
       cfgAutoUpdate: '启动时自动检查并更新',
+      btnCheckUpdate: '检查更新',
+      btnCheckingUpdate: '检查中...',
+      btnApplyUpdate: '立即更新并重启',
       btnOpenRepo: 'GitHub 仓库',
+      updateChecking: '正在检查 GitHub 最新稳定版...',
+      updateUpToDate: '当前已是最新版本',
+      updateAvailablePrefix: '发现新版本',
+      updateCurrentLabel: '当前',
+      updateDownloading: '正在下载并校验安装包',
+      updateRestarting: '校验通过，正在重启应用更新...',
+      updateFailedPrefix: '检查或更新失败：',
       filterDevicePrefix: '仅看设备：',
       justNow: '刚刚',
       minsAgo: '分钟前',
@@ -208,8 +219,19 @@
       cfgSyncCredits: 'Sync Credits balance & plan',
       syncPrivacyNote: 'Aggregates & quotas only — no prompts or logs',
       updateSectionTitle: 'Auto Update & Repository',
+      cfgRefreshPricing: 'Refresh model prices online on startup',
       cfgAutoUpdate: 'Check & update automatically on startup',
+      btnCheckUpdate: 'Check Updates',
+      btnCheckingUpdate: 'Checking...',
+      btnApplyUpdate: 'Update & Restart',
       btnOpenRepo: 'GitHub Repo',
+      updateChecking: 'Checking GitHub for the latest stable release...',
+      updateUpToDate: 'Already up to date',
+      updateAvailablePrefix: 'Update available:',
+      updateCurrentLabel: 'current',
+      updateDownloading: 'Downloading & verifying package',
+      updateRestarting: 'Verified — restarting to apply update...',
+      updateFailedPrefix: 'Update failed: ',
       filterDevicePrefix: 'Device: ',
       justNow: 'Just now',
       minsAgo: 'm ago',
@@ -231,7 +253,8 @@
       always_on_top: true,
       click_through: false,
       start_on_login: false,
-      auto_update: true,
+      auto_update: false,
+      refresh_pricing_on_startup: false,
       low_quota_threshold_pct: 10,
       cooldown_minutes: 60,
       codex: { enabled: true },
@@ -243,6 +266,12 @@
         group_id: 'default',
         sync_credits: true,
       },
+    },
+    updateStatus: {
+      state: 'idle',
+      current_version: '1.2.1',
+      latest_tag: null,
+      error: null,
     },
     snapshot: null,
   };
@@ -800,7 +829,9 @@
     }
     document.getElementById('cfg-sync-credits').checked = fsCfg.sync_credits !== false;
     document.getElementById('btn-sync-now-drawer').disabled = !(fsCfg.enabled && fsCfg.sync_dir);
-    document.getElementById('cfg-auto-update').checked = uiState.config.auto_update !== false;
+    document.getElementById('cfg-refresh-pricing').checked = uiState.config.refresh_pricing_on_startup === true;
+    document.getElementById('cfg-auto-update').checked = uiState.config.auto_update === true;
+    renderUpdateStatus();
 
     const snap = uiState.snapshot;
     if (!snap) return;
@@ -864,6 +895,59 @@
     renderModels(snap.model_distribution);
   }
 
+  function renderUpdateStatus() {
+    const st = uiState.updateStatus || {};
+    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.2.1';
+    const verNode = document.getElementById('app-version-label');
+    if (verNode) verNode.textContent = `TokenPulse ${curVer}`;
+
+    const btnCheck = document.getElementById('btn-check-update');
+    const btnApply = document.getElementById('btn-apply-update');
+    const box = document.getElementById('update-status-box');
+    const txt = document.getElementById('update-status-text');
+    if (!btnCheck || !btnApply || !box || !txt) return;
+
+    const busy = st.state === 'checking' || st.state === 'downloading' || st.state === 'restarting';
+    btnCheck.disabled = busy;
+    btnCheck.textContent = st.state === 'checking' ? t('btnCheckingUpdate') : t('btnCheckUpdate');
+
+    box.className = 'update-status-box';
+    btnApply.classList.add('hidden');
+    btnApply.disabled = busy;
+
+    if (!st.state || st.state === 'idle') {
+      box.classList.add('hidden');
+      txt.textContent = '';
+      return;
+    }
+
+    if (st.state === 'checking') {
+      txt.textContent = t('updateChecking');
+    } else if (st.state === 'up_to_date') {
+      box.classList.add('update-status-ok');
+      txt.textContent = `${t('updateUpToDate')} (${curVer})`;
+    } else if (st.state === 'available') {
+      box.classList.add('update-status-available');
+      const tag = st.latest_tag || '';
+      txt.textContent = uiState.config.language === 'EnUs'
+        ? `${t('updateAvailablePrefix')} ${tag} (${t('updateCurrentLabel')} ${curVer})`
+        : `${t('updateAvailablePrefix')} ${tag}（${t('updateCurrentLabel')} ${curVer}）`;
+      btnApply.classList.remove('hidden');
+    } else if (st.state === 'downloading') {
+      box.classList.add('update-status-available');
+      const tag = st.latest_tag ? ` ${st.latest_tag}` : '';
+      txt.textContent = `${t('updateDownloading')}${tag}...`;
+    } else if (st.state === 'restarting') {
+      box.classList.add('update-status-ok');
+      txt.textContent = t('updateRestarting');
+    } else if (st.state === 'error') {
+      box.classList.add('update-status-error');
+      txt.textContent = `${t('updateFailedPrefix')}${st.error || ''}`;
+    } else {
+      box.classList.add('hidden');
+    }
+  }
+
   function pushConfigUpdate() {
     postToHost('update_config', uiState.config);
     render();
@@ -894,6 +978,8 @@
     document.getElementById('btn-sync-now').addEventListener('click', () => postToHost('sync_now'));
     document.getElementById('btn-sync-now-drawer').addEventListener('click', () => postToHost('sync_now'));
     document.getElementById('btn-pick-sync-dir').addEventListener('click', () => postToHost('pick_sync_folder'));
+    document.getElementById('btn-check-update').addEventListener('click', () => postToHost('check_update'));
+    document.getElementById('btn-apply-update').addEventListener('click', () => postToHost('apply_update'));
     document.getElementById('btn-open-repo').addEventListener('click', () => postToHost('open_repository'));
 
     document.getElementById('btn-refresh').addEventListener('click', () => postToHost('refresh'));
@@ -968,6 +1054,10 @@
       uiState.config.folder_sync = { ...(uiState.config.folder_sync || {}), sync_credits: e.target.checked };
       pushConfigUpdate();
     });
+    document.getElementById('cfg-refresh-pricing').addEventListener('change', e => {
+      uiState.config.refresh_pricing_on_startup = e.target.checked;
+      pushConfigUpdate();
+    });
     document.getElementById('cfg-auto-update').addEventListener('change', e => {
       uiState.config.auto_update = e.target.checked;
       pushConfigUpdate();
@@ -1012,6 +1102,9 @@
           render();
         } else if (msg.type === 'toast' && typeof msg.message === 'string') {
           showToast(msg.message);
+        } else if (msg.type === 'update_status' && msg.status && typeof msg.status === 'object') {
+          uiState.updateStatus = { ...uiState.updateStatus, ...msg.status };
+          renderUpdateStatus();
         }
       });
     }

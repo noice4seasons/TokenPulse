@@ -151,8 +151,19 @@ pub fn validate_safe_local_path(root: &Path, candidate: &Path) -> io::Result<Pat
     Ok(open_log(root, candidate)?.1.path)
 }
 
+pub fn describe_log(roots: &AntigravityRoots, path: &Path) -> io::Result<DiscoveredTranscript> {
+    Ok(open_log(&roots.brain_dir, path)?.1)
+}
+
 pub fn discover_transcript_files(
     roots: &AntigravityRoots,
+) -> io::Result<Vec<DiscoveredTranscript>> {
+    discover_transcript_files_while(roots, &|| false)
+}
+
+pub fn discover_transcript_files_while(
+    roots: &AntigravityRoots,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<Vec<DiscoveredTranscript>> {
     let root = normalize(&roots.brain_dir)?;
     let brain = match open_local(&root, true) {
@@ -161,6 +172,12 @@ pub fn discover_transcript_files(
     };
     let mut found = Vec::new();
     for (name, is_dir) in children(&brain)? {
+        if cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "discovery cancelled",
+            ));
+        }
         if !is_dir || !admissible_name(&name) {
             continue;
         }

@@ -2,7 +2,7 @@ use crate::{
     accounting::{
         codex_usage_decision, timestamp_ms, CodexAccountingState, CodexUsageDecision, DecisionKind,
     },
-    checkpoint::{verify_full_prefix, windows, DualTrackCheckpoint, Prefix, VerifyOutcome},
+    checkpoint::{verify_full_while, windows, DualTrackCheckpoint, Prefix, VerifyOutcome},
     paths::{describe, open_log, CodexRoots},
     rate_limits::{from_event, RateLimits},
 };
@@ -306,7 +306,8 @@ pub fn scan_file(
             || cp.file_identity.as_ref() != Some(&meta.identity)
             || recovered.is_none();
         if matches && audit {
-            let result = verify_full_prefix(&mut file, cp)?;
+            let result =
+                verify_full_while(&mut file, cp, options.is_cancelled.unwrap_or(&|| false))?;
             validated += result.validation_bytes_read;
             matches = result.outcome == VerifyOutcome::Match;
         }

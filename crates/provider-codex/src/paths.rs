@@ -325,7 +325,18 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Err(e) => Err(e),
     }
 }
+pub fn describe_log(roots: &CodexRoots, path: &Path) -> io::Result<DiscoveredFile> {
+    describe(&open_log(roots, path)?, path.to_owned())
+}
+
 pub fn discover_jsonl_files(roots: &CodexRoots) -> io::Result<Vec<DiscoveredFile>> {
+    discover_jsonl_files_while(roots, &|| false)
+}
+
+pub fn discover_jsonl_files_while(
+    roots: &CodexRoots,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Vec<DiscoveredFile>> {
     let home = normalize(&roots.home)?;
     #[cfg(windows)]
     check_drive(&home)?;
@@ -370,6 +381,12 @@ pub fn discover_jsonl_files(roots: &CodexRoots) -> io::Result<Vec<DiscoveredFile
                 entries
             };
             for (name, is_dir) in entries {
+                if cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "discovery cancelled",
+                    ));
+                }
                 let child = dir.join(name);
                 if is_dir {
                     pending.push(child);

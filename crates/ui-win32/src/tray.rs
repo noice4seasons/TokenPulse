@@ -33,6 +33,7 @@ pub enum TrayCommand {
     ToggleTheme,
     ToggleLanguage,
     ToggleAutostart,
+    CheckUpdate,
     Exit,
 }
 #[derive(Clone, Copy, Default)]
@@ -423,6 +424,7 @@ impl TrayHost {
                     "Start on login",
                     flags.autostart,
                 ),
+                Item::Cmd(CheckUpdate, "检查更新", "Check for updates", false),
                 Item::Sep,
                 Item::Cmd(Exit, "退出", "Exit", false),
             ];

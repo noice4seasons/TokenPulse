@@ -159,6 +159,7 @@ impl TranscriptLineMeta {
 
 struct Frame<'a, R> {
     input: &'a mut R,
+    cancelled: &'a dyn Fn() -> bool,
     prefix: &'a mut Prefix,
     ended: bool,
     utf8: Utf8,
@@ -204,6 +205,9 @@ impl<R: BufRead> Read for Frame<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.ended || out.is_empty() {
             return Ok(0);
+        }
+        if (self.cancelled)() {
+            return Err(io::Error::other("scan cancelled"));
         }
         let bytes = self.input.fill_buf()?;
         let chunk = &bytes[..bytes.len().min(out.len())];
@@ -286,6 +290,19 @@ impl AntigravityScanner {
         mode: VerificationMode,
         now_ms: i64,
     ) -> io::Result<AntigravityScanBatch> {
+        self.scan_with_cancel(roots, path, source_id, previous, mode, now_ms, &|| false)
+    }
+
+    pub fn scan_with_cancel(
+        &mut self,
+        roots: &AntigravityRoots,
+        path: &Path,
+        source_id: &str,
+        previous: Option<&DualTrackCheckpoint>,
+        mode: VerificationMode,
+        now_ms: i64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<AntigravityScanBatch> {
         let (mut file, source) = open_log(&roots.brain_dir, path)?;
         let frozen_end_offset = source.size;
         let mut validation = 0;
@@ -317,7 +334,7 @@ impl AntigravityScanner {
                     if restored.is_none()
                         && (mode == VerificationMode::Full || cp.byte_offset > 2 * WINDOW as u64)
                     {
-                        let (check, prefix) = audit(&mut file, cp)?;
+                        let (check, prefix) = audit(&mut file, cp, cancelled)?;
                         validation += check.validation_bytes_read;
                         if check.outcome == VerifyOutcome::Match {
                             restored = Some(prefix);
@@ -349,6 +366,7 @@ impl AntigravityScanner {
             let mut tentative = prefix.clone();
             let mut frame = Frame {
                 input: &mut stream,
+                cancelled,
                 prefix: &mut tentative,
                 ended: false,
                 utf8: Utf8::default(),

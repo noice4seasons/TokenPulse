@@ -89,7 +89,7 @@ pub fn verify_o1(file: &mut File, cp: &DualTrackCheckpoint) -> io::Result<Verifi
 pub fn verify_full_prefix(file: &mut File, cp: &DualTrackCheckpoint) -> io::Result<Verification> {
     verify_full_while(file, cp, &|| false)
 }
-fn verify_full_while(
+pub(crate) fn verify_full_while(
     file: &mut File,
     cp: &DualTrackCheckpoint,
     cancelled: &dyn Fn() -> bool,

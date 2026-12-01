@@ -174,12 +174,19 @@ impl Prefix {
 pub(crate) fn audit(
     file: &mut File,
     cp: &DualTrackCheckpoint,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<(Verification, Prefix)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = file.take(cp.byte_offset);
     let mut prefix = Prefix::default();
     let mut buffer = [0; 32 * 1024];
     loop {
+        if cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "audit cancelled",
+            ));
+        }
         let count = reader.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -191,5 +198,5 @@ pub(crate) fn audit(
 }
 
 pub fn verify_full_prefix(file: &mut File, cp: &DualTrackCheckpoint) -> io::Result<Verification> {
-    Ok(audit(file, cp)?.0)
+    Ok(audit(file, cp, &|| false)?.0)
 }

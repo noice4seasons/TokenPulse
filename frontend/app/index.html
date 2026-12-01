@@ -292,12 +292,23 @@
         <div class="setting-divider"></div>
         <div class="setting-section-title" data-i18n="updateSectionTitle"></div>
         <label class="setting-toggle">
+          <span data-i18n="cfgRefreshPricing"></span>
+          <input id="cfg-refresh-pricing" type="checkbox">
+        </label>
+        <label class="setting-toggle">
           <span data-i18n="cfgAutoUpdate"></span>
           <input id="cfg-auto-update" type="checkbox">
         </label>
         <div class="setting-row">
-          <span class="muted-xs mono">TokenPulse v1.2.0</span>
-          <button id="btn-open-repo" class="action-btn action-btn-sm" data-i18n="btnOpenRepo"></button>
+          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.2.1</span>
+          <div class="update-actions">
+            <button id="btn-check-update" class="action-btn action-btn-sm" data-i18n="btnCheckUpdate"></button>
+            <button id="btn-open-repo" class="action-btn action-btn-sm" data-i18n="btnOpenRepo"></button>
+          </div>
+        </div>
+        <div id="update-status-box" class="update-status-box hidden" aria-live="polite">
+          <span id="update-status-text" class="update-status-text"></span>
+          <button id="btn-apply-update" class="action-btn action-btn-sm action-btn-primary hidden" data-i18n="btnApplyUpdate"></button>
         </div>
       </div>
     </aside>

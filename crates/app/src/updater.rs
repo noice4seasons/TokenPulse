@@ -143,14 +143,26 @@ struct Asset {
     browser_download_url: String,
 }
 
-struct Candidate {
-    tag: String,
-    version: SemVer,
+#[derive(Debug, Clone)]
+pub struct UpdateCandidate {
+    #[allow(dead_code)]
+    pub version: SemVer,
+    pub tag: String,
     zip_url: String,
     sha_url: String,
 }
 
-fn select_release(bytes: &[u8], current: &SemVer) -> Result<Option<Candidate>, String> {
+#[derive(Debug, Clone)]
+pub enum UpdateCheckOutcome {
+    UpToDate {
+        #[allow(dead_code)]
+        current_version: String,
+        latest_tag: Option<String>,
+    },
+    UpdateAvailable(UpdateCandidate),
+}
+
+fn select_release(bytes: &[u8], current: &SemVer) -> Result<Option<UpdateCandidate>, String> {
     let release: Release = serde_json::from_slice(bytes).map_err(|e| format!("release JSON: {e}"))?;
     let Some(version) = parse_stable_semver(&release.tag_name) else { return Ok(None) };
     if release.draft || release.prerelease || &version <= current {
@@ -167,7 +179,7 @@ fn select_release(bytes: &[u8], current: &SemVer) -> Result<Option<Candidate>, S
         }
         Ok(asset.browser_download_url.clone())
     };
-    Ok(Some(Candidate {
+    Ok(Some(UpdateCandidate {
         zip_url: url(PORTABLE_ZIP_NAME)?,
         sha_url: url(PORTABLE_SHA256_NAME)?,
         tag: release.tag_name,
@@ -339,13 +351,28 @@ fn download(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     }).map_err(|e| format!("release download failed: {e}"))
 }
 
-pub fn check_and_stage_update() -> Result<Option<StagedUpdate>, String> {
+pub fn check_for_update() -> Result<UpdateCheckOutcome, String> {
     let json = https_get(GITHUB_LATEST_RELEASE_API, &FetchPolicy {
         allowed_hosts: &["api.github.com"], max_redirects: 0, max_bytes: 1024 * 1024,
         timeout_ms: 8_000, user_agent: "TokenPulse", accept: Some("application/vnd.github+json"),
     }).map_err(|e| format!("latest release request failed: {e}"))?;
     let current = parse_stable_semver(APP_VERSION).ok_or("application version is not stable SemVer")?;
-    let Some(release) = select_release(&json, &current)? else { return Ok(None) };
+    match select_release(&json, &current)? {
+        Some(candidate) => Ok(UpdateCheckOutcome::UpdateAvailable(candidate)),
+        None => {
+            let latest_tag = serde_json::from_slice::<Release>(&json)
+                .ok()
+                .filter(|r| !r.draft && !r.prerelease && parse_stable_semver(&r.tag_name).is_some())
+                .map(|r| r.tag_name);
+            Ok(UpdateCheckOutcome::UpToDate {
+                current_version: APP_VERSION.to_owned(),
+                latest_tag,
+            })
+        }
+    }
+}
+
+pub fn stage_release(release: &UpdateCandidate) -> Result<StagedUpdate, String> {
     let target_exe = env::current_exe().map_err(io_error)?;
     let dir = target_exe.parent().ok_or("missing installation directory")?;
     let _pins = pin_directory(dir)?;
@@ -365,7 +392,14 @@ pub fn check_and_stage_update() -> Result<Option<StagedUpdate>, String> {
     let staged_exe = dir.join(STAGE_NAME);
     let temp = write_temp(dir, "tmp", &bytes)?;
     retry(|| fs::rename(&temp.0, &staged_exe)).map_err(io_error)?;
-    Ok(Some(StagedUpdate { version: release.version, tag: release.tag, staged_exe, target_exe }))
+    Ok(StagedUpdate { version: release.version.clone(), tag: release.tag.clone(), staged_exe, target_exe })
+}
+
+pub fn check_and_stage_update() -> Result<Option<StagedUpdate>, String> {
+    match check_for_update()? {
+        UpdateCheckOutcome::UpdateAvailable(candidate) => stage_release(&candidate).map(Some),
+        UpdateCheckOutcome::UpToDate { .. } => Ok(None),
+    }
 }
 
 fn update_paths(staged: &Path, target: &Path) -> Result<Vec<File>, String> {
@@ -533,7 +567,7 @@ mod tests {
                "assets":[asset(PORTABLE_ZIP_NAME),asset(PORTABLE_SHA256_NAME),asset("notes.txt")]})
     }
 
-    fn select(value: &serde_json::Value) -> Result<Option<Candidate>, String> {
+    fn select(value: &serde_json::Value) -> Result<Option<UpdateCandidate>, String> {
         select_release(&serde_json::to_vec(value).unwrap(), &parse_stable_semver("1.9.0").unwrap())
     }
 

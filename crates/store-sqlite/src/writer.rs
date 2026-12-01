@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex},
     thread,
 };
 use tokenpulse_core_domain::{models::*, pricing::PricingCatalog, quota::*};
@@ -204,6 +204,7 @@ pub enum CommitOutcome {
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 struct Worker {
+    idle_reader: Mutex<Option<Connection>>,
     queue: Option<mpsc::Sender<Job>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -263,6 +264,7 @@ impl StoreHandle {
         ready.recv().map_err(|_| StoreError::Stopped)??;
         Ok(Self {
             worker: Arc::new(Worker {
+                idle_reader: Mutex::new(None),
                 queue: Some(queue),
                 thread: Some(thread),
             }),
@@ -290,9 +292,22 @@ impl StoreHandle {
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         if let Some(p) = &self.path {
-            let mut db = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON")?;
-            f(&mut db)
+            // Lend the idle connection without holding the mutex during a query.
+            // Concurrent readers get independent SQLite snapshots.
+            let cached = self.worker.idle_reader.lock().unwrap().take();
+            let mut db = match cached {
+                Some(db) => db,
+                None => {
+                    let db = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON")?;
+                    db
+                }
+            };
+            let result = f(&mut db);
+            if result.is_ok() && db.is_autocommit() {
+                self.worker.idle_reader.lock().unwrap().get_or_insert(db);
+            }
+            result
         } else {
             self.queued(f)
         }
@@ -362,7 +377,8 @@ impl StoreHandle {
 fn load_source(db: &Connection, id: &str) -> Result<Option<SourceState>> {
     let sql="SELECT source_id,provider,current_path_hash,volume_serial,file_index,creation_time_100ns,generation,committed_offset,version_token,checkpoint_json,resume_state_json,sealed_before_ms,updated_at_ms FROM usage_source WHERE source_id=?";
     Ok(db
-        .query_row(sql, [id], |r| {
+        .prepare_cached(sql)?
+        .query_row([id], |r| {
             Ok(SourceState {
                 source_id: r.get(0)?,
                 provider: crate::parse_provider(&r.get::<_, String>(1)?)?,

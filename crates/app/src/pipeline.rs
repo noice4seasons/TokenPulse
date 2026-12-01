@@ -2,8 +2,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fmt::Display,
-    path::Path,
+    io,
+    path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokenpulse_core_domain::{
@@ -12,12 +14,12 @@ use tokenpulse_core_domain::{
     quota::{CreditObservation, QuotaObservation},
 };
 use tokenpulse_provider_antigravity::{
-    discover_transcript_files, AntigravityRoots, AntigravityScanner,
-    DualTrackCheckpoint as AgDualTrackCheckpoint, VerificationMode,
+    AntigravityRoots, AntigravityScanner, DualTrackCheckpoint as AgDualTrackCheckpoint,
+    VerificationMode,
 };
 use tokenpulse_provider_codex::{
-    discover_jsonl_files, read_default_service_tier, scan_file, validate_safe_local_path,
-    CodexRoots, DualTrackCheckpoint, ScanOptions,
+    read_default_service_tier, scan_file, validate_safe_local_path, CodexRoots,
+    DualTrackCheckpoint, ScanOptions,
 };
 use tokenpulse_store_sqlite::{
     export, CommitBatch, CommitMode, CommitOutcome, ExportFormat, SourceState, StoreHandle,
@@ -32,6 +34,7 @@ fn err(e: impl Display) -> String {
 pub struct SyncSummary {
     pub discovered_files: usize,
     pub scanned_files: usize,
+    pub checkpoint_writes: usize,
     pub committed_entries: usize,
     pub skipped_stale: usize,
     pub max_validation_bytes_read: u64,
@@ -47,20 +50,85 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+pub struct ScanScope<'a> {
+    pub paths: Option<&'a BTreeSet<PathBuf>>,
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+impl ScanScope<'_> {
+    fn all() -> Self {
+        Self {
+            paths: None,
+            cancelled: &|| false,
+        }
+    }
+    fn files<T>(
+        &self,
+        discover: impl FnOnce() -> io::Result<Vec<T>>,
+        describe: impl Fn(&Path) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        let Some(paths) = self.paths else {
+            return discover();
+        };
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            if (self.cancelled)() {
+                break;
+            }
+            match describe(path) {
+                Ok(file) => files.push(file),
+                // A notification can outlive a file or refer to an inadmissible path.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::NotADirectory
+                            | io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(files)
+    }
+}
+
+fn unchanged_tail(batch: &CommitBatch, old: Option<&SourceState>) -> bool {
+    matches!(batch.mode, CommitMode::Tail)
+        && batch.entries.is_empty()
+        && batch.quotas.is_empty()
+        && batch.credits.is_empty()
+        && batch.identity_links.is_empty()
+        && batch.identity_seeds.is_empty()
+        && old.is_some_and(|s| {
+            s.current_path_hash == batch.source.current_path_hash
+                && s.checkpoint_json == batch.source.checkpoint_json
+                && s.resume_state_json == batch.source.resume_state_json
+        })
+}
+
 pub fn sync_codex_once(
     roots: &CodexRoots,
     store: &StoreHandle,
     now_ms: i64,
     force_rebuild: bool,
+    scope: ScanScope<'_>,
 ) -> Result<SyncSummary, String> {
     let start = Instant::now();
-    let files = discover_jsonl_files(roots).map_err(err)?;
+    let files = scope
+        .files(
+            || tokenpulse_provider_codex::paths::discover_jsonl_files_while(roots, scope.cancelled),
+            |path| tokenpulse_provider_codex::paths::describe_log(roots, path),
+        )
+        .map_err(err)?;
     let mut summary = SyncSummary {
         discovered_files: files.len(),
         service_tier: read_default_service_tier(roots),
         ..Default::default()
     };
     for file in files {
+        if (scope.cancelled)() {
+            break;
+        }
         let path_hash = digest(file.path.as_os_str().as_encoded_bytes());
         let identity = &file.identity;
         let physical_id = identity
@@ -96,9 +164,12 @@ pub fn sync_codex_once(
         options.checkpoint = checkpoint.as_ref();
         options.resume_state_json = previous.map(|s| s.resume_state_json.as_str());
         options.identity_source = Some(&lookup);
-        options.is_cancelled = None;
+        options.is_cancelled = Some(scope.cancelled);
         options.rebuild = force_rebuild;
         let mut scan = scan_file(roots, &file.path, &options).map_err(err)?;
+        if scan.cancelled || (scope.cancelled)() {
+            break;
+        }
         if let Some(e) = lookup_error.into_inner() {
             return Err(e);
         }
@@ -138,7 +209,9 @@ pub fn sync_codex_once(
         let mut cross_batch_links = Vec::new();
         for link in &scan.identity_links {
             if let Some(&index) = owners.get(&link.target) {
-                scan.entries[index].identity_aliases.push(link.alias.clone());
+                scan.entries[index]
+                    .identity_aliases
+                    .push(link.alias.clone());
             } else {
                 cross_batch_links.push((link.alias.clone(), link.target.clone()));
             }
@@ -221,6 +294,13 @@ pub fn sync_codex_once(
             quotas: scan.quota_observations,
             credits: scan.credit_observations,
         };
+        if (scope.cancelled)() {
+            break;
+        }
+        if unchanged_tail(&batch, old.as_ref()) {
+            continue;
+        }
+        summary.checkpoint_writes += 1;
         match store.commit(batch).map_err(err)? {
             CommitOutcome::Committed(counts) => summary.committed_entries += counts.inserted,
             CommitOutcome::StaleConflict => summary.skipped_stale += 1,
@@ -236,14 +316,28 @@ pub fn sync_antigravity_once(
     scanners: &mut std::collections::HashMap<String, AntigravityScanner>,
     now_ms: i64,
     force_rebuild: bool,
+    scope: ScanScope<'_>,
 ) -> Result<SyncSummary, String> {
     let start = Instant::now();
-    let files = discover_transcript_files(roots).map_err(err)?;
+    let files = scope
+        .files(
+            || {
+                tokenpulse_provider_antigravity::paths::discover_transcript_files_while(
+                    roots,
+                    scope.cancelled,
+                )
+            },
+            |path| tokenpulse_provider_antigravity::paths::describe_log(roots, path),
+        )
+        .map_err(err)?;
     let mut summary = SyncSummary {
         discovered_files: files.len(),
         ..Default::default()
     };
     for file in files {
+        if (scope.cancelled)() {
+            break;
+        }
         let path_hash = digest(file.path.as_os_str().as_encoded_bytes());
         let id = digest(format!("ag:conv:{}", file.conversation_id).as_bytes());
         let scanner = scanners.entry(id.clone()).or_default();
@@ -259,7 +353,15 @@ pub fn sync_antigravity_once(
             VerificationMode::Tail
         };
         let scan = scanner
-            .scan(roots, &file.path, &id, checkpoint.as_ref(), vmode, now_ms)
+            .scan_with_cancel(
+                roots,
+                &file.path,
+                &id,
+                checkpoint.as_ref(),
+                vmode,
+                now_ms,
+                scope.cancelled,
+            )
             .map_err(err)?;
         let cp = &scan.next_checkpoint;
         summary.scanned_files += 1;
@@ -340,6 +442,13 @@ pub fn sync_antigravity_once(
             quotas: vec![],
             credits: vec![],
         };
+        if (scope.cancelled)() {
+            break;
+        }
+        if unchanged_tail(&batch, old.as_ref()) {
+            continue;
+        }
+        summary.checkpoint_writes += 1;
         match store.commit(batch).map_err(err)? {
             CommitOutcome::Committed(counts) => summary.committed_entries += counts.inserted,
             CommitOutcome::StaleConflict => summary.skipped_stale += 1,
@@ -380,14 +489,14 @@ pub fn run_antigravity_verification(
             .map_err(err)
     };
     let mut scanners = std::collections::HashMap::new();
-    let round1 = sync_antigravity_once(roots, &store, &mut scanners, now, false)?;
+    let round1 = sync_antigravity_once(roots, &store, &mut scanners, now, false, ScanScope::all())?;
     let m1 = all()?;
     let latest_cache = store
         .latest_turn_cache_hit_ratio(Some(ProviderId::Antigravity))
         .map_err(err)?;
-    let round2 = sync_antigravity_once(roots, &store, &mut scanners, now, false)?;
+    let round2 = sync_antigravity_once(roots, &store, &mut scanners, now, false, ScanScope::all())?;
     let m2 = all()?;
-    let round3 = sync_antigravity_once(roots, &store, &mut scanners, now, true)?;
+    let round3 = sync_antigravity_once(roots, &store, &mut scanners, now, true, ScanScope::all())?;
     let m3 = all()?;
     Ok(AntigravityVerifySection {
         incremental_validation_within_limit: round2.max_validation_bytes_read <= 8192,
@@ -458,7 +567,7 @@ pub fn run_verification(roots: &CodexRoots, db_path: &Path) -> Result<VerifyRepo
             .query_exact_range(i64::MIN, i64::MAX, Some(ProviderId::Codex))
             .map_err(err)
     };
-    let round1 = sync_codex_once(roots, &store, now, false)?;
+    let round1 = sync_codex_once(roots, &store, now, false, ScanScope::all())?;
     let first = all()?;
     let latest_quotas = store
         .latest_quotas(Some(ProviderId::Codex), None)
@@ -474,9 +583,9 @@ pub fn run_verification(roots: &CodexRoots, db_path: &Path) -> Result<VerifyRepo
         .query_dashboard_snapshot(now, TimeZoneSpec::FixedOffset { offset_minutes: 0 }, scope)
         .map_err(err)?;
     let exported = export(&first, ExportFormat::Json).map_err(err)?;
-    let round2 = sync_codex_once(roots, &store, now, false)?;
+    let round2 = sync_codex_once(roots, &store, now, false, ScanScope::all())?;
     let second = all()?.aggregate.metrics;
-    let round3 = sync_codex_once(roots, &store, now, true)?;
+    let round3 = sync_codex_once(roots, &store, now, true, ScanScope::all())?;
     let third = all()?.aggregate.metrics;
     let metrics = first.aggregate.metrics;
     let mut report = VerifyReport {
@@ -591,6 +700,7 @@ mod tests {
         assert_eq!(report.round1_all_metrics.input_tokens, 25);
         assert_eq!(report.round1.files_with_gaps, 1);
         assert_eq!(report.round2.total_payload_bytes_read, 0);
+        assert_eq!(report.round2.checkpoint_writes, 0);
         assert_eq!(report.latest_quotas.len(), 1);
         assert_eq!(report.latest_credits.len(), 1);
         assert_eq!(
@@ -603,6 +713,20 @@ mod tests {
                 balance_text: Some("001.2300".into())
             }
         );
+
+        {
+            let store = StoreHandle::open(&db).unwrap();
+            let paths = BTreeSet::from([parent.clone(), active.join("removed.jsonl")]);
+            let targeted = sync_codex_once(&roots, &store, 0, false, ScanScope {
+                paths: Some(&paths), cancelled: &|| false,
+            }).unwrap();
+            assert_eq!(targeted.scanned_files, 1);
+            let interrupted = sync_codex_once(&roots, &store, 0, false, ScanScope {
+                paths: Some(&paths), cancelled: &|| true,
+            }).unwrap();
+            assert_eq!(interrupted.scanned_files, 0);
+            assert_eq!(interrupted.checkpoint_writes, 0);
+        }
 
         let moved = archive.join("moved.jsonl");
         fs::rename(parent, &moved).unwrap();

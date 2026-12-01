@@ -96,6 +96,7 @@ pub struct AppConfig {
     pub click_through: bool,
     pub start_on_login: bool,
     pub auto_update: bool,
+    pub refresh_pricing_on_startup: bool,
     pub codex: CodexConfig,
     pub antigravity: AntigravityConfig,
     pub folder_sync: FolderSyncConfig,
@@ -113,7 +114,8 @@ impl Default for AppConfig {
             always_on_top: true,
             click_through: false,
             start_on_login: false,
-            auto_update: true,
+            auto_update: false,
+            refresh_pricing_on_startup: false,
             codex: CodexConfig { enabled: true },
             antigravity: AntigravityConfig {
                 enabled: true,

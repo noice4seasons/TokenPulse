@@ -201,7 +201,11 @@ impl<K: Ord + Clone + Send + 'static, E: ScanExecutor<K>> SchedulerDriver<K, E> 
 
     fn receive(&mut self, message: Message<K>, now: Instant) {
         match message {
-            Message::Watch(WatchEvent::Dirty(root)) => {
+            Message::Watch(WatchEvent::Dirty(root))
+            | Message::Watch(WatchEvent::Files(crate::watcher::WatchTarget::Codex(root), _))
+            | Message::Watch(WatchEvent::DirectoryChanged(crate::watcher::WatchTarget::Codex(
+                root,
+            ))) => {
                 let key = &self.sources[root.index()];
                 if !self.gate.merge_if_running(key, ScanKind::Incremental) {
                     self.queue.mark_dirty(DirtyKey::Source(key.clone()), now);
@@ -210,6 +214,7 @@ impl<K: Ord + Clone + Send + 'static, E: ScanExecutor<K>> SchedulerDriver<K, E> 
             Message::Reconcile | Message::Watch(WatchEvent::OverflowReconcile) => {
                 self.queue.reconcile_all(now);
             }
+            Message::Watch(WatchEvent::Files(..) | WatchEvent::DirectoryChanged(_)) => {}
             Message::Finished(key) => {
                 if let Some(kind) = self.gate.finish(&key) {
                     self.schedule(key, kind);
