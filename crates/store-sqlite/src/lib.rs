@@ -404,6 +404,18 @@ mod tests {
         }
     }
     #[test]
+    fn legacy_heatmap_cell_defaults_provider_breakdowns() {
+        use tokenpulse_core_domain::dto::{DailyHeatmapCellDto, DailyTokenBreakdownDto};
+
+        let cell: DailyHeatmapCellDto = serde_json::from_str(
+            r#"{"date_utc_start_ms":0,"total_tokens":73,"request_count":2,"level":4}"#,
+        ).unwrap();
+        assert_eq!(cell.codex, DailyTokenBreakdownDto::default());
+        assert_eq!(cell.antigravity, DailyTokenBreakdownDto::default());
+        assert_eq!((cell.total_tokens, cell.request_count, cell.level), (73, 2, 4));
+    }
+
+    #[test]
     fn latest_turn_cache_ratio_and_daily_heatmap() {
         let s = StoreHandle::open_in_memory().unwrap();
         let tz = TimeZoneSpec::FixedOffset { offset_minutes: 0 };

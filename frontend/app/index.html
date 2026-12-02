@@ -22,8 +22,8 @@
       <div class="win-right">
         <div class="ctrl-group" role="group" aria-label="Provider">
           <button class="seg-btn" data-filter="all" data-i18n="filterAll"></button>
-          <button class="seg-btn" data-filter="codex">Codex</button>
-          <button class="seg-btn" data-filter="antigravity">Antigravity</button>
+          <button class="seg-btn" data-filter="codex"><i class="provider-dot dot-codex"></i>Codex</button>
+          <button class="seg-btn" data-filter="antigravity"><i class="provider-dot dot-ag"></i>Antigravity</button>
         </div>
         <div class="ctrl-group" role="group" aria-label="Range">
           <button class="seg-btn" data-range="today" data-i18n="rangeToday"></button>
@@ -94,12 +94,22 @@
       <!-- Middle Row: Trend + 5-Tier Heatmap | Quotas & Credits -->
       <section class="mid-grid">
         <article class="card">
-          <div class="card-head">
+          <div class="card-head trend-head">
             <span class="card-label card-label-strong" data-i18n="trendTitle"></span>
-            <div class="chart-legend">
-              <span class="legend-item"><span class="legend-swatch sw-cache"></span><span data-i18n="seriesCache"></span></span>
-              <span class="legend-item"><span class="legend-swatch sw-input"></span><span data-i18n="seriesInput"></span></span>
-              <span class="legend-item"><span class="legend-swatch sw-output"></span><span data-i18n="seriesOutput"></span></span>
+            <div id="trend-legend" class="chart-legend">
+              <div class="legend-group">
+                <span class="legend-item" data-legend-provider="codex"><i class="provider-dot dot-codex"></i>Codex</span>
+                <span class="legend-item" data-legend-provider="antigravity"><i class="provider-dot dot-ag"></i>Antigravity</span>
+              </div>
+              <div class="legend-group tier-legend">
+                <span class="legend-item"><i class="legend-swatch sw-cache"></i><span data-i18n="seriesCache"></span></span>
+                <span class="legend-item"><i class="legend-swatch sw-input"></i><span data-i18n="seriesInput"></span></span>
+                <span class="legend-item"><i class="legend-swatch sw-output"></i><span data-i18n="seriesOutput"></span></span>
+              </div>
+              <div id="trend-layout" class="ctrl-group">
+                <button class="seg-btn active" data-layout="stacked" aria-pressed="true" data-i18n="layoutStacked"></button>
+                <button class="seg-btn" data-layout="paired" aria-pressed="false" data-i18n="layoutPaired"></button>
+              </div>
             </div>
           </div>
           <div id="trend-chart" class="chart-wrap"></div>
@@ -313,7 +323,7 @@
           <input id="cfg-auto-update" type="checkbox">
         </label>
         <div class="setting-row">
-          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.2.1</span>
+          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.3.0</span>
           <div class="update-actions">
             <button id="btn-check-update" class="action-btn action-btn-sm" data-i18n="btnCheckUpdate"></button>
             <button id="btn-open-repo" class="action-btn action-btn-sm" data-i18n="btnOpenRepo"></button>
@@ -327,7 +337,7 @@
     </aside>
   </div>
 
-  <div id="floating-tip" class="floating-tip"></div>
+  <div id="floating-tip" class="floating-tip" role="tooltip"></div>
   <dialog id="device-dialog" aria-labelledby="device-dialog-title" aria-describedby="device-dialog-note">
     <h2 id="device-dialog-title"></h2>
     <div id="device-dialog-target" class="device-name-cell"></div>

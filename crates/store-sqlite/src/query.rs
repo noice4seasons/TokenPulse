@@ -362,21 +362,6 @@ fn latest_turn_cache_ratio(db: &Connection, p: Option<ProviderId>) -> Result<Opt
         (total > 0).then(|| cr as f64 / total as f64)
     }))
 }
-fn heatmap_level(tokens: u64, max_tokens: u64) -> u8 {
-    if tokens == 0 || max_tokens == 0 {
-        return 0;
-    }
-    let ratio = tokens as f64 / max_tokens as f64;
-    if ratio <= 0.25 {
-        1
-    } else if ratio <= 0.50 {
-        2
-    } else if ratio <= 0.75 {
-        3
-    } else {
-        4
-    }
-}
 fn daily_heatmap(
     db: &Connection,
     now_ms: i64,
@@ -384,21 +369,5 @@ fn daily_heatmap(
     tz: TimeZoneSpec,
     p: Option<ProviderId>,
 ) -> Result<Vec<DailyHeatmapCellDto>> {
-    let bounds = daily_bounds_utc(now_ms, days, tz)?;
-    let mut raw = Vec::with_capacity(bounds.len());
-    let mut max_tokens = 0u64;
-    for (start, end) in bounds {
-        let m = exact(db, start, end, p)?.aggregate.metrics;
-        max_tokens = max_tokens.max(m.total_tokens);
-        raw.push((start, m.total_tokens, m.request_count));
-    }
-    Ok(raw
-        .into_iter()
-        .map(|(date_utc_start_ms, total_tokens, request_count)| DailyHeatmapCellDto {
-            date_utc_start_ms,
-            total_tokens,
-            request_count,
-            level: heatmap_level(total_tokens, max_tokens),
-        })
-        .collect())
+    crate::sync_store::daily_heatmap(db, now_ms, days, tz, p, &crate::DeviceScope::LocalOnly)
 }

@@ -111,9 +111,31 @@ pub struct OverlaySnapshotDto {
     pub privacy_badge: PrivacyBadge,
     pub updated_at_ms: i64,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyTokenBreakdownDto {
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub non_cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub reasoning_output_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub request_count: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DailyHeatmapCellDto {
+    #[serde(default)]
+    pub codex: DailyTokenBreakdownDto,
+    #[serde(default)]
+    pub antigravity: DailyTokenBreakdownDto,
     pub date_utc_start_ms: i64,
     pub total_tokens: u64,
     pub request_count: u64,

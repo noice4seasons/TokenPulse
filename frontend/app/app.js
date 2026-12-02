@@ -21,6 +21,11 @@
       cumulative: '累计均值',
       pricedCoverage: '已定价覆盖率',
       trendTitle: '日 Token 消耗趋势',
+      layoutStacked: '堆叠',
+      layoutPaired: '并列',
+      cacheHitRate: '缓存命中率',
+      reasoningIncluded: '其中推理',
+      missingBreakdown: '无平台明细',
       heatmapTitle: '近 30 天活跃热力图',
       less: '低',
       more: '高',
@@ -163,6 +168,11 @@
       cumulative: 'Cumulative',
       pricedCoverage: 'Priced coverage',
       trendTitle: 'Daily Token Trend',
+      layoutStacked: 'Stacked',
+      layoutPaired: 'Paired',
+      cacheHitRate: 'Cache hit rate',
+      reasoningIncluded: 'Of which reasoning',
+      missingBreakdown: 'Platform breakdown unavailable',
       heatmapTitle: '30-Day Activity Heatmap',
       less: 'Less',
       more: 'More',
@@ -290,6 +300,16 @@
     },
   };
 
+  const providers = ['codex', 'antigravity'];
+  const providerNames = { codex: 'Codex', antigravity: 'Antigravity' };
+  const tiers = ['cache', 'input', 'output'];
+  const tierLabels = ['seriesCache', 'seriesInput', 'seriesOutput'];
+  const layoutKey = 'tokenpulse.trend.layout';
+  let trendLayout = 'stacked';
+  try {
+    if (localStorage.getItem(layoutKey) === 'paired') trendLayout = 'paired';
+  } catch { /* Storage may be unavailable in the embedded browser. */ }
+
   const uiState = {
     provider: 'all',
     range: 'today',
@@ -319,7 +339,7 @@
     },
     updateStatus: {
       state: 'idle',
-      current_version: '1.2.1',
+      current_version: '1.3.0',
       latest_tag: null,
       error: null,
     },
@@ -454,12 +474,22 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
-  function showTip(evt, text) {
+  function positionTip(evt) {
     const tip = document.getElementById('floating-tip');
-    tip.textContent = text;
-    tip.style.left = `${Math.min(window.innerWidth - 260, evt.clientX + 12)}px`;
-    tip.style.top = `${Math.max(12, evt.clientY - 36)}px`;
+    const edge = 8;
+    const left = Math.min(evt.clientX + 12, window.innerWidth - tip.offsetWidth - edge);
+    const below = evt.clientY + 12;
+    const top = below + tip.offsetHeight <= window.innerHeight - edge
+      ? below : evt.clientY - tip.offsetHeight - 12;
+    tip.style.left = `${Math.max(edge, left)}px`;
+    tip.style.top = `${Math.max(edge, top)}px`;
+  }
+
+  function showTip(evt, content) {
+    const tip = document.getElementById('floating-tip');
+    tip.replaceChildren(content);
     tip.classList.add('visible');
+    positionTip(evt);
   }
 
   function hideTip() {
@@ -492,16 +522,153 @@
     return t('noData');
   }
 
+  function tierValues(m = {}) {
+    return [m.cache_read_tokens || 0, (m.non_cached_input_tokens || 0) + (m.cache_creation_tokens || 0), m.output_tokens || 0];
+  }
+
+  function tierColor(provider, index) {
+    const palette = provider === 'antigravity' ? 'ag' : 'codex';
+    return `var(--${palette}-${tiers[index]})`;
+  }
+
+  function renderTokenBar(metrics, models) {
+    const bar = document.getElementById('kpi-stack-bar');
+    const summary = document.getElementById('kpi-total-sub');
+    bar.replaceChildren();
+    const values = tierValues(metrics);
+    summary.textContent = values.map((v, i) => `${t(tierLabels[i])} ${fmtTokens(v)}`).join(' · ');
+    if (!metrics.total_tokens) return;
+
+    let groups = [{ provider: uiState.provider, values, total: metrics.total_tokens }];
+    if (uiState.provider === 'all' && Array.isArray(models)) {
+      const fields = ['cache_read_tokens', 'non_cached_input_tokens', 'cache_creation_tokens', 'output_tokens',
+        'reasoning_output_tokens', 'total_tokens', 'request_count'];
+      const byProvider = Object.fromEntries(providers.map(p => [p, Object.fromEntries(fields.map(f => [f, 0]))]));
+      for (const row of models) {
+        if (!providers.includes(row.provider)) continue;
+        for (const f of fields) byProvider[row.provider][f] += row.metrics[f] || 0;
+      }
+      if (fields.every(f => byProvider.codex[f] + byProvider.antigravity[f] === (metrics[f] || 0))) {
+        groups = providers.map(provider => ({
+          provider, values: tierValues(byProvider[provider]), total: byProvider[provider].total_tokens,
+        })).filter(g => g.total > 0);
+        const shares = groups.map(g => `${providerNames[g.provider]} ${fmtPct(g.total / metrics.total_tokens)}`).join(' · ');
+        summary.appendChild(el('span', 'platform-shares', shares));
+      }
+    }
+    for (const g of groups) {
+      const group = el('div', 'stack-provider');
+      group.style.flexGrow = g.total;
+      g.values.forEach((v, i) => {
+        if (!v) return;
+        const part = el('span');
+        part.style.flexGrow = v;
+        part.style.backgroundColor = tierColor(g.provider, i);
+        group.appendChild(part);
+      });
+      bar.appendChild(group);
+    }
+  }
+
+  function totalOnlyDay(day) {
+    return day.total_tokens > 0 && !providers.some(p => day[p]?.total_tokens > 0);
+  }
+
+  function dayTooltip(day, active) {
+    const card = el('div', 'tip-card tnum');
+    const count = n => (n || 0).toLocaleString();
+    card.append(el('strong', '', fmtDateUtc(day.date_utc_start_ms)),
+      el('div', 'tip-summary', `${t('kpiTotal')} ${count(day.total_tokens)} · ${count(day.request_count)} ${t('requests')}`));
+    if (totalOnlyDay(day)) {
+      card.appendChild(el('div', 'tip-line', t('missingBreakdown')));
+      return card;
+    }
+    for (const provider of active) {
+      const m = day[provider] || {};
+      const section = el('div', 'tip-provider');
+      const heading = el('div', 'tip-heading');
+      const dot = provider === 'codex' ? 'dot-codex' : 'dot-ag';
+      heading.append(el('i', `provider-dot ${dot}`), el('strong', '', providerNames[provider]), el('strong', '', count(m.total_tokens)));
+      const [cache, input, output] = tierValues(m);
+      const denominator = cache + (m.non_cached_input_tokens || 0);
+      section.append(heading,
+        el('div', 'tip-line', `${t('cacheHitRate')} ${fmtPct(denominator ? cache / denominator : null)}`),
+        el('div', 'tip-line', `${t('seriesCache')} ${count(cache)} · ${t('seriesInput')} ${count(input)}`),
+        el('div', 'tip-line', `${t('seriesOutput')} ${count(output)} · ${t('reasoningIncluded')} ${count(m.reasoning_output_tokens)}`));
+      card.appendChild(section);
+    }
+    return card;
+  }
+
+  // Keep small segments visible. Borrow their extra height from the tallest
+  // segments, preserving the scaled column height whenever it can fit the floors.
+  function segmentHeights(values, scaledHeight) {
+    const minimum = 2.5;
+    const sum = values.reduce((a, b) => a + b, 0);
+    if (!sum) return values.map(() => 0);
+    const budget = Math.max(scaledHeight, minimum * values.filter(v => v > 0).length);
+    const heights = values.map(v => v ? Math.max(minimum, budget * v / sum) : 0);
+    let excess = heights.reduce((a, b) => a + b, 0) - budget;
+    const tallest = heights.map((_, i) => i).sort((a, b) => heights[b] - heights[a]);
+    for (const i of tallest) {
+      if (excess <= 0 || heights[i] <= minimum) break;
+      const take = Math.min(excess, heights[i] - minimum);
+      heights[i] -= take;
+      excess -= take;
+    }
+    return heights;
+  }
+
+  function drawColumn(dayGroup, day, active, x, width, baseline, scale, dayIndex) {
+    const blocks = active.filter(p => day[p]?.total_tokens > 0);
+    const gap = blocks.length > 1 ? 2.5 : 0;
+    const height = blocks.reduce((h, p) => h + day[p].total_tokens * scale, 0);
+    const heights = segmentHeights(blocks.flatMap(p => tierValues(day[p])), height - gap);
+    let y = baseline;
+    blocks.forEach((p, index) => {
+      if (index) y -= gap;
+      const segments = heights.slice(3 * index, 3 * index + 3);
+      const blockHeight = segments.reduce((a, b) => a + b, 0);
+      const id = `trend-clip-${dayIndex}-${p}`;
+      const clip = svgEl('clipPath', { id });
+      clip.appendChild(svgEl('rect', { x, y: y - blockHeight, width, height: blockHeight, rx: Math.min(3, blockHeight / 2) }));
+      const group = svgEl('g', { 'clip-path': `url(#${id})` });
+      segments.forEach((h, i) => {
+        if (!h) return;
+        y -= h;
+        group.appendChild(svgEl('rect', { x, y, width, height: h, fill: tierColor(p, i) }));
+      });
+      dayGroup.append(clip, group);
+    });
+  }
+
   function renderHeatmapAndTrend(cells) {
+    hideTip();
+    const active = uiState.provider === 'all' ? providers : [uiState.provider];
+    const paired = active.length === 2 && trendLayout === 'paired';
+    document.getElementById('trend-layout').classList.toggle('hidden', active.length === 1);
+    document.getElementById('trend-legend').dataset.provider = uiState.provider;
+    document.querySelectorAll('[data-legend-provider]').forEach(item => {
+      item.classList.toggle('hidden', !active.includes(item.dataset.legendProvider));
+    });
+    document.querySelectorAll('[data-layout]').forEach(button => {
+      const selected = button.dataset.layout === trendLayout;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
     const grid = document.getElementById('heatmap-grid');
     grid.replaceChildren();
     const list = Array.isArray(cells) ? cells.slice(-30) : [];
     for (const c of list) {
       const lv = Math.max(0, Math.min(4, Number(c.level || 0)));
       const box = el('div', `hm-cell hm-lv-${lv}`);
-      const tip = `${fmtDateUtc(c.date_utc_start_ms)} | ${fmtTokens(c.total_tokens)} tokens · ${c.request_count} reqs (Lv.${lv})`;
-      box.addEventListener('mousemove', e => showTip(e, tip));
-      box.addEventListener('mouseleave', hideTip);
+      let tip = `${fmtDateUtc(c.date_utc_start_ms)} | ${fmtTokens(c.total_tokens)} Token · ${c.request_count} ${t('requests')}`;
+      if (active.length === 2 && active.every(p => c[p]?.total_tokens > 0)) {
+        tip += ' | ' + active.map(p => `${providerNames[p]} ${fmtTokens(c[p].total_tokens)}`).join(' · ');
+      }
+      box.addEventListener('pointerenter', e => showTip(e, tip));
+      box.addEventListener('pointermove', positionTip);
+      box.addEventListener('pointerleave', hideTip);
       grid.appendChild(box);
     }
 
@@ -514,7 +681,12 @@
     const pad = { top: 14, right: 12, bottom: 26, left: 48 };
     const plotW = W - pad.left - pad.right;
     const plotH = H - pad.top - pad.bottom;
-    const maxVal = Math.max(1, ...recent.map(d => d.total_tokens || 0)) * 1.15;
+    const dailyMax = recent.map(d => {
+      if (totalOnlyDay(d)) return d.total_tokens;
+      const totals = active.map(p => d[p]?.total_tokens || 0);
+      return paired ? Math.max(...totals) : totals.reduce((a, b) => a + b, 0);
+    });
+    const maxVal = Math.max(1, ...dailyMax) * 1.15;
     const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', height: '100%' });
 
     for (let i = 0; i <= 3; i++) {
@@ -532,35 +704,44 @@
       svg.appendChild(lbl);
     }
 
-    if (recent.length > 0) {
-      const slotW = plotW / recent.length;
-      const barW = Math.min(34, slotW * 0.56);
-      recent.forEach((d, i) => {
-        const x = pad.left + i * slotW + (slotW - barW) / 2;
-        const h = ((d.total_tokens || 0) / maxVal) * plotH;
-        if (h > 0) {
-          svg.appendChild(svgEl('rect', {
-            x, y: pad.top + plotH - h, width: barW, height: Math.max(2, h),
-            rx: 3, fill: 'var(--series-cache)',
-          }));
-        }
-        const hit = svgEl('rect', {
-          x: pad.left + i * slotW, y: pad.top, width: slotW, height: plotH,
-          fill: 'transparent',
-        });
-        const label = fmtDateUtc(d.date_utc_start_ms).slice(5);
-        hit.addEventListener('mousemove', e => showTip(e, `${label} | ${fmtTokens(d.total_tokens)} tokens · ${d.request_count} reqs`));
-        hit.addEventListener('mouseleave', hideTip);
-        svg.appendChild(hit);
-
-        const xl = svgEl('text', {
-          x: pad.left + i * slotW + slotW / 2, y: H - 7, 'text-anchor': 'middle',
-          fill: 'var(--text-muted)', 'font-size': 10.5, 'font-family': 'var(--font-mono)',
-        });
-        xl.textContent = label;
-        svg.appendChild(xl);
+    const slotW = plotW / Math.max(1, recent.length);
+    const barW = Math.min(38, slotW * 0.6);
+    const baseline = pad.top + plotH;
+    recent.forEach((day, i) => {
+      const left = pad.left + i * slotW;
+      const center = left + slotW / 2;
+      const group = svgEl('g', { class: 'trend-day', tabindex: 0,
+        'aria-label': `${fmtDateUtc(day.date_utc_start_ms)}, ${fmtTokens(day.total_tokens)} Token` });
+      group.appendChild(svgEl('rect', { class: 'day-band', x: left + 1, y: pad.top,
+        width: slotW - 2, height: plotH, rx: 5 }));
+      if (totalOnlyDay(day)) {
+        const height = Math.max(2.5, day.total_tokens * plotH / maxVal);
+        group.appendChild(svgEl('rect', { x: center - barW / 2, y: baseline - height,
+          width: barW, height, rx: 3, fill: 'var(--text-muted)' }));
+      } else if (paired) {
+        const width = (barW - 2) / 2;
+        active.forEach((p, j) => drawColumn(group, day, [p], center - barW / 2 + j * (width + 2),
+          width, baseline, plotH / maxVal, i));
+      } else {
+        drawColumn(group, day, active, center - barW / 2, barW, baseline, plotH / maxVal, i);
+      }
+      const label = svgEl('text', {
+        x: center, y: H - 7, 'text-anchor': 'middle', fill: 'var(--text-muted)',
+        'font-size': 10.5, 'font-family': 'var(--font-mono)',
       });
-    }
+      label.textContent = fmtDateUtc(day.date_utc_start_ms).slice(5);
+      group.appendChild(label);
+      group.addEventListener('pointerenter', e => showTip(e, dayTooltip(day, active)));
+      group.addEventListener('pointermove', positionTip);
+      group.addEventListener('pointerleave', hideTip);
+      group.addEventListener('focus', () => {
+        const r = group.getBoundingClientRect();
+        showTip({ clientX: r.left + r.width / 2, clientY: r.top }, dayTooltip(day, active));
+      });
+      group.addEventListener('blur', hideTip);
+      group.addEventListener('keydown', e => { if (e.key === 'Escape') hideTip(); });
+      svg.appendChild(group);
+    });
     host.appendChild(svg);
   }
 
@@ -1006,24 +1187,7 @@
     const cacheRatio = totalIn > 0 ? m.cache_read_tokens / totalIn : null;
 
     document.getElementById('kpi-total-val').textContent = fmtTokens(m.total_tokens);
-    document.getElementById('kpi-total-sub').textContent = `${t('seriesInput')} ${fmtTokens(m.non_cached_input_tokens)} · ${t('seriesOutput')} ${fmtTokens(m.output_tokens)}`;
-
-    const sBar = document.getElementById('kpi-stack-bar');
-    sBar.replaceChildren();
-    if (m.total_tokens > 0) {
-      for (const [val, color] of [
-        [m.cache_read_tokens, 'var(--series-cache)'],
-        [m.non_cached_input_tokens, 'var(--series-input)'],
-        [Math.max(0, m.output_tokens - m.reasoning_output_tokens), 'var(--series-output)'],
-        [m.reasoning_output_tokens, 'var(--series-reason)'],
-      ]) {
-        if (val <= 0) continue;
-        const part = el('div');
-        part.style.width = `${(val / m.total_tokens) * 100}%`;
-        part.style.background = color;
-        sBar.appendChild(part);
-      }
-    }
+    renderTokenBar(m, snap.model_distribution);
 
     document.getElementById('kpi-cache-val').textContent = fmtPct(cacheRatio);
     const latestNode = document.getElementById('kpi-latest-turn-val');
@@ -1061,7 +1225,7 @@
 
   function renderUpdateStatus() {
     const st = uiState.updateStatus || {};
-    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.2.1';
+    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.3.0';
     const verNode = document.getElementById('app-version-label');
     if (verNode) verNode.textContent = `TokenPulse ${curVer}`;
 
@@ -1118,6 +1282,13 @@
   }
 
   function bindUi() {
+    document.querySelectorAll('[data-layout]').forEach(button => {
+      button.addEventListener('click', () => {
+        trendLayout = button.dataset.layout;
+        try { localStorage.setItem(layoutKey, trendLayout); } catch { /* Keep the session choice. */ }
+        renderHeatmapAndTrend(uiState.snapshot?.daily_heatmap);
+      });
+    });
     document.getElementById('dismiss-recovery').addEventListener('click', () => {
       dismissedNotice = uiState.snapshot?.config_recovery_notice;
       renderRecovery(dismissedNotice);
