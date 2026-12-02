@@ -1,9 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod config_store;
+use tokenpulse::{config_store, folder_sync};
 mod desktop;
 mod export_dialog;
-mod folder_sync;
 mod net;
 mod pipeline;
 mod pricing_sync;

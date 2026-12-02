@@ -257,6 +257,31 @@ mod tests {
     }
 
     #[test]
+    fn device_actions_require_a_single_named_valid_id() {
+        for (name, action) in [
+            ("retire_device", DeviceAction::RetireDevice),
+            ("restore_device", DeviceAction::RestoreDevice),
+            ("claim_device", DeviceAction::ClaimDevice),
+        ] {
+            assert_eq!(serde_json::to_value(action).unwrap(), json!(name));
+            for id in ["dev-A_b2".to_owned(), "a".repeat(64)] {
+                assert_eq!(check(&message(name, json!({"device_id": id}))),
+                    Ok(HostCommand::DeviceAction(action, id)));
+            }
+            for invalid in [
+                Value::Null, json!({}), json!(["abc"]), json!({"device_id":null}),
+                json!({"device_id":""}), json!({"device_id":"a".repeat(65)}),
+                json!({"device_id":"../other"}), json!({"device_id":"设备"}),
+                json!({"device_id":"dev","group_id":"other"}),
+            ] {
+                assert_eq!(check(&message(name, invalid)), Err(SecurityRejectReason::InvalidPayload));
+            }
+            let duplicate = format!(r#"{{"protocol_version":1,"command":"{name}","payload":{{"device_id":"a","device_id":"b"}}}}"#);
+            assert_eq!(check(&duplicate), Err(SecurityRejectReason::InvalidPayload));
+        }
+    }
+
+    #[test]
     fn configuration_is_sanitized_by_the_domain() {
         let raw = message(
             "update_config",

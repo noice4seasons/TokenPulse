@@ -55,6 +55,24 @@ pub enum DeviceSyncStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceSyncSummaryDto {
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub retired: bool,
+    #[serde(default)]
+    pub last_published_at_ms: Option<i64>,
+    #[serde(default)]
+    pub bucket_count: u64,
+    #[serde(default)]
+    pub same_machine_candidate: bool,
+    #[serde(default)]
+    pub empty_or_orphan_hint: bool,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub total_requests: u64,
+    #[serde(default)]
+    pub total_cost_micro_usd: i64,
     pub device_id: String,
     pub device_name: String,
     pub is_local: bool,
@@ -155,6 +173,10 @@ pub struct DashboardSnapshotDto {
     /// Human-readable sync status warning/error if folder sync encountered an issue.
     #[serde(default)]
     pub sync_error: Option<String>,
+    #[serde(default)]
+    pub config_recovery_notice: Option<String>,
+    #[serde(default)]
+    pub active_device_count: usize,
     pub updated_at_ms: i64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

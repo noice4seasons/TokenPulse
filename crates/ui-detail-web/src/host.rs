@@ -2,6 +2,7 @@ use crate::{
     assets::{resolve_asset, STRICT_CSP},
     security::{
         is_allowed_top_level_navigation, validate_incoming_message, HostCommand, MessageRateLimiter,
+        SecurityRejectReason,
     },
 };
 use serde::Serialize;
@@ -538,6 +539,22 @@ impl DetailWindowHost {
         self.post(&serde_json::json!({"protocol_version": PROTOCOL_VERSION, "type": "toast", "message": msg}))
     }
 
+    pub fn push_device_result(
+        &self,
+        action: crate::DeviceAction,
+        device_id: &str,
+        result: &std::result::Result<(), String>,
+    ) -> HostResult<()> {
+        self.post(&serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "type": "device_result",
+            "action": action,
+            "device_id": device_id,
+            "ok": result.is_ok(),
+            "error": result.as_ref().err(),
+        }))
+    }
+
     pub fn push_update_status(&self, status: &impl Serialize) -> HostResult<()> {
         #[derive(Serialize)]
         struct UpdateStatus<'a, T: Serialize> {
@@ -946,7 +963,7 @@ unsafe fn install(
         add_WebMessageReceived,
         remove_WebMessageReceived,
         WebMessageReceivedEventHandler,
-        move |_, args| {
+        move |view, args| {
             let Some(state) = weak.upgrade().filter(|s| s.current()) else {
                 return Ok(());
             };
@@ -956,16 +973,30 @@ unsafe fn install(
                 return Ok(());
             }
             let data = string_arg(|out| args.WebMessageAsJson(out), 16 * 1024)?;
-            if let Ok(cmd) =
-                validate_incoming_message(&source, &data, &mut limiter.borrow_mut(), Instant::now())
-            {
-                // Dispatch after returning to the STA pump. The caller may close
-                // the host from on_command without nesting a pump in a COM event.
-                let mut commands = state.commands.borrow_mut();
-                if commands.len() < 30 {
-                    PostMessageW(state.hwnd.get(), DISPATCH_COMMAND, WPARAM(0), LPARAM(0))?;
-                    commands.push_back(cmd);
+            let command = validate_incoming_message(
+                &source, &data, &mut limiter.borrow_mut(), Instant::now(),
+            );
+            match command {
+                Ok(cmd) => {
+                    // Dispatch after returning to the STA pump. The caller may close
+                    // the host from on_command without nesting a pump in a COM event.
+                    let mut commands = state.commands.borrow_mut();
+                    if commands.len() < 30 {
+                        PostMessageW(state.hwnd.get(), DISPATCH_COMMAND, WPARAM(0), LPARAM(0))?;
+                        commands.push_back(cmd);
+                        return Ok(());
+                    }
                 }
+                Err(SecurityRejectReason::RateLimited) => {}
+                Err(_) => return Ok(()),
+            }
+            // Short requests include all device actions emitted by the app. Echo
+            // the rejected wire text for correlation without decoding it again.
+            if data.len() <= 256 {
+                let reply = serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION, "type": "command_busy", "request": data,
+                });
+                required(view)?.PostWebMessageAsJson(&HSTRING::from(reply.to_string()))?;
             }
             Ok(())
         }

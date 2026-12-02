@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokenpulse_core_domain::{config::AppConfig, dto::PROTOCOL_VERSION};
+use tokenpulse_core_domain::sync::is_valid_device_id;
 
 pub fn is_allowed_top_level_navigation(url: &str) -> bool {
     matches!(url.strip_prefix(APP_ORIGIN), Some("/" | "/index.html"))
@@ -26,9 +27,24 @@ pub enum HostCommand {
     ToggleOverlay,
     PickSyncFolder,
     SyncNow,
+    DeviceAction(DeviceAction, String),
     OpenRepository,
     CheckUpdate,
     ApplyUpdate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAction {
+    RetireDevice,
+    RestoreDevice,
+    ClaimDevice,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceTarget {
+    device_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,14 +146,7 @@ pub fn validate_incoming_message(
             let device_id = match device_id.as_deref() {
                 None | Some("") | Some("all") => None,
                 Some("local") => Some("local".to_owned()),
-                Some(id)
-                    if id.len() <= 64
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
-                {
-                    Some(id.to_owned())
-                }
+                Some(id) if is_valid_device_id(id) => Some(id.to_owned()),
                 _ => return Err(InvalidPayload),
             };
             Ok(HostCommand::Filter {
@@ -149,6 +158,9 @@ pub fn validate_incoming_message(
         "update_config" => Ok(HostCommand::UpdateConfig(
             payload::<AppConfig>(raw_json, msg.payload.as_ref())?.sanitized(),
         )),
+        "retire_device" => device_command(DeviceAction::RetireDevice, raw_json, &msg),
+        "restore_device" => device_command(DeviceAction::RestoreDevice, raw_json, &msg),
+        "claim_device" => device_command(DeviceAction::ClaimDevice, raw_json, &msg),
         name => {
             let command = match name {
                 "ready" => HostCommand::Ready,
@@ -169,6 +181,18 @@ pub fn validate_incoming_message(
             Ok(command)
         }
     }
+}
+
+fn device_command(
+    action: DeviceAction,
+    raw: &str,
+    msg: &Envelope<Value>,
+) -> Result<HostCommand, SecurityRejectReason> {
+    let target = payload::<DeviceTarget>(raw, msg.payload.as_ref())?;
+    if !is_valid_device_id(&target.device_id) {
+        return Err(SecurityRejectReason::InvalidPayload);
+    }
+    Ok(HostCommand::DeviceAction(action, target.device_id))
 }
 
 fn payload<T: serde::de::DeserializeOwned>(

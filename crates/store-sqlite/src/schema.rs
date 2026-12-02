@@ -73,6 +73,19 @@ CREATE TABLE IF NOT EXISTS sync_peer(
  imported_at_ms INTEGER NOT NULL,window_from_ms INTEGER NOT NULL,window_to_ms INTEGER NOT NULL,
  payload_sha256 TEXT NOT NULL,status TEXT NOT NULL,error_text TEXT
 ) STRICT;
+CREATE TABLE IF NOT EXISTS sync_retired_device(
+ group_id TEXT NOT NULL, device_id TEXT NOT NULL, retired INTEGER NOT NULL CHECK(retired IN (0,1)),
+ updated_at_ms INTEGER NOT NULL, updated_by_device_id TEXT NOT NULL, reason TEXT NOT NULL,
+ PRIMARY KEY(group_id,device_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS sync_peer_scan(
+ device_id TEXT PRIMARY KEY REFERENCES sync_peer(device_id) ON DELETE CASCADE,
+ same_machine INTEGER NOT NULL, orphan INTEGER NOT NULL
+) STRICT;
+CREATE VIEW IF NOT EXISTS active_sync_peer AS
+ SELECT p.* FROM sync_peer p WHERE NOT EXISTS (
+    SELECT 1 FROM sync_retired_device r WHERE r.group_id=p.group_id AND r.device_id=p.device_id AND r.retired=1
+ );
 CREATE TABLE IF NOT EXISTS remote_usage_bucket(
  device_id TEXT NOT NULL REFERENCES sync_peer(device_id) ON DELETE CASCADE,
  provider TEXT NOT NULL,display_model TEXT NOT NULL,bucket_start_ms INTEGER NOT NULL,

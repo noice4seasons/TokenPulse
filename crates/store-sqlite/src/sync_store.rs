@@ -19,7 +19,7 @@ use tokenpulse_core_domain::{
     models::{ProviderId, UsageMetrics},
     quota::{CreditObservation, CreditState, QuotaObservation, QuotaPeriodKind},
     sync::{
-        DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation, SyncHourlyBucket,
+        DeviceRetirement, DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation, SyncHourlyBucket,
         SyncQuotaObservation, SyncSnapshotPayload, SYNC_SNAPSHOT_VERSION,
     },
 };
@@ -69,6 +69,77 @@ pub struct LocalDeviceMeta {
 }
 
 impl StoreHandle {
+    pub fn merge_retirements(
+        &self,
+        group: &str,
+        changes: Vec<DeviceRetirement>,
+    ) -> Result<Vec<DeviceRetirement>> {
+        let group = group.to_owned();
+        self.queued(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for item in changes {
+                if !item.validate() { return Err(StoreError::Invalid("invalid retirement record")); }
+                tx.execute(
+                    "INSERT INTO sync_retired_device (group_id,device_id,retired,updated_at_ms,updated_by_device_id,reason)
+                     VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(group_id,device_id) DO UPDATE SET
+                        retired=excluded.retired, updated_at_ms=excluded.updated_at_ms,
+                        updated_by_device_id=excluded.updated_by_device_id, reason=excluded.reason
+                     WHERE (excluded.updated_at_ms,excluded.updated_by_device_id,excluded.retired,excluded.reason)
+                         > (updated_at_ms,updated_by_device_id,retired,reason)",
+                    params![group,item.device_id,item.retired,item.updated_at_ms,item.updated_by_device_id,item.reason],
+                )?;
+            }
+            let records = tx.prepare("SELECT device_id,retired,updated_at_ms,updated_by_device_id,reason
+                 FROM sync_retired_device WHERE group_id=?1 ORDER BY device_id")?
+                .query_map([group], |r| Ok(DeviceRetirement {
+                    device_id:r.get(0)?, retired:r.get(1)?, updated_at_ms:r.get(2)?,
+                    updated_by_device_id:r.get(3)?, reason:r.get(4)?,
+                }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            tx.commit()?;
+            Ok(records)
+        })
+    }
+
+    pub fn peer_generation(&self, group: &str, id: &str) -> Result<Option<u64>> {
+        let (group, id) = (group.to_owned(), id.to_owned());
+        snapshot(self, move |db| {
+            Ok(db.query_row(
+            "SELECT generation FROM sync_peer WHERE group_id=?1 AND device_id=?2 AND payload_sha256<>''",
+            params![group,id], |r| r.get(0)).optional()?)
+        })
+    }
+
+    pub fn record_peer_scan(
+        &self,
+        group: &str,
+        id: &str,
+        same_machine: bool,
+        orphan: bool,
+    ) -> Result<()> {
+        let (group, id) = (group.to_owned(), id.to_owned());
+        self.queued(move |db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "DELETE FROM sync_peer WHERE device_id=?1 AND group_id<>?2",
+                params![id, group],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_peer
+                (device_id,group_id,device_name,generation,seq,exported_at_ms,imported_at_ms,
+                 window_from_ms,window_to_ms,payload_sha256,status)
+                VALUES (?1,?2,?1,0,0,0,0,0,0,'','orphan')",
+                params![id, group],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_peer_scan VALUES (?1,?2,?3) ON CONFLICT(device_id)
+                DO UPDATE SET same_machine=excluded.same_machine,orphan=excluded.orphan",
+                params![id, same_machine, orphan],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn export_local_sync_payload(&self, params: ExportSyncParams) -> Result<SyncSnapshotPayload> {
         snapshot(self, move |db| export_local(db, params))
     }
@@ -257,7 +328,7 @@ impl StoreHandle {
                     UNION ALL
                     SELECT day,total_tokens,request_count FROM days CROSS JOIN remote_usage_bucket
                       ON bucket_start_ms>=lo AND bucket_start_ms<hi
-                      WHERE ?4 AND (?5 IS NULL OR device_id=?5) AND (?3 IS NULL OR provider=?3)
+                      WHERE ?4 AND device_id IN (SELECT device_id FROM active_sync_peer) AND (?5 IS NULL OR device_id=?5) AND (?3 IS NULL OR provider=?3)
                     UNION ALL
                     SELECT day,total_tokens,request_count FROM days CROSS JOIN entry_metrics
                       ON timestamp_ms>=start AND timestamp_ms<lo
@@ -307,7 +378,22 @@ impl StoreHandle {
                 Ok((range.aggregate.metrics, today.aggregate.metrics))
             };
             let (range, today) = usage(&DeviceScope::LocalOnly)?;
+            let local_totals: (u64,u64,u64,i64) = db.query_row(
+                "SELECT count(*),coalesce(sum(tokens),0),coalesce(sum(requests),0),coalesce(sum(cost),0)
+                 FROM (SELECT sum(total_tokens) tokens,sum(request_count) requests,sum(cost_micro_usd) cost
+                 FROM usage_bucket WHERE bucket_kind='hour' GROUP BY provider,display_model,bucket_start_ms)",
+                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             let mut summaries = vec![DeviceSyncSummaryDto {
+                short_id: short_id(&local.device_id),
+                retired: false,
+                same_machine_candidate: false,
+                empty_or_orphan_hint: false,
+                last_published_at_ms: (local.last_synced_at_ms > 0)
+                    .then_some(local.last_synced_at_ms),
+                bucket_count: local_totals.0,
+                total_tokens: local_totals.1,
+                total_requests: local_totals.2,
+                total_cost_micro_usd: local_totals.3,
                 device_id: local.device_id,
                 device_name: local.device_name,
                 is_local: true,
@@ -319,8 +405,14 @@ impl StoreHandle {
                 status: DeviceSyncStatus::Local,
             }];
             let mut stmt = db.prepare_cached(
-                "SELECT device_id,device_name,exported_at_ms,status
-                 FROM sync_peer ORDER BY exported_at_ms DESC,device_id",
+                "SELECT p.device_id,p.device_name,p.exported_at_ms,p.status,
+                     coalesce(r.retired,0),coalesce(s.same_machine,0),coalesce(s.orphan,0),
+                     count(b.device_id),coalesce(sum(b.total_tokens),0),coalesce(sum(b.request_count),0),
+                     coalesce(sum(b.cost_micro_usd),0)
+                 FROM sync_peer p LEFT JOIN sync_retired_device r USING(group_id,device_id)
+                 LEFT JOIN sync_peer_scan s USING(device_id)
+                 LEFT JOIN remote_usage_bucket b USING(device_id)
+                 GROUP BY p.device_id ORDER BY p.exported_at_ms DESC,p.device_id",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -335,6 +427,15 @@ impl StoreHandle {
                 };
                 let (range, today) = usage(&DeviceScope::Remote(device_id.clone()))?;
                 summaries.push(DeviceSyncSummaryDto {
+                    short_id: short_id(&device_id),
+                    retired: row.get(4)?,
+                    same_machine_candidate: !row.get::<_, bool>(4)? && row.get(5)?,
+                    empty_or_orphan_hint: row.get(6)?,
+                    bucket_count: row.get(7)?,
+                    total_tokens: row.get(8)?,
+                    total_requests: row.get(9)?,
+                    total_cost_micro_usd: row.get(10)?,
+                    last_published_at_ms: (exported_at_ms > 0).then_some(exported_at_ms),
                     device_id,
                     device_name: row.get(1)?,
                     is_local: false,
@@ -349,6 +450,12 @@ impl StoreHandle {
             Ok(summaries)
         })
     }
+}
+
+fn short_id(id: &str) -> String {
+    id.chars()
+        .skip(id.chars().count().saturating_sub(8))
+        .collect()
 }
 
 fn snapshot<T: Send + 'static>(
@@ -653,7 +760,7 @@ fn merged_exact(
         parts.push(format!(
             "SELECT provider,display_model,{METRIC_COLUMNS} FROM remote_usage_bucket
              WHERE bucket_start_ms>=?4 AND bucket_start_ms<?5 AND (?3 IS NULL OR provider=?3)
-             {device_filter}"
+             AND device_id IN (SELECT device_id FROM active_sync_peer) {device_filter}"
         ));
     }
 
@@ -710,7 +817,7 @@ fn exact_coverage(
 ) -> Result<Coverage> {
     if let DeviceScope::Remote(id) = scope {
         let status: Option<String> =
-            db.query_row("SELECT status FROM sync_peer WHERE device_id=?1", [id], |r| r.get(0))
+            db.query_row("SELECT status FROM active_sync_peer WHERE device_id=?1", [id], |r| r.get(0))
                 .optional()?;
         return Ok(match status.as_deref() {
             Some("synced") => Coverage::Complete,
@@ -731,7 +838,7 @@ fn exact_coverage(
         Some(true) => Coverage::Partial,
         Some(false) if matches!(scope, DeviceScope::All) => {
             let errors: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sync_peer WHERE status<>'synced')",
+                "SELECT EXISTS(SELECT 1 FROM active_sync_peer WHERE status NOT IN ('synced','orphan'))",
                 [],
                 |row| row.get(0),
             )?;
@@ -834,7 +941,7 @@ fn resolve_quotas(
     if include_remote {
         let mut remote = db.prepare_cached(
             "SELECT q.observation_json,q.device_id,p.device_name FROM remote_quota_observation q
-             JOIN sync_peer p ON p.device_id=q.device_id
+             JOIN active_sync_peer p ON p.device_id=q.device_id
              WHERE (?1 IS NULL OR q.provider=?1) AND (q.event_time_ms IS NULL OR q.event_time_ms<=?2)
              ORDER BY q.device_id,q.provider,q.target_id,q.period_kind",
         )?;
@@ -878,7 +985,7 @@ fn resolve_credit(
         "SELECT device_id,event_time_ms,ingested_at_ms,plan_type,service_tier,state_json,
             account_confirmed,effective_ms,1 AS is_remote
          FROM remote_credit_observation
-         WHERE provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
+         WHERE device_id IN (SELECT device_id FROM active_sync_peer) AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
     const ORDER: &str = "ORDER BY effective_ms DESC,ingested_at_ms DESC,is_remote,scope_id";
     let sql = if include_remote {
         format!("{LOCAL} UNION ALL {REMOTE} {ORDER}")
@@ -961,7 +1068,7 @@ fn remote_cache_candidate(
 ) -> Result<Option<SyncCacheCandidate>> {
     let mut stmt = db.prepare_cached(
         "SELECT provider,timestamp_ms,non_cached_input_tokens,cache_read_tokens
-         FROM remote_cache_candidate WHERE (?1 IS NULL OR provider=?1) AND timestamp_ms<=?2
+         FROM remote_cache_candidate WHERE device_id IN (SELECT device_id FROM active_sync_peer) AND (?1 IS NULL OR provider=?1) AND timestamp_ms<=?2
          AND (?3 IS NULL OR device_id=?3) AND (non_cached_input_tokens+cache_read_tokens)>0
          ORDER BY timestamp_ms DESC,device_id,provider LIMIT 1",
     )?;
@@ -1476,6 +1583,117 @@ mod tests {
             cancelled.query_merged_exact_range(0, DAY_MS, None, DeviceScope::All),
             Err(StoreError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn retirement_filters_all_aggregates_and_keeps_confirmation_totals() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        let mut peer = remote("old", 35);
+        peer.payload
+            .quotas
+            .push(quota(QuotaPeriodKind::Weekly, NOW, NOW + DAY_MS, 44.0));
+        peer.payload.credits.push(SyncCreditObservation {
+            provider: CODEX,
+            event_time_ms: Some(NOW),
+            ingested_at_ms: NOW,
+            plan_type: None,
+            service_tier: None,
+            state: CreditState::Unlimited,
+            account_confirmed: true,
+        });
+        peer.payload
+            .latest_cache_candidates
+            .push(SyncCacheCandidate {
+                provider: CODEX,
+                timestamp_ms: NOW,
+                non_cached_input_tokens: 1,
+                cache_read_tokens: 1,
+            });
+        store.upsert_remote_sync_snapshot(peer, NOW).unwrap();
+        let change = |group: &str, retired: bool, updated_at_ms: i64| {
+            store
+                .merge_retirements(
+                    group,
+                    vec![DeviceRetirement {
+                        device_id: "old".into(),
+                        retired,
+                        updated_at_ms,
+                        updated_by_device_id: "local".into(),
+                        reason: "test".into(),
+                    }],
+                )
+                .unwrap()
+        };
+        let check = |included: bool| {
+            for scope in [DeviceScope::All, DeviceScope::Remote("old".into())] {
+                let range = store
+                    .query_merged_exact_range(0, DAY_MS, None, scope.clone())
+                    .unwrap();
+                assert_eq!(
+                    range.aggregate.metrics.total_tokens,
+                    if included { 35 } else { 0 }
+                );
+                assert_eq!(range.models.len(), usize::from(included));
+                let days = store
+                    .query_merged_daily_heatmap(
+                        NOW,
+                        2,
+                        TimeZoneSpec::FixedOffset { offset_minutes: 0 },
+                        None,
+                        scope.clone(),
+                    )
+                    .unwrap();
+                assert_eq!(days[0].total_tokens, range.aggregate.metrics.total_tokens);
+                assert_eq!(
+                    store
+                        .query_merged_latest_turn_cache_ratio(None, scope, NOW)
+                        .unwrap()
+                        .is_some(),
+                    included
+                );
+            }
+            assert_eq!(
+                store.query_merged_credit(CODEX, NOW).unwrap().is_some(),
+                included
+            );
+            assert_eq!(
+                store.query_merged_quotas(None, "local", NOW).unwrap().len(),
+                usize::from(included)
+            );
+            let rows = store
+                .query_device_summaries(
+                    NOW,
+                    0,
+                    DAY_MS,
+                    0,
+                    DAY_MS,
+                    None,
+                    LocalDeviceMeta {
+                        device_id: "local".into(),
+                        device_name: "local".into(),
+                        last_synced_at_ms: 0,
+                    },
+                )
+                .unwrap();
+            assert_eq!(rows[1].retired, !included);
+            assert_eq!(
+                (
+                    rows[1].bucket_count,
+                    rows[1].total_tokens,
+                    rows[1].total_requests,
+                    rows[1].total_cost_micro_usd
+                ),
+                (1, 35, 1, 12)
+            );
+        };
+        change("other-group", true, 200);
+        check(true);
+        change("group", true, 3);
+        check(false);
+        change("group", false, 2);
+        check(false);
+        change("group", false, 4);
+        check(true);
     }
 
     #[test]

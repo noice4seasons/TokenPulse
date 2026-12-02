@@ -38,6 +38,13 @@
     </header>
 
     <main class="detail-body">
+      <section id="recovery-banner" class="sync-banner sync-banner-warn hidden" role="status">
+        <div>
+          <strong data-i18n="recoveryTitle"></strong>
+          <div id="recovery-message"></div>
+        </div>
+        <button id="dismiss-recovery" type="button" class="action-btn action-btn-sm" data-i18n="dismiss"></button>
+      </section>
       <!-- KPI Row -->
       <section class="kpi-grid">
         <article class="card">
@@ -137,6 +144,8 @@
           </div>
         </div>
         <div id="sync-error-banner" class="sync-banner sync-banner-warn hidden"></div>
+        <div id="device-action-error" class="sync-banner sync-banner-warn hidden" role="alert"></div>
+        <div id="machine-candidates"></div>
         <div class="table-wrap">
           <table class="model-table device-table">
             <thead>
@@ -153,6 +162,10 @@
             <tbody id="device-tbody"></tbody>
           </table>
         </div>
+        <details id="retired-devices" class="retired-devices hidden">
+          <summary id="retired-heading"></summary>
+          <div id="retired-list"></div>
+        </details>
         <div id="sync-setup-hint" class="sync-banner sync-banner-info hidden">
           <span data-i18n="syncSetupHint"></span>
           <button id="btn-open-sync-settings" class="action-btn action-btn-sm" data-i18n="btnConfigureSync"></button>
@@ -315,6 +328,17 @@
   </div>
 
   <div id="floating-tip" class="floating-tip"></div>
+  <dialog id="device-dialog" aria-labelledby="device-dialog-title" aria-describedby="device-dialog-note">
+    <h2 id="device-dialog-title"></h2>
+    <div id="device-dialog-target" class="device-name-cell"></div>
+    <p id="device-dialog-published"></p>
+    <p id="device-dialog-impact"></p>
+    <p id="device-dialog-note"></p>
+    <div class="device-actions">
+      <button id="cancel-device" class="action-btn" data-i18n="cancel" autofocus></button>
+      <button id="confirm-device" class="action-btn action-btn-primary"></button>
+    </div>
+  </dialog>
   <script defer src="./app.js"></script>
 </body>
 </html>

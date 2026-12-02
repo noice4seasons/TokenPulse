@@ -1,7 +1,10 @@
 use crate::{
     config_store::{default_device_name, load_state, save_state, AppPaths, PersistedState},
     export_dialog::{pick_sync_folder, save_export},
-    folder_sync::{sync_folder_once, validate_sync_root, SyncRuntimeState},
+    folder_sync::{
+        claim_device, restore_device, retire_device, sync_folder_once, validate_sync_root,
+        verify_claim_candidate, SyncRuntimeState,
+    },
     pipeline::{sync_antigravity_once, sync_codex_once, ScanScope},
     single_instance::{activate_message_id, InstanceGuard},
 };
@@ -39,7 +42,7 @@ use tokenpulse_scheduler::{
 use tokenpulse_store_sqlite::{
     DeviceScope, ExactRange, ExportFormat, LocalDeviceMeta, StoreHandle, TimeZoneSpec,
 };
-use tokenpulse_ui_detail_web::{DetailHostError, DetailWindowHost, HostCommand};
+use tokenpulse_ui_detail_web::{DetailHostError, DetailWindowHost, DeviceAction, HostCommand};
 use tokenpulse_ui_win32::{
     self as native, format_reset_duration, is_pro_plan, OverlayMode, OverlayWindow,
     PowerSessionEvent, TrayCommand, TrayHost, TrayIconState, TrayMenuState,
@@ -103,6 +106,9 @@ impl Gate {
 
 #[derive(Clone)]
 struct SyncShared {
+    identity_path: PathBuf,
+    publish_paused: bool,
+    recovery_notice: Option<String>,
     device_id: String,
     device_name: String,
     generation: u64,
@@ -110,6 +116,14 @@ struct SyncShared {
     last_published_at_ms: Option<i64>,
     last_error: Option<String>,
     sync_enabled: bool,
+}
+
+impl SyncShared {
+    fn copy_identity_to(&self, state: &mut PersistedState) {
+        state.device_id.clone_from(&self.device_id);
+        state.sync_generation = self.generation;
+        state.sync_seq = self.seq;
+    }
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -325,7 +339,7 @@ fn dashboard(
     let daily_heatmap = store
         .query_merged_daily_heatmap(now, 30, calendar(), filter.provider, scope)
         .map_err(err)?;
-    let devices = store
+    let mut devices = store
         .query_device_summaries(
             now,
             sel_lo,
@@ -340,6 +354,9 @@ fn dashboard(
             },
         )
         .map_err(err)?;
+    if let Some(local) = devices.first_mut() {
+        local.last_published_at_ms = sync.last_published_at_ms;
+    }
     Ok(DashboardSnapshotDto {
         protocol_version: PROTOCOL_VERSION,
         priced_token_coverage_ratio: today_range.aggregate.metrics.priced_token_coverage_ratio(),
@@ -350,7 +367,12 @@ fn dashboard(
         last_30_days,
         model_distribution,
         providers,
+        active_device_count: devices
+            .iter()
+            .filter(|d| d.is_local || (!d.retired && !d.empty_or_orphan_hint))
+            .count(),
         devices,
+        config_recovery_notice: sync.recovery_notice.clone(),
         selected_device_id: filter.device_id.clone(),
         sync_last_published_at_ms: sync.last_published_at_ms,
         sync_error: sync.last_error.clone(),
@@ -368,6 +390,12 @@ enum Work {
     Watch(WatchEvent),
     Refresh { full: bool },
     SyncNow,
+    Device {
+        session: u64,
+        action: DeviceAction,
+        target: String,
+        state: Box<PersistedState>,
+    },
     Reprice,
     Stop,
 }
@@ -379,7 +407,13 @@ impl From<WatchEvent> for Work {
 enum Event {
     Cached(Box<Frame>),
     Synced(CancelToken, Box<Frame>),
-    SyncSeqAdvanced(u64),
+    SyncSeqAdvanced,
+    DeviceFinished {
+        session: u64,
+        action: DeviceAction,
+        target: String,
+        result: AppResult<()>,
+    },
     AutoUpdateStaged(crate::updater::StagedUpdate),
     ManualUpdateChecked {
         from_tray: bool,
@@ -579,7 +613,13 @@ fn scan_loop(
     let mut sync_watcher: Option<(PathBuf, DirectoryWatcher<Work>)> = None;
     let mut sync_runtime = {
         let s = sync_shared.lock().unwrap();
-        SyncRuntimeState::new(s.device_id.clone(), s.generation, s.seq)
+        SyncRuntimeState::from_disk(
+            s.device_id.clone(),
+            s.generation,
+            s.seq,
+            s.identity_path.clone(),
+            s.publish_paused,
+        )
     };
     let mut queue = DebounceQueue::new(Default::default());
     let mut periodic = Instant::now() + WATCH_HEALTH_INTERVAL;
@@ -691,7 +731,9 @@ fn scan_loop(
                                 shared.last_published_at_ms = outcome.published_at_ms;
                                 shared.sync_enabled = config.folder_sync.enabled
                                     && config.folder_sync.sync_dir.is_some();
-                                shared.last_error = if outcome.peer_errors > 0 {
+                                shared.last_error = if outcome.publication_error.is_some() {
+                                    outcome.publication_error
+                                } else if outcome.peer_errors > 0 {
                                     Some(format!(
                                         "{} peer snapshot(s) failed validation",
                                         outcome.peer_errors
@@ -701,7 +743,7 @@ fn scan_loop(
                                 };
                             }
                             if outcome.seq_advanced {
-                                ui.post(Event::SyncSeqAdvanced(sync_runtime.seq));
+                                ui.post(Event::SyncSeqAdvanced);
                             }
                             match outcome.active_watch_dir {
                                 Some(watch_dir) => {
@@ -786,6 +828,39 @@ fn scan_loop(
                 started = true;
                 force_sync = true;
                 queue.reconcile_all(Instant::now());
+            }
+            Ok(Work::Device { session, action, target, mut state }) => {
+                let cfg = &state.config.folder_sync;
+                let now = now_ms();
+                let result = if *cfg != settings.lock().unwrap().folder_sync {
+                    Err("Sync settings changed. Refresh the device list and try again.".into())
+                } else if gate.begin().is_none() {
+                    Err("Resume synchronization before managing devices.".into())
+                } else {
+                    match action {
+                        DeviceAction::RetireDevice => retire_device(
+                            cfg, &sync_runtime, store, &forbidden_roots, &target, "user", now,
+                        ),
+                        DeviceAction::RestoreDevice => restore_device(
+                            cfg, &sync_runtime, store, &forbidden_roots, &target, now,
+                        ),
+                        DeviceAction::ClaimDevice => verify_claim_candidate(cfg, store, &forbidden_roots, &target)
+                            .and_then(|()| claim_device(
+                                &target, &mut state, &data_dir.join("config.json"), &mut sync_runtime,
+                                store, &forbidden_roots, now,
+                            )),
+                    }
+                };
+                // A claim may have committed its identity before publication failed.
+                {
+                    let mut shared = sync_shared.lock().unwrap();
+                    shared.device_id.clone_from(&sync_runtime.device_id);
+                    shared.generation = sync_runtime.generation;
+                    shared.seq = sync_runtime.seq;
+                    shared.last_published_at_ms = sync_runtime.last_published_at_ms;
+                }
+                ui.post(Event::DeviceFinished { session, action, target, result });
+                queue.mark_dirty(DirtyKey::Source(()), Instant::now());
             }
             Ok(Work::Reprice) => {
                 if let Some(cat) = tokenpulse_core_domain::pricing::active_catalog() {
@@ -1344,7 +1419,9 @@ impl Desktop {
                     card.availability = ProviderAvailability::Disabled;
                 }
             }
-            host.push_snapshot(&d, &self.state.config).map_err(err)?;
+            let mut command_config = self.state.config.clone();
+            command_config.copy_extensions_from(&AppConfig::default());
+            host.push_snapshot(&d, &command_config).map_err(err)?;
         }
         Ok(())
     }
@@ -1680,7 +1757,8 @@ impl Desktop {
                 self.view_revision += 1;
                 self.read_detail(None)?;
             }
-            HostCommand::UpdateConfig(config) => {
+            HostCommand::UpdateConfig(mut config) => {
+                config.copy_extensions_from(&self.state.config);
                 let mut next = self.state.clone();
                 let placement_changed =
                     config.display_placement != next.config.display_placement;
@@ -1746,6 +1824,20 @@ impl Desktop {
                     let _ = host.push_toast(msg);
                 }
             }
+            HostCommand::DeviceAction(action, target) => {
+                let work = Work::Device {
+                    session: self.detail_session,
+                    action,
+                    target: target.clone(),
+                    state: Box::new(self.state.clone()),
+                };
+                if self.workers.tx.send(work).is_err() {
+                    if let Some(host) = &self.detail {
+                        host.push_device_result(action, &target, &Err("Sync worker unavailable".into()))
+                            .map_err(err)?;
+                    }
+                }
+            }
             HostCommand::ToggleOverlay => {
                 self.command(TrayCommand::ToggleOverlay)?;
             }
@@ -1786,11 +1878,19 @@ impl Desktop {
                 self.tray_status()?;
                 self.read_detail(None)?;
             }
-            Event::SyncSeqAdvanced(seq) => {
-                if seq > self.state.sync_seq {
-                    self.state.sync_seq = seq;
-                    let _ = self.persist();
+            Event::SyncSeqAdvanced => {
+                self.workers.sync_shared.lock().unwrap().copy_identity_to(&mut self.state);
+                let _ = self.persist();
+            }
+            Event::DeviceFinished { session, action, target, result } => {
+                self.workers.sync_shared.lock().unwrap().copy_identity_to(&mut self.state);
+                self.view_revision += 1;
+                if session == self.detail_session {
+                    if let Some(host) = self.detail.as_ref().filter(|_| self.ready) {
+                        host.push_device_result(action, &target, &result).map_err(err)?;
+                    }
                 }
+                self.read_detail(None)?;
             }
             Event::AutoUpdateStaged(staged) if !self.bench => {
                 if self.state.config.auto_update {
@@ -1959,7 +2059,16 @@ impl Desktop {
             Event::Detail(id, flag, d)
                 if id == self.view_revision && !flag.load(Ordering::Acquire) =>
             {
-                self.push(*d)?
+                let selection_gone = self.filter.device_id.as_deref().is_some_and(|id| {
+                    id != "local" && !d.devices.iter().any(|dev| dev.device_id == id && !dev.retired)
+                });
+                if selection_gone {
+                    self.filter.device_id = None;
+                    self.view_revision += 1;
+                    self.read_detail(None)?;
+                } else {
+                    self.push(*d)?;
+                }
             }
             Event::Export(id, flag, format, range)
                 if id == self.view_revision && self.ready && !flag.load(Ordering::Acquire) =>
@@ -2156,6 +2265,9 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
     )
     .ok();
     let sync_shared = SyncShared {
+        identity_path: paths.config_path.with_file_name("device-identity.json"),
+        publish_paused: state.publish_paused,
+        recovery_notice: state.recovery_notice.clone(),
         device_id: state.device_id.clone(),
         device_name: if state.config.folder_sync.device_name.trim().is_empty() {
             default_device_name()
@@ -2270,12 +2382,7 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
     let staged_update = app.pending_update.take();
     // Always join before destroying the HWND that receives cross-thread wakeups.
     let stopped = app.workers.stop();
-    {
-        let final_seq = app.workers.sync_shared.lock().unwrap().seq;
-        if final_seq > app.state.sync_seq {
-            app.state.sync_seq = final_seq;
-        }
-    }
+    app.workers.sync_shared.lock().unwrap().copy_identity_to(&mut app.state);
     let closed = app
         .detail
         .take()

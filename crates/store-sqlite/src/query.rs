@@ -214,6 +214,8 @@ impl StoreHandle {
                 selected_device_id: None,
                 sync_last_published_at_ms: None,
                 sync_error: None,
+                config_recovery_notice: None,
+                active_device_count: 1,
                 updated_at_ms: now,
             })
         })

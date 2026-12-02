@@ -497,6 +497,37 @@ table.device-table tbody tr.device-row-active td:first-child {
 .sync-time-rel { font-size: 12px; color: var(--text-primary); }
 .sync-time-abs { font-size: 10.5px; color: var(--text-muted); }
 
+#recovery-banner, .device-entry, #device-dialog { overflow-wrap: anywhere; }
+#recovery-message { margin-top: 3px; color: var(--text-primary); }
+.device-name-cell, .device-entry, .device-actions { flex-wrap: wrap; }
+.device-entry, .device-actions { display: flex; align-items: center; gap: 8px; }
+.device-entry { justify-content: space-between; padding: 8px 0; font-size: 12px; }
+.device-candidate {
+  padding: 9px 11px;
+  margin-bottom: 6px;
+  background: var(--accent-codex-soft);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+}
+.device-meta { margin-top: 4px; color: var(--text-secondary); }
+.retired-devices { padding-top: 8px; font-size: 12px; color: var(--text-secondary); }
+.retired-devices summary { cursor: pointer; font-weight: 600; }
+.retired-devices .device-entry { border-bottom: 1px solid var(--border-subtle); }
+#device-dialog {
+  width: min(430px, calc(100% - 32px));
+  padding: 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-tip);
+  font: 13px/1.5 var(--font-ui);
+}
+#device-dialog::backdrop { background: rgba(0, 0, 0, .48); }
+#device-dialog h2 { margin: 0 0 12px; font-size: 16px; }
+#device-dialog p { margin: 8px 0; color: var(--text-secondary); }
+#device-dialog .device-actions { justify-content: flex-end; margin-top: 16px; }
+
 .setting-divider {
   height: 1px;
   background: var(--border-subtle);

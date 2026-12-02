@@ -100,6 +100,10 @@ fn is_safe_label(s: &str, max_len: usize) -> bool {
         && !s.contains("..")
 }
 
+pub fn is_valid_device_id(id: &str) -> bool {
+    is_safe_id(id, 64)
+}
+
 impl SyncSnapshotPayload {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != SYNC_SNAPSHOT_VERSION {
@@ -198,5 +202,22 @@ impl DeviceSyncSnapshot {
             return Err("invalid payload_sha256");
         }
         self.payload.validate()
+    }
+}
+
+/// Group-scoped LWW record. Restoring a device keeps a newer false record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRetirement {
+    pub device_id: String,
+    pub retired: bool,
+    pub updated_at_ms: i64,
+    pub updated_by_device_id: String,
+    pub reason: String,
+}
+
+impl DeviceRetirement {
+    pub fn validate(&self) -> bool {
+        is_safe_id(&self.device_id, 64) && is_safe_id(&self.updated_by_device_id, 64)
+            && self.updated_at_ms >= 0 && self.reason.len() <= 256
     }
 }

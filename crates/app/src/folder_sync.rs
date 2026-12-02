@@ -9,14 +9,19 @@ use sha2::{Digest, Sha256};
 use tokenpulse_core_domain::{
     config::FolderSyncConfig,
     sync::{
-        DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation, SyncHourlyBucket,
-        SyncQuotaObservation, SyncSnapshotPayload,
+        DeviceRetirement, DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation,
+        SyncHourlyBucket, SyncQuotaObservation, SyncSnapshotPayload,
     },
 };
 use tokenpulse_provider_codex::validate_safe_local_path;
 use tokenpulse_store_sqlite::{ExportSyncParams, RemoteImportOutcome, StoreHandle};
 
-use crate::config_store::{atomic_write, default_device_name};
+use crate::{
+    config_store::{
+        atomic_write, default_device_name, is_valid_device_id, repair_claim_mirror, PersistedState,
+    },
+    device_identity::{identity_guard, local_machine_hint, DeviceIdentity, PendingClaim},
+};
 
 pub const SNAPSHOT_FILENAME: &str = "snapshot-v1.json";
 pub const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
@@ -28,16 +33,45 @@ pub struct SyncRuntimeState {
     pub device_id: String,
     pub generation: u64,
     pub seq: u64,
+    identity_path: Option<PathBuf>,
+    publish_paused: bool,
     pub last_content_fp: Option<String>,
     pub last_published_at_ms: Option<i64>,
 }
 
 impl SyncRuntimeState {
-    pub fn new(device_id: String, generation: u64, seq: u64) -> Self {
+    pub fn from_disk(
+        device_id: String,
+        generation: u64,
+        seq: u64,
+        path: PathBuf,
+        paused: bool,
+    ) -> Self {
+        Self {
+            identity_path: Some(path),
+            publish_paused: paused,
+            ..Self::new(device_id, generation, seq)
+        }
+    }
+
+    fn identity(&self) -> Result<Option<DeviceIdentity>, String> {
+        let Some(path) = &self.identity_path else {
+            return Ok(None);
+        };
+        let identity = DeviceIdentity::load(path)?.ok_or("Missing device-identity.json")?;
+        if identity.device_id != self.device_id || identity.sync_generation != self.generation {
+            return Err("Device identity changed. Reload before publishing.".into());
+        }
+        Ok(Some(identity))
+    }
+
+    fn new(device_id: String, generation: u64, seq: u64) -> Self {
         Self {
             device_id,
             generation,
             seq,
+            identity_path: None,
+            publish_paused: false,
             last_content_fp: None,
             last_published_at_ms: None,
         }
@@ -52,10 +86,14 @@ pub struct FolderSyncOutcome {
     pub imported_peers: usize,
     pub unchanged_peers: usize,
     pub peer_errors: usize,
+    pub publication_error: Option<String>,
     pub active_watch_dir: Option<PathBuf>,
 }
 
-pub fn validate_sync_root(candidate: &Path, forbidden_roots: &[PathBuf]) -> Result<PathBuf, String> {
+pub fn validate_sync_root(
+    candidate: &Path,
+    forbidden_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
     let root = validate_safe_local_path(candidate, candidate).map_err(|e| e.to_string())?;
     if !root.is_dir() {
         return Err(format!("sync root is not a directory ({})", root.display()));
@@ -148,14 +186,6 @@ pub fn content_fingerprint(payload: &SyncSnapshotPayload) -> Result<String, Stri
         credits: &payload.credits,
         latest_cache_candidates: &payload.latest_cache_candidates,
     })
-}
-
-fn is_safe_device_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn ensure_local_dir(root: &Path, path: &Path) -> Result<PathBuf, String> {
@@ -257,14 +287,12 @@ fn decode_snapshot(bytes: &[u8]) -> Result<DeviceSyncSnapshot, String> {
     Ok(snap)
 }
 
-fn import_peer(
+fn read_peer(
     devices_dir: &Path,
     peer_dir: &Path,
     peer_id: &str,
     group_id: &str,
-    store: &StoreHandle,
-    now_ms: i64,
-) -> Result<Option<RemoteImportOutcome>, String> {
+) -> Result<Option<DeviceSyncSnapshot>, String> {
     #[cfg(windows)]
     if !has_exact_snapshot_name(peer_dir).map_err(|e| e.to_string())? {
         return Ok(None);
@@ -299,44 +327,319 @@ fn import_peer(
     if snap.payload.device_id != peer_id {
         return Err("snapshot device_id does not match its directory".into());
     }
-    store
-        .upsert_remote_sync_snapshot(snap, now_ms)
-        .map(Some)
-        .map_err(|e| e.to_string())
+    Ok(Some(snap))
 }
 
-pub fn sync_folder_once(
-    config: &FolderSyncConfig,
+const RETIREMENTS: &str = "retired-devices-v1.json";
+const MACHINE_HINT: &str = "machine-hint-v1.json";
+
+#[derive(Serialize, Deserialize)]
+struct MachineHint {
+    machine_hint: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RetirementFile {
+    group_id: String,
+    devices: Vec<DeviceRetirement>,
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    path: &Path,
+    limit: u64,
+) -> Result<Option<T>, String> {
+    let Some(path) = snapshot_file(root, path)? else {
+        return Ok(None);
+    };
+    let file = File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{} exceeds size limit", path.display()));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+struct Group {
+    dir: PathBuf,
+    devices: PathBuf,
+    id: String,
+}
+
+impl Group {
+    fn open(cfg: &FolderSyncConfig, forbidden: &[PathBuf]) -> Result<Self, String> {
+        let cfg = cfg.clone().sanitized();
+        let dir = cfg
+            .sync_dir
+            .filter(|_| cfg.enabled)
+            .ok_or("Folder sync is disabled")?;
+        let root = validate_sync_root(Path::new(&dir), forbidden)?;
+        let groups = ensure_local_dir(&root, &root.join("groups"))?;
+        let dir = ensure_local_dir(&root, &groups.join(&cfg.group_id))?;
+        let devices = ensure_local_dir(&root, &dir.join("devices"))?;
+        Ok(Self {
+            dir,
+            devices,
+            id: cfg.group_id,
+        })
+    }
+
+    fn merge(
+        &self,
+        store: &StoreHandle,
+        changes: &[DeviceRetirement],
+    ) -> Result<Vec<DeviceRetirement>, String> {
+        static MANIFEST_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = MANIFEST_WRITE
+            .lock()
+            .map_err(|_| "Retirement manifest lock failed")?;
+        let path = self.dir.join(RETIREMENTS);
+        let disk = read_json::<RetirementFile>(&self.dir, &path, MAX_SNAPSHOT_BYTES)?;
+        let original = match disk {
+            Some(file) if file.group_id == self.id => file.devices,
+            Some(_) => return Err("Retirement manifest belongs to another group".into()),
+            None => Vec::new(),
+        };
+        let mut records = original.clone();
+        records.extend_from_slice(changes);
+        let merged = store
+            .merge_retirements(&self.id, records)
+            .map_err(|e| e.to_string())?;
+        if merged != original {
+            let file = RetirementFile {
+                group_id: self.id.clone(),
+                devices: merged.clone(),
+            };
+            let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+                return Err("Retirement manifest is full".into());
+            }
+            atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        }
+        Ok(merged)
+    }
+
+    fn next_timestamp(&self, store: &StoreHandle, ids: &[&str], now: i64) -> Result<i64, String> {
+        let previous = self
+            .merge(store, &[])?
+            .into_iter()
+            .filter(|r| ids.contains(&r.device_id.as_str()))
+            .map(|r| r.updated_at_ms)
+            .max()
+            .unwrap_or(-1);
+        Ok(now.max(
+            previous
+                .checked_add(1)
+                .ok_or("Retirement timestamp exhausted")?,
+        ))
+    }
+}
+
+fn change_retirement(
+    cfg: &FolderSyncConfig,
+    runtime: &SyncRuntimeState,
+    store: &StoreHandle,
+    forbidden: &[PathBuf],
+    target: &str,
+    retired: bool,
+    reason: &str,
+    now: i64,
+) -> Result<(), String> {
+    if !is_valid_device_id(target)
+        || !is_valid_device_id(&runtime.device_id)
+        || target.eq_ignore_ascii_case(&runtime.device_id)
+    {
+        return Err("Select a remote device".into());
+    }
+    let _guard = identity_guard();
+    runtime.identity()?;
+    if runtime.publish_paused {
+        return Err("Local device identity is unavailable".into());
+    }
+    let group = Group::open(cfg, forbidden)?;
+    let updated_at_ms = group.next_timestamp(store, &[target], now)?;
+    let records = group.merge(
+        store,
+        &[DeviceRetirement {
+            device_id: target.into(),
+            retired,
+            updated_at_ms,
+            updated_by_device_id: runtime.device_id.clone(),
+            reason: reason.into(),
+        }],
+    )?;
+    if !records
+        .iter()
+        .any(|r| r.device_id == target && r.retired == retired)
+    {
+        return Err("A newer retirement record superseded this change".into());
+    }
+    Ok(())
+}
+
+pub fn retire_device(
+    cfg: &FolderSyncConfig,
+    runtime: &SyncRuntimeState,
+    store: &StoreHandle,
+    forbidden: &[PathBuf],
+    target: &str,
+    reason: &str,
+    now: i64,
+) -> Result<(), String> {
+    change_retirement(cfg, runtime, store, forbidden, target, true, reason, now)
+}
+
+/// Recheck the candidate in the selected folder when the user confirms. The
+/// dashboard may predate a group change, a retirement, or a replaced hint.
+pub fn verify_claim_candidate(
+    cfg: &FolderSyncConfig,
+    store: &StoreHandle,
+    forbidden: &[PathBuf],
+    target: &str,
+) -> Result<(), String> {
+    if !is_valid_device_id(target) {
+        return Err("Invalid device ID".into());
+    }
+    let group = Group::open(cfg, forbidden)?;
+    let expected = local_machine_hint(&group.id).ok_or("Local machine hint unavailable")?;
+    let hint = read_json::<MachineHint>(
+        &group.devices,
+        &group.devices.join(target).join(MACHINE_HINT),
+        1024,
+    )?;
+    if !hint.is_some_and(|hint| hint.machine_hint == expected)
+        || group.merge(store, &[])?.iter().any(|r| r.device_id == target && r.retired)
+    {
+        return Err("This device is no longer an active same-machine candidate".into());
+    }
+    Ok(())
+}
+
+pub fn restore_device(
+    cfg: &FolderSyncConfig,
+    runtime: &SyncRuntimeState,
+    store: &StoreHandle,
+    forbidden: &[PathBuf],
+    target: &str,
+    now: i64,
+) -> Result<(), String> {
+    change_retirement(
+        cfg, runtime, store, forbidden, target, false, "restored", now,
+    )
+}
+
+pub fn claim_device(
+    target: &str,
+    state: &mut PersistedState,
+    config_path: &Path,
     runtime: &mut SyncRuntimeState,
     store: &StoreHandle,
-    forbidden_roots: &[PathBuf],
+    forbidden: &[PathBuf],
+    now: i64,
+) -> Result<(), String> {
+    if state.config_write_blocked || state.publish_paused || runtime.publish_paused {
+        return Err("Repair local identity and configuration before claiming a device".into());
+    }
+    if !is_valid_device_id(target) || target.eq_ignore_ascii_case(&runtime.device_id) {
+        return Err("Select a remote device".into());
+    }
+    let group = Group::open(&state.config.folder_sync, forbidden)?;
+    let guard = identity_guard();
+    let identity_path = config_path.with_file_name("device-identity.json");
+    let mut identity = DeviceIdentity::load(&identity_path)?.ok_or("Missing local identity")?;
+    if state.device_id != identity.device_id
+        || runtime.device_id != identity.device_id
+        || identity.pending_claim.is_some()
+    {
+        return Err("Local device identity is changing".into());
+    }
+    let peer_generation = store
+        .peer_generation(&group.id, target)
+        .map_err(|e| e.to_string())?;
+    let snapshot = match validate_safe_local_path(&group.devices, &group.devices.join(target)) {
+        Ok(dir) => read_peer(&group.devices, &dir, target, &group.id)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let generation = peer_generation
+        .into_iter()
+        .chain(snapshot.map(|s| s.payload.generation))
+        .max()
+        .ok_or("No verified snapshot for target in the current group")?
+        .max(identity.sync_generation)
+        .max(runtime.generation)
+        .checked_add(1)
+        .ok_or("Device generation exhausted")?;
+    let updated_at_ms = group.next_timestamp(store, &[target, &identity.device_id], now)?;
+    identity.pending_claim = Some(PendingClaim {
+        group_id: group.id,
+        previous_device_id: identity.device_id.clone(),
+        first_sequence_reserved: false,
+        updated_at_ms,
+    });
+    identity.device_id = target.into();
+    identity.sync_generation = generation;
+    identity.sync_seq = 0;
+    identity.save(&identity_path)?;
+    identity.apply(state);
+    *runtime = SyncRuntimeState::from_disk(target.into(), generation, 0, identity_path, false);
+    repair_claim_mirror(config_path, &identity)?;
+    drop(guard);
+    let outcome = sync_folder_once(
+        &state.config.folder_sync,
+        runtime,
+        store,
+        forbidden,
+        now,
+        true,
+    )?;
+    if !outcome.published {
+        return Err(outcome
+            .publication_error
+            .unwrap_or_else(|| "Claimed identity is awaiting publication".into()));
+    }
+    state.sync_seq = runtime.seq;
+    Ok(())
+}
+
+fn publish_local(
+    cfg: &FolderSyncConfig,
+    runtime: &mut SyncRuntimeState,
+    store: &StoreHandle,
+    devices_dir: &Path,
+    identity: &mut Option<DeviceIdentity>,
+    local_hint: Option<&str>,
     now_ms: i64,
     force_publish: bool,
-) -> Result<FolderSyncOutcome, String> {
-    let cfg = config.clone().sanitized();
-    let Some(dir) = cfg.sync_dir.as_deref().filter(|_| cfg.enabled) else {
-        store.clear_remote_peers().map_err(|e| e.to_string())?;
-        runtime.last_content_fp = None;
-        runtime.last_published_at_ms = None;
-        return Ok(FolderSyncOutcome::default());
-    };
-
-    let sync_root = validate_sync_root(Path::new(dir), forbidden_roots)?;
-    if !is_safe_device_id(&runtime.device_id) {
-        return Err("invalid local sync device_id".into());
-    }
-    let groups_dir = ensure_local_dir(&sync_root, &sync_root.join("groups"))?;
-    let group_dir = ensure_local_dir(&sync_root, &groups_dir.join(&cfg.group_id))?;
-    let devices_dir = ensure_local_dir(&sync_root, &group_dir.join("devices"))?;
+) -> Result<bool, String> {
     let my_dir = devices_dir.join(&runtime.device_id);
     let device_snapshot_path = my_dir.join(SNAPSHOT_FILENAME);
 
     let device_name = if cfg.device_name.is_empty() {
         default_device_name()
     } else {
-        cfg.device_name
+        cfg.device_name.clone()
     };
-    let next_seq = runtime.seq.saturating_add(1);
+    if let Some(id) = identity.as_ref() {
+        runtime.seq = runtime.seq.max(id.sync_seq);
+    }
+    let first_claim_snapshot = identity
+        .as_ref()
+        .and_then(|id| id.pending_claim.as_ref())
+        .is_some_and(|claim| !claim.first_sequence_reserved);
+    let next_seq = if first_claim_snapshot {
+        0
+    } else {
+        runtime
+            .seq
+            .checked_add(1)
+            .ok_or("Sync sequence exhausted")?
+    };
     let payload = store
         .export_local_sync_payload(ExportSyncParams {
             group_id: cfg.group_id.clone(),
@@ -362,7 +665,6 @@ pub fn sync_folder_once(
             })
     };
 
-    let mut outcome = FolderSyncOutcome::default();
     if should_publish {
         let snap = DeviceSyncSnapshot {
             payload_sha256: payload_sha256(&payload)?,
@@ -373,14 +675,136 @@ pub fn sync_folder_once(
             return Err("local snapshot exceeds the size limit".into());
         }
         let my_dir = ensure_local_dir(&devices_dir, &my_dir)?;
+        if let (Some(id), Some(path)) = (identity.as_mut(), &runtime.identity_path) {
+            if let Some(claim) = &mut id.pending_claim {
+                claim.first_sequence_reserved = true;
+            }
+            id.sync_seq = next_seq;
+            id.save(path)?;
+            runtime.seq = next_seq;
+        }
+        if let Some(hint) = local_hint {
+            let path = my_dir.join(MACHINE_HINT);
+            snapshot_file(&my_dir, &path)?;
+            let bytes = serde_json::to_vec(&MachineHint {
+                machine_hint: hint.to_owned(),
+            })
+            .map_err(|e| e.to_string())?;
+            atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        }
         atomic_write(&my_dir.join(SNAPSHOT_FILENAME), &bytes).map_err(|e| e.to_string())?;
         runtime.seq = next_seq;
         runtime.last_content_fp = Some(fp);
         runtime.last_published_at_ms = Some(now_ms);
-        outcome.published = true;
-        outcome.seq_advanced = true;
+        return Ok(true);
     }
 
+    Ok(false)
+}
+
+pub fn sync_folder_once(
+    config: &FolderSyncConfig,
+    runtime: &mut SyncRuntimeState,
+    store: &StoreHandle,
+    forbidden_roots: &[PathBuf],
+    now_ms: i64,
+    force_publish: bool,
+) -> Result<FolderSyncOutcome, String> {
+    sync_with_hint(
+        config,
+        runtime,
+        store,
+        forbidden_roots,
+        now_ms,
+        force_publish,
+        local_machine_hint,
+    )
+}
+
+fn sync_with_hint(
+    config: &FolderSyncConfig,
+    runtime: &mut SyncRuntimeState,
+    store: &StoreHandle,
+    forbidden_roots: &[PathBuf],
+    now_ms: i64,
+    force_publish: bool,
+    machine_hint: fn(&str) -> Option<String>,
+) -> Result<FolderSyncOutcome, String> {
+    let cfg = config.clone().sanitized();
+    if !cfg.enabled {
+        store.clear_remote_peers().map_err(|e| e.to_string())?;
+        runtime.last_content_fp = None;
+        runtime.last_published_at_ms = None;
+        return Ok(FolderSyncOutcome::default());
+    }
+
+    let group = Group::open(&cfg, forbidden_roots)?;
+    let devices_dir = group.devices.clone();
+    let mut outcome = FolderSyncOutcome::default();
+    let guard = identity_guard();
+    let mut identity = if runtime.publish_paused || !is_valid_device_id(&runtime.device_id) {
+        outcome.publication_error =
+            Some("Snapshot publication paused until device identity is recovered".into());
+        None
+    } else {
+        match runtime.identity() {
+            Ok(id) => id,
+            Err(e) => {
+                outcome.publication_error = Some(e);
+                None
+            }
+        }
+    };
+    let pending = identity.as_ref().and_then(|id| id.pending_claim.as_ref());
+    let mut changes = Vec::new();
+    if let Some(claim) = pending {
+        if let (Some(id), Some(path)) = (&identity, &runtime.identity_path) {
+            crate::config_store::repair_claim_mirror(&path.with_file_name("config.json"), id)?;
+        }
+        if claim.group_id != group.id {
+            return Err("Finish pending claim in its original group".into());
+        }
+        for (id, retired) in [
+            (&claim.previous_device_id, true),
+            (&runtime.device_id, false),
+        ] {
+            changes.push(DeviceRetirement {
+                device_id: id.clone(),
+                retired,
+                updated_at_ms: claim.updated_at_ms,
+                updated_by_device_id: runtime.device_id.clone(),
+                reason: "identity claim".into(),
+            });
+        }
+    }
+    let retirements = group.merge(store, &changes)?;
+    let retired_here = retirements
+        .iter()
+        .any(|r| r.retired && r.device_id == runtime.device_id);
+    let local_hint = machine_hint(&cfg.group_id);
+    if outcome.publication_error.is_none() && !retired_here {
+        match publish_local(
+            &cfg,
+            runtime,
+            store,
+            &devices_dir,
+            &mut identity,
+            local_hint.as_deref(),
+            now_ms,
+            force_publish,
+        ) {
+            Ok(published) => {
+                outcome.published = published;
+                outcome.seq_advanced = published;
+            }
+            Err(error) => outcome.publication_error = Some(error),
+        }
+    }
+
+    let pending_completion = identity
+        .as_ref()
+        .is_some_and(|id| id.pending_claim.is_some());
+    drop(guard);
     let mut present_device_ids = Vec::new();
     let mut recording_error = None;
     for entry in fs::read_dir(&devices_dir).map_err(|e| e.to_string())? {
@@ -388,7 +812,7 @@ pub fn sync_folder_once(
         let Ok(peer_id) = entry.file_name().into_string() else {
             continue;
         };
-        if peer_id == runtime.device_id || !is_safe_device_id(&peer_id) {
+        if peer_id == runtime.device_id || !is_valid_device_id(&peer_id) {
             continue;
         }
         let Ok(peer_dir) = validate_safe_local_path(&devices_dir, &entry.path()) else {
@@ -397,7 +821,26 @@ pub fn sync_folder_once(
         if !peer_dir.is_dir() {
             continue;
         }
-        let imported = import_peer(&devices_dir, &peer_dir, &peer_id, &cfg.group_id, store, now_ms);
+        let imported =
+            read_peer(&devices_dir, &peer_dir, &peer_id, &cfg.group_id).and_then(|snapshot| {
+                snapshot
+                    .map(|snap| {
+                        store
+                            .upsert_remote_sync_snapshot(snap, now_ms)
+                            .map_err(|e| e.to_string())
+                    })
+                    .transpose()
+            });
+        let orphan = matches!(imported, Ok(None));
+        let hint = read_json::<MachineHint>(&devices_dir, &peer_dir.join(MACHINE_HINT), 1024);
+        let same_machine = match hint {
+            Ok(Some(h)) => local_hint.as_ref() == Some(&h.machine_hint),
+            Ok(None) => false,
+            Err(_) => {
+                outcome.peer_errors += 1;
+                false
+            }
+        };
         match imported {
             Ok(Some(RemoteImportOutcome::Imported)) => outcome.imported_peers += 1,
             Ok(Some(RemoteImportOutcome::Unchanged | RemoteImportOutcome::IgnoredStale)) => {
@@ -418,7 +861,21 @@ pub fn sync_folder_once(
                 }
             }
         }
+        store
+            .record_peer_scan(&cfg.group_id, &peer_id, same_machine, orphan)
+            .map_err(|e| e.to_string())?;
         present_device_ids.push(peer_id);
+    }
+    for entry in &retirements {
+        if entry.retired
+            && entry.device_id != runtime.device_id
+            && !present_device_ids.contains(&entry.device_id)
+        {
+            store
+                .record_peer_scan(&cfg.group_id, &entry.device_id, false, true)
+                .map_err(|e| e.to_string())?;
+            present_device_ids.push(entry.device_id.clone());
+        }
     }
     store
         .prune_remote_peers(&cfg.group_id, &present_device_ids)
@@ -427,6 +884,14 @@ pub fn sync_folder_once(
         return Err(error);
     }
 
+    if pending_completion && runtime.last_published_at_ms.is_some() {
+        let _guard = identity_guard();
+        if let (Some(mut id), Some(path)) = (runtime.identity()?, &runtime.identity_path) {
+            crate::config_store::repair_claim_mirror(&path.with_file_name("config.json"), &id)?;
+            id.pending_claim = None;
+            id.save(path)?;
+        }
+    }
     outcome.published_at_ms = runtime.last_published_at_ms;
     outcome.active_watch_dir = Some(devices_dir);
     Ok(outcome)
@@ -435,6 +900,7 @@ pub fn sync_folder_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_store::save_state;
     use std::{
         env,
         sync::atomic::{AtomicU64, Ordering},
@@ -459,8 +925,8 @@ mod tests {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             loop {
                 let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-                let path = env::temp_dir()
-                    .join(format!("tokenpulse-sync-{}-{seq}", std::process::id()));
+                let path =
+                    env::temp_dir().join(format!("tokenpulse-sync-{}-{seq}", std::process::id()));
                 match fs::create_dir(&path) {
                     Ok(()) => return Self(path),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -476,6 +942,7 @@ mod tests {
                 device_name: name.into(),
                 group_id: "shared".into(),
                 sync_credits: true,
+                ..Default::default()
             }
         }
     }
@@ -529,7 +996,9 @@ mod tests {
                     cost_micro_usd: Some(3),
                     cache_savings_micro_usd: Some(0),
                     price_rule_id: Some("rule".into()),
-                    pricing_precision: PricingPrecision::Exact { rule_id: "rule".into() },
+                    pricing_precision: PricingPrecision::Exact {
+                        rule_id: "rule".into(),
+                    },
                     single_request_evidence: true,
                 }],
                 identity_links: Vec::new(),
@@ -583,6 +1052,277 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn manifest_survives_old_files_and_restores_across_stores() {
+        let root = TestDir::new();
+        let cfg = root.config("Shared");
+        let peer = StoreHandle::open_in_memory().unwrap();
+        let local = StoreHandle::open_in_memory().unwrap();
+        let mut peer_rt = SyncRuntimeState::new("peer".into(), 2, 0);
+        let mut runtime = SyncRuntimeState::new("local".into(), 1, 0);
+        seed_local(&peer, "usage", 40, NOW - 1, vec![]);
+        let devices = sync_folder_once(&cfg, &mut peer_rt, &peer, &[], NOW, false)
+            .unwrap()
+            .active_watch_dir
+            .unwrap();
+        sync_folder_once(&cfg, &mut runtime, &local, &[], NOW, false).unwrap();
+        let manifest = devices.parent().unwrap().join(RETIREMENTS);
+        assert!(retire_device(&cfg, &runtime, &local, &[], "local", "", NOW).is_err());
+        retire_device(&cfg, &runtime, &local, &[], "peer", "replaced", NOW).unwrap();
+        let retired = fs::read(&manifest).unwrap();
+        let mut third = SyncRuntimeState::new("third".into(), 1, 0);
+        let fresh = StoreHandle::open_in_memory().unwrap();
+        sync_folder_once(&cfg, &mut third, &fresh, &[], NOW + 1, false).unwrap();
+        let rows = summaries(&fresh, "third", "Third");
+        let row = rows.iter().find(|d| d.device_id == "peer").unwrap();
+        assert!(row.retired && !row.same_machine_candidate);
+        assert_eq!((row.total_tokens, row.selected_range_tokens), (40, 0));
+        fs::remove_file(&manifest).unwrap();
+        sync_folder_once(&cfg, &mut third, &fresh, &[], NOW + 2, false).unwrap();
+        assert_eq!(fs::read(&manifest).unwrap(), retired);
+        restore_device(&cfg, &runtime, &local, &[], "peer", NOW - 1).unwrap();
+        let restored = fs::read(&manifest).unwrap();
+        sync_folder_once(&cfg, &mut third, &fresh, &[], NOW + 3, false).unwrap();
+        fs::write(&manifest, retired).unwrap();
+        sync_folder_once(&cfg, &mut third, &fresh, &[], NOW + 4, false).unwrap();
+        assert_eq!(fs::read(&manifest).unwrap(), restored);
+        let row = summaries(&fresh, "third", "Third")
+            .into_iter()
+            .find(|d| d.device_id == "peer")
+            .unwrap();
+        assert!(!row.retired);
+        assert_eq!(row.selected_range_tokens, 40);
+        assert_eq!(
+            row.same_machine_candidate,
+            local_machine_hint(&cfg.group_id).is_some()
+        );
+    }
+
+    #[test]
+    fn claim_commits_higher_generation_and_retires_previous_identity() {
+        let root = TestDir::new();
+        let data = TestDir::new();
+        let path = data.0.join("config.json");
+        fs::write(
+            &path,
+            br#"{"device_id":"temporary","sync_generation":3,"sync_seq":15}"#,
+        )
+        .unwrap();
+        let mut state = crate::config_store::load_state(&path);
+        let cfg = root.config("Local");
+        state.config.folder_sync = cfg.clone();
+        save_state(&path, &state).unwrap();
+        let identity_path = path.with_file_name("device-identity.json");
+        let mut runtime =
+            SyncRuntimeState::from_disk("temporary".into(), 3, 15, identity_path.clone(), false);
+        let store = StoreHandle::open_in_memory().unwrap();
+        let peer = StoreHandle::open_in_memory().unwrap();
+        let mut old = SyncRuntimeState::new("old".into(), 5, 90);
+        let devices = sync_folder_once(&cfg, &mut old, &peer, &[], NOW, false)
+            .unwrap()
+            .active_watch_dir
+            .unwrap();
+        let snapshot = devices.join("old").join(SNAPSHOT_FILENAME);
+        let stale = fs::read(&snapshot).unwrap();
+        old.generation = 9;
+        old.last_content_fp = None;
+        sync_folder_once(&cfg, &mut old, &peer, &[], NOW + 1, true).unwrap();
+        sync_folder_once(&cfg, &mut runtime, &store, &[], NOW + 2, true).unwrap();
+        fs::write(&snapshot, stale).unwrap();
+        for invalid in ["temporary", "../old", "absent"] {
+            assert!(claim_device(
+                invalid,
+                &mut state,
+                &path,
+                &mut runtime,
+                &store,
+                &[],
+                NOW + 3
+            )
+            .is_err());
+        }
+        // Settings saved while the request was queued must survive the identity switch.
+        let mut latest = state.clone();
+        latest.config.overlay_opacity_pct = 63;
+        save_state(&path, &latest).unwrap();
+        claim_device("old", &mut state, &path, &mut runtime, &store, &[], NOW + 4).unwrap();
+        assert_eq!(
+            (
+                state.device_id.as_str(),
+                state.sync_generation,
+                state.sync_seq
+            ),
+            ("old", 10, 0)
+        );
+        let on_disk = DeviceIdentity::load(&identity_path).unwrap().unwrap();
+        assert_eq!(
+            (
+                on_disk.device_id.as_str(),
+                on_disk.sync_generation,
+                on_disk.sync_seq
+            ),
+            ("old", 10, 0)
+        );
+        assert!(on_disk.pending_claim.is_none());
+        let mirror: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(mirror["device_id"], "old");
+        assert_eq!(mirror["config"]["overlay_opacity_pct"], 63);
+        assert_eq!(mirror["sync_generation"], 10);
+        assert_eq!(mirror["sync_seq"], 0);
+        let published = decode_snapshot(&fs::read(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            (published.payload.generation, published.payload.seq),
+            (10, 0)
+        );
+        let entries = summaries(&store, "old", "Old");
+        assert_eq!(entries.iter().filter(|d| d.device_id == "old").count(), 1);
+        assert!(entries
+            .iter()
+            .any(|d| d.device_id == "temporary" && d.retired));
+    }
+
+    #[test]
+    fn hints_are_separate_from_v1_and_match_only_within_the_group() {
+        fn hint(group: &str) -> Option<String> {
+            crate::device_identity::machine_hint(group, "12345678-1234-5678-9abc-123456789abc")
+        }
+        let root = TestDir::new();
+        let cfg = root.config("Shared");
+        let peer = StoreHandle::open_in_memory().unwrap();
+        let store = StoreHandle::open_in_memory().unwrap();
+        let mut other = SyncRuntimeState::new("peer".into(), 1, 0);
+        let mut rt = SyncRuntimeState::new("local".into(), 1, 0);
+        let devices = sync_with_hint(&cfg, &mut other, &peer, &[], NOW, true, hint)
+            .unwrap()
+            .active_watch_dir
+            .unwrap();
+        let dir = devices.join("peer");
+        let published = fs::read(dir.join(SNAPSHOT_FILENAME)).unwrap();
+        let strict = decode_snapshot(&published).unwrap();
+        assert!(strict.validate().is_ok());
+        assert!(!String::from_utf8(published).unwrap().contains("machine"));
+        let sidecar = dir.join(MACHINE_HINT);
+        let side: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(
+            side,
+            serde_json::json!({"machine_hint":hint("shared").unwrap()})
+        );
+        let mut scan = || {
+            sync_with_hint(&cfg, &mut rt, &store, &[], NOW + 1, true, hint).unwrap();
+            summaries(&store, "local", "Local")
+                .into_iter()
+                .find(|d| d.device_id == "peer")
+                .unwrap()
+                .same_machine_candidate
+        };
+        assert!(scan());
+        fs::write(
+            &sidecar,
+            serde_json::json!({"machine_hint":hint("other").unwrap()}).to_string(),
+        )
+        .unwrap();
+        assert!(!scan());
+        fs::remove_file(&sidecar).unwrap();
+        assert!(!scan());
+    }
+
+    #[test]
+    fn restart_finishes_claim_after_identity_commit_and_reserved_sequence() {
+        let root = TestDir::new();
+        let data = TestDir::new();
+        let cfg = root.config("Home");
+        let path = data.0.join("config.json");
+        let mut state = crate::config_store::load_state(&path);
+        let previous = state.device_id.clone();
+        state.config.folder_sync = cfg.clone();
+        save_state(&path, &state).unwrap();
+        let id_path = path.with_file_name("device-identity.json");
+        let mut id = DeviceIdentity::load(&id_path).unwrap().unwrap();
+        id.device_id = "claimed".into();
+        id.sync_generation = 10;
+        id.sync_seq = 0;
+        id.pending_claim = Some(PendingClaim {
+            updated_at_ms: NOW,
+            previous_device_id: previous.clone(),
+            group_id: "shared".into(),
+            first_sequence_reserved: true,
+        });
+        id.save(&id_path).unwrap();
+        let recovered = crate::config_store::load_state(&path);
+        assert_eq!(recovered.device_id, "claimed");
+        let mut rt =
+            SyncRuntimeState::from_disk(recovered.device_id, 10, 0, id_path.clone(), false);
+        let store = StoreHandle::open_in_memory().unwrap();
+        let result = sync_folder_once(&cfg, &mut rt, &store, &[], NOW + 1, false).unwrap();
+        assert!(result.published);
+        let id = DeviceIdentity::load(&id_path).unwrap().unwrap();
+        assert!(id.pending_claim.is_none());
+        assert_eq!(id.sync_seq, 1);
+        let mirror: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(mirror["sync_seq"], 1);
+        assert!(summaries(&store, "claimed", "Home")
+            .iter()
+            .any(|d| d.device_id == previous && d.retired));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_identity_replacement_preserves_published_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = TestDir::new();
+        let data = TestDir::new();
+        let cfg = root.config("Home");
+        let config_path = data.0.join("config.json");
+        let state = crate::config_store::load_state(&config_path);
+        let path = config_path.with_file_name("device-identity.json");
+        let mut runtime =
+            SyncRuntimeState::from_disk(state.device_id.clone(), 1, 0, path.clone(), false);
+        let store = StoreHandle::open_in_memory().unwrap();
+        let first = sync_folder_once(&cfg, &mut runtime, &store, &[], NOW, true).unwrap();
+        assert!(first.published);
+        let snapshot = first
+            .active_watch_dir
+            .unwrap()
+            .join(state.device_id)
+            .join(SNAPSHOT_FILENAME);
+        let bytes = fs::read(&snapshot).unwrap();
+        let held = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        seed_local(&store, "new", 24, NOW - 1, vec![]);
+        let blocked = sync_folder_once(&cfg, &mut runtime, &store, &[], NOW + 1, true).unwrap();
+        assert!(!blocked.published && blocked.publication_error.is_some());
+        assert_eq!(fs::read(&snapshot).unwrap(), bytes);
+        drop(held);
+        assert!(
+            sync_folder_once(&cfg, &mut runtime, &store, &[], NOW + 2, true)
+                .unwrap()
+                .published
+        );
+    }
+
+    #[test]
+    fn publication_requires_durable_identity_but_import_continues() {
+        let root = TestDir::new();
+        let data = TestDir::new();
+        let cfg = root.config("Local");
+        let peer = StoreHandle::open_in_memory().unwrap();
+        let store = StoreHandle::open_in_memory().unwrap();
+        let mut other = SyncRuntimeState::new("other".into(), 1, 0);
+        let devices = sync_folder_once(&cfg, &mut other, &peer, &[], NOW, true)
+            .unwrap()
+            .active_watch_dir
+            .unwrap();
+        let mut runtime =
+            SyncRuntimeState::from_disk("local".into(), 1, 0, data.0.join("missing"), false);
+        let result = sync_folder_once(&cfg, &mut runtime, &store, &[], NOW, true).unwrap();
+        assert!(!result.published && result.publication_error.is_some());
+        assert_eq!(result.imported_peers, 1);
+        assert!(!devices.join("local").join(SNAPSHOT_FILENAME).exists());
     }
 
     #[test]
@@ -776,7 +1516,8 @@ mod tests {
         assert_eq!(checked.peer_errors, 1);
         assert_eq!(checked.imported_peers, 1);
         let devices = summaries(&local, "home", "Home");
-        assert_eq!(devices.len(), 3);
+        assert_eq!(devices.len(), 4);
+        assert!(devices.iter().any(|d| d.device_id == "wrong-case" && d.empty_or_orphan_hint));
         let office = devices.iter().find(|d| d.device_id == "office").unwrap();
         assert_eq!(office.status, DeviceSyncStatus::Error);
         assert_eq!(office.selected_range_tokens, 40);
@@ -788,7 +1529,7 @@ mod tests {
             sync_folder_once(&local_cfg, &mut local_rt, &local, &[], NOW + 3, false).unwrap();
         assert_eq!(absent.unchanged_peers, 1);
         assert_eq!(absent.peer_errors, 0);
-        assert_eq!(summaries(&local, "home", "Home").len(), 3);
+        assert_eq!(summaries(&local, "home", "Home").len(), 4);
         fs::write(&path, good).unwrap();
         let restored =
             sync_folder_once(&local_cfg, &mut local_rt, &local, &[], NOW + 4, false).unwrap();
@@ -800,11 +1541,12 @@ mod tests {
 
         let laptop_dir = devices_dir.join("laptop");
         fs::remove_file(laptop_dir.join(SNAPSHOT_FILENAME)).unwrap();
+        if laptop_dir.join(MACHINE_HINT).exists() { fs::remove_file(laptop_dir.join(MACHINE_HINT)).unwrap(); }
         fs::remove_dir(laptop_dir).unwrap();
         let pruned =
             sync_folder_once(&local_cfg, &mut local_rt, &local, &[], NOW + 5, false).unwrap();
         assert_eq!(pruned.unchanged_peers, 1);
-        assert_eq!(summaries(&local, "home", "Home").len(), 2);
+        assert_eq!(summaries(&local, "home", "Home").len(), 3);
 
         let disabled = sync_folder_once(
             &FolderSyncConfig::default(),

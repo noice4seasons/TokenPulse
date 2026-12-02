@@ -74,6 +74,31 @@
       updatedPrefix: '更新于 ',
       devicesTitle: '设备列表与同步状态',
       allDevices: '全部设备',
+      recoveryTitle: '配置恢复与设备身份保护',
+      backupSaved: '原配置已自动备份至 ',
+      pausedPublication: '为保护设备身份，已暂停发布快照：',
+      dismiss: '关闭',
+      candidate: '疑似同机旧设备',
+      retireRecommended: '退役旧设备（推荐）',
+      retire_device: '退役',
+      restore_device: '恢复',
+      claim_device: '认领旧身份',
+      retiredDevices: n => `已退役设备（${n}，已排除统计）`,
+      orphan: '缺少正式快照',
+      published: '最后发布',
+      neverPublished: '无发布记录',
+      history: '历史快照',
+      deduction: '预计从总计扣除',
+      requests: '次请求',
+      retireTitle: '退役这台设备？',
+      retireNote: '将保留当前身份并排除该设备的重复统计。退役可随时撤销，且会同步到同组其他设备。',
+      claimTitle: '认领这台设备的旧身份？',
+      claimNote: '本机将切回这个旧设备 ID，并自动退役当前临时身份。同组其他设备将自动接收新代次快照。',
+      cancel: '取消',
+      working: '处理中…',
+      deviceDone: '设备状态已更新',
+      deviceChanged: '设备状态已变化，请重新选择。',
+      hostBusy: '操作过于频繁，请稍后重试。',
       btnSyncNow: '立即同步',
       colDevice: '设备',
       colSyncStatus: '状态',
@@ -191,6 +216,31 @@
       updatedPrefix: 'Updated ',
       devicesTitle: 'Devices & Sync Status',
       allDevices: 'All Devices',
+      recoveryTitle: 'Configuration recovery and device identity protection',
+      backupSaved: 'Original configuration backed up to ',
+      pausedPublication: 'Snapshot publication paused to protect your device identity: ',
+      dismiss: 'Dismiss',
+      candidate: 'Possible previous identity on this PC',
+      retireRecommended: 'Retire old device (recommended)',
+      retire_device: 'Retire',
+      restore_device: 'Restore',
+      claim_device: 'Claim old identity',
+      retiredDevices: n => `Retired devices (${n}, excluded from totals)`,
+      orphan: 'Missing snapshot',
+      published: 'Last published',
+      neverPublished: 'No publication recorded',
+      history: 'Snapshot history',
+      deduction: 'Estimated reduction in totals',
+      requests: 'requests',
+      retireTitle: 'Retire this device?',
+      retireNote: 'Keep the current identity and exclude this device from totals. You can restore it at any time. The change syncs to other devices in the group.',
+      claimTitle: 'Claim this previous identity?',
+      claimNote: 'This PC will switch to the old device ID and automatically retire its temporary identity. Other devices in the group will receive the new snapshot generation.',
+      cancel: 'Cancel',
+      working: 'Working…',
+      deviceDone: 'Device status updated',
+      deviceChanged: 'Device status changed. Select the device again.',
+      hostBusy: 'Too many requests. Try again in a moment.',
       btnSyncNow: 'Sync Now',
       colDevice: 'Device',
       colSyncStatus: 'Status',
@@ -604,20 +654,133 @@
     });
   }
 
+  let dismissedNotice = null;
+  let confirmation = null;
+  let pendingDevice = null;
+
+  function renderRecovery(notice) {
+    const banner = document.getElementById('recovery-banner');
+    if (!notice) dismissedNotice = null;
+    banner.classList.toggle('hidden', !notice || notice === dismissedNotice);
+    document.getElementById('recovery-message').textContent = (notice || '')
+      .replace('Original saved to ', t('backupSaved'))
+      .replace('Snapshot publication paused: ', t('pausedPublication'));
+  }
+
+  function deviceLabel(dev) {
+    const label = el('span', 'device-name-cell');
+    const id = el('code', 'badge badge-neutral mono', dev.short_id || dev.device_id.slice(-8) || '—');
+    id.title = dev.device_id;
+    label.append(el('span', '', dev.device_name || dev.device_id), id);
+    return label;
+  }
+
+  function publishedText(dev) {
+    const time = dev.last_published_at_ms;
+    return `${t('published')} · ${time ? fmtDateTimeLocal(time) : t('neverPublished')}`;
+  }
+
+  function snapshotUsage(dev) {
+    const cost = (Number(dev.total_cost_micro_usd || 0) / 1e6)
+      .toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+    return `${Number(dev.total_requests || 0).toLocaleString()} ${t('requests')} · ${Number(dev.total_tokens || 0).toLocaleString()} Token · $${cost}`;
+  }
+
+  function eligible(dev, action) {
+    if (!dev || dev.is_local) return false;
+    if (action === 'restore_device') return dev.retired;
+    return !dev.retired && (action !== 'claim_device' || dev.same_machine_candidate === true);
+  }
+
+  function submitDevice(action, dev) {
+    if (pendingDevice) return;
+    document.getElementById('device-action-error').classList.add('hidden');
+    pendingDevice = { action, id: dev.device_id };
+    renderDevices(uiState.snapshot);
+    const confirm = document.getElementById('confirm-device');
+    document.getElementById('cancel-device').setAttribute('data-i18n', 'dismiss');
+    document.getElementById('cancel-device').textContent = t('dismiss');
+    confirm.disabled = true;
+    confirm.textContent = t('working');
+    postToHost(action, { device_id: dev.device_id });
+  }
+
+  function deviceButton(action, dev, label = action) {
+    const button = el('button', 'action-btn action-btn-sm', t(label));
+    button.disabled = Boolean(pendingDevice);
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      if (pendingDevice) return;
+      if (action === 'restore_device') {
+        submitDevice(action, dev);
+        return;
+      }
+      const sync = uiState.config.folder_sync;
+      confirmation = { action, id: dev.device_id, dir: sync.sync_dir, group: sync.group_id };
+      const retiring = action === 'retire_device';
+      document.getElementById('device-dialog-title').textContent = t(retiring ? 'retireTitle' : 'claimTitle');
+      document.getElementById('device-dialog-target').replaceChildren(deviceLabel(dev));
+      document.getElementById('device-dialog-published').textContent = publishedText(dev);
+      const impact = document.getElementById('device-dialog-impact');
+      impact.hidden = !retiring;
+      impact.textContent = retiring ? `${t('deduction')} · ${snapshotUsage(dev)}` : '';
+      document.getElementById('device-dialog-note').textContent = t(retiring ? 'retireNote' : 'claimNote');
+      const confirm = document.getElementById('confirm-device');
+      document.getElementById('cancel-device').setAttribute('data-i18n', 'cancel');
+      document.getElementById('cancel-device').textContent = t('cancel');
+      confirm.textContent = t(action);
+      confirm.disabled = false;
+      document.getElementById('device-dialog').showModal();
+    });
+    return button;
+  }
+
+  function renderDeviceGroups(devices, retired, syncEnabled) {
+    const cards = document.getElementById('machine-candidates');
+    cards.replaceChildren();
+    for (const dev of devices.filter(dev => syncEnabled && eligible(dev, 'claim_device'))) {
+      const card = el('div', 'device-entry device-candidate');
+      const info = el('div');
+      info.append(el('strong', '', t('candidate')), document.createTextNode(' · '),
+        deviceLabel(dev), el('div', 'device-meta', publishedText(dev)));
+      const actions = el('div', 'device-actions');
+      actions.append(deviceButton('retire_device', dev, 'retireRecommended'), deviceButton('claim_device', dev));
+      card.append(info, actions);
+      cards.appendChild(card);
+    }
+    document.getElementById('retired-devices').classList.toggle('hidden', !retired.length);
+    document.getElementById('retired-heading').textContent = t('retiredDevices')(retired.length);
+    const list = document.getElementById('retired-list');
+    list.replaceChildren();
+    for (const dev of retired) {
+      const row = el('div', 'device-entry');
+      const info = el('div');
+      info.append(deviceLabel(dev), el('div', 'device-meta', `${t('history')} · ${snapshotUsage(dev)}`));
+      if (dev.empty_or_orphan_hint) info.appendChild(el('span', 'badge badge-warn', t('orphan')));
+      row.appendChild(info);
+      if (syncEnabled) row.appendChild(deviceButton('restore_device', dev));
+      list.appendChild(row);
+    }
+  }
+
   function renderDevices(snap) {
     const syncCfg = uiState.config.folder_sync || {};
     const syncEnabled = Boolean(syncCfg.enabled && syncCfg.sync_dir);
-    const devices = Array.isArray(snap.devices) ? snap.devices : [];
+    const all = Array.isArray(snap.devices) ? snap.devices : [];
+    const devices = all.filter(d => !d.retired);
+    const activeCount = snap.active_device_count ?? devices.filter(d => d.is_local || !d.empty_or_orphan_hint).length;
+    renderRecovery(snap.config_recovery_notice);
+    renderDeviceGroups(devices, all.filter(d => d.retired), syncEnabled);
     const pill = document.getElementById('sync-status-badge');
 
     if (syncEnabled) {
       if (snap.sync_error) {
         pill.className = 'badge badge-warn sync-pill';
-        pill.textContent = `${t('statusError')} · ${devices.length} ${t('syncDevicesCount')}`;
+        pill.textContent = `${t('statusError')} · ${activeCount} ${t('syncDevicesCount')}`;
         pill.title = snap.sync_error;
       } else {
         pill.className = 'badge badge-ok sync-pill';
-        pill.textContent = `${t('syncModeFolder')} · ${devices.length} ${t('syncDevicesCount')}`;
+        pill.textContent = `${t('syncModeFolder')} · ${activeCount} ${t('syncDevicesCount')}`;
         pill.title = syncCfg.sync_dir || '';
       }
     } else {
@@ -627,7 +790,7 @@
     }
 
     const errBanner = document.getElementById('sync-error-banner');
-    if (syncEnabled && snap.sync_error) {
+    if (snap.sync_error) {
       errBanner.textContent = snap.sync_error;
       errBanner.classList.remove('hidden');
     } else {
@@ -681,11 +844,12 @@
       });
 
       const tdName = el('td');
-      const nameWrap = el('div', 'device-name-cell');
-      nameWrap.appendChild(el('span', '', dev.device_name || dev.device_id));
+      const nameWrap = deviceLabel(dev);
       if (dev.is_local) {
         nameWrap.appendChild(el('span', 'badge badge-codex', t('deviceLocalBadge')));
       }
+      if (dev.empty_or_orphan_hint) nameWrap.appendChild(el('span', 'badge badge-warn', t('orphan')));
+      if (syncEnabled && !dev.is_local) nameWrap.appendChild(deviceButton('retire_device', dev));
       tdName.appendChild(nameWrap);
 
       const tdStatus = el('td');
@@ -954,6 +1118,32 @@
   }
 
   function bindUi() {
+    document.getElementById('dismiss-recovery').addEventListener('click', () => {
+      dismissedNotice = uiState.snapshot?.config_recovery_notice;
+      renderRecovery(dismissedNotice);
+    });
+    const dialog = document.getElementById('device-dialog');
+    document.getElementById('cancel-device').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => { confirmation = null; });
+    dialog.addEventListener('click', event => {
+      if (event.target !== dialog) return;
+      const r = dialog.getBoundingClientRect();
+      if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
+        dialog.close();
+      }
+    });
+    document.getElementById('confirm-device').addEventListener('click', () => {
+      if (!confirmation || pendingDevice) return;
+      const { action, id, dir, group } = confirmation;
+      const dev = uiState.snapshot?.devices.find(d => d.device_id === id);
+      const sync = uiState.config.folder_sync;
+      if (!sync.enabled || sync.sync_dir !== dir || sync.group_id !== group || !eligible(dev, action)) {
+        dialog.close();
+        showToast(t('deviceChanged'));
+        return;
+      }
+      submitDevice(action, dev);
+    });
     document.querySelectorAll('[data-filter]').forEach(btn => {
       btn.addEventListener('click', () => {
         uiState.provider = btn.getAttribute('data-filter');
@@ -1084,9 +1274,15 @@
 
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.addEventListener('message', event => {
-        const msg = event.data;
+        let msg = event.data;
         if (!msg || typeof msg !== 'object' || msg.protocol_version !== PROTOCOL_VERSION) return;
+        if (msg.type === 'command_busy' && pendingDevice) {
+          const rejected = JSON.parse(msg.request);
+          msg = { type: 'device_result', action: rejected?.command, device_id: rejected?.payload?.device_id,
+            ok: false, error: t('hostBusy') };
+        }
         if (msg.type === 'snapshot' && msg.snapshot) {
+          if (pendingDevice?.finished) pendingDevice = null;
           uiState.snapshot = msg.snapshot;
           uiState.deviceId = msg.snapshot.selected_device_id ?? null;
           if (msg.config) {
@@ -1100,6 +1296,19 @@
             };
           }
           render();
+        } else if (msg.type === 'device_result' && pendingDevice
+            && msg.action === pendingDevice.action && msg.device_id === pendingDevice.id) {
+          if (dialog.open) dialog.close();
+          if (msg.ok) {
+            pendingDevice.finished = true;
+            showToast(t('deviceDone'));
+          } else {
+            pendingDevice = null;
+            const error = document.getElementById('device-action-error');
+            error.textContent = msg.error;
+            error.classList.remove('hidden');
+            renderDevices(uiState.snapshot);
+          }
         } else if (msg.type === 'toast' && typeof msg.message === 'string') {
           showToast(msg.message);
         } else if (msg.type === 'update_status' && msg.status && typeof msg.status === 'object') {

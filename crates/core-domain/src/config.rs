@@ -1,4 +1,19 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+// AppConfig is the existing IPC input type. Disk loading collects extension fields
+// separately so that adding forward compatibility cannot loosen command validation.
+fn strict_extensions<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Value>, D::Error> {
+    let fields = BTreeMap::<String, Value>::deserialize(d)?;
+    if let Some(key) = fields.keys().next() {
+        return Err(serde::de::Error::custom(format!(
+            "unknown config field {key}"
+        )));
+    }
+    Ok(fields)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     Dark,
@@ -23,19 +38,38 @@ pub enum TaskbarPosition {
     Right,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CodexConfig {
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "strict_extensions"
+    )]
+    pub extra: BTreeMap<String, Value>,
     pub enabled: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AntigravityConfig {
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "strict_extensions"
+    )]
+    pub extra: BTreeMap<String, Value>,
     pub enabled: bool,
     pub poll_interval_secs: u32,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct FolderSyncConfig {
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "strict_extensions"
+    )]
+    pub extra: BTreeMap<String, Value>,
     pub enabled: bool,
     pub sync_dir: Option<String>,
     pub device_name: String,
@@ -45,6 +79,7 @@ pub struct FolderSyncConfig {
 impl Default for FolderSyncConfig {
     fn default() -> Self {
         Self {
+            extra: BTreeMap::new(),
             enabled: false,
             sync_dir: None,
             device_name: String::new(),
@@ -85,8 +120,15 @@ impl FolderSyncConfig {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AppConfig {
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "strict_extensions"
+    )]
+    pub extra: BTreeMap<String, Value>,
     pub theme: Theme,
     pub language: Language,
     pub display_placement: DisplayPlacement,
@@ -106,6 +148,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            extra: BTreeMap::new(),
             theme: Theme::Dark,
             language: Language::ZhCn,
             display_placement: DisplayPlacement::Taskbar,
@@ -116,8 +159,12 @@ impl Default for AppConfig {
             start_on_login: false,
             auto_update: false,
             refresh_pricing_on_startup: false,
-            codex: CodexConfig { enabled: true },
+            codex: CodexConfig {
+                enabled: true,
+                extra: BTreeMap::new(),
+            },
             antigravity: AntigravityConfig {
+                extra: BTreeMap::new(),
                 enabled: true,
                 poll_interval_secs: 90,
             },
@@ -128,6 +175,13 @@ impl Default for AppConfig {
     }
 }
 impl AppConfig {
+    pub fn copy_extensions_from(&mut self, source: &Self) {
+        self.extra.clone_from(&source.extra);
+        self.codex.extra.clone_from(&source.codex.extra);
+        self.antigravity.extra.clone_from(&source.antigravity.extra);
+        self.folder_sync.extra.clone_from(&source.folder_sync.extra);
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.overlay_opacity_pct = self.overlay_opacity_pct.clamp(30, 100);
         self.antigravity.poll_interval_secs = self.antigravity.poll_interval_secs.clamp(60, 300);
