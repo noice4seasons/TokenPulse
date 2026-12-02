@@ -87,8 +87,6 @@ impl FolderSyncConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
-    #[serde(default)]
-    pub sticky_note: StickyNoteConfig,
     pub theme: Theme,
     pub language: Language,
     pub display_placement: DisplayPlacement,
@@ -108,7 +106,6 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            sticky_note: StickyNoteConfig::default(),
             theme: Theme::Dark,
             language: Language::ZhCn,
             display_placement: DisplayPlacement::Taskbar,
@@ -132,13 +129,6 @@ impl Default for AppConfig {
 }
 impl AppConfig {
     pub fn sanitized(mut self) -> Self {
-        self.sticky_note.opacity = if self.sticky_note.opacity.is_finite() {
-            self.sticky_note.opacity.clamp(0.45, 1.)
-        } else {
-            0.90
-        };
-        self.sticky_note.offset_dip_x = self.sticky_note.offset_dip_x.filter(|x| x.is_finite());
-        self.sticky_note.offset_dip_y = self.sticky_note.offset_dip_y.filter(|y| y.is_finite());
         self.overlay_opacity_pct = self.overlay_opacity_pct.clamp(30, 100);
         self.antigravity.poll_interval_secs = self.antigravity.poll_interval_secs.clamp(60, 300);
         self.folder_sync = self.folder_sync.sanitized();
@@ -147,62 +137,3 @@ impl AppConfig {
         self
     }
 }
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StickyZOrder {
-    #[default]
-    DesktopBottom,
-    AlwaysOnTop,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StickyNoteConfig {
-    pub enabled: bool,
-    pub z_order: StickyZOrder,
-    pub collapsed: bool,
-    pub opacity: f32,
-    pub monitor_id: Option<String>,
-    pub offset_dip_x: Option<f32>,
-    pub offset_dip_y: Option<f32>,
-    pub fallback_px_x: Option<i32>,
-    pub fallback_px_y: Option<i32>,
-}
-impl Default for StickyNoteConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            z_order: StickyZOrder::DesktopBottom,
-            collapsed: false,
-            opacity: 0.90,
-            monitor_id: None,
-            offset_dip_x: None,
-            offset_dip_y: None,
-            fallback_px_x: None,
-            fallback_px_y: None,
-        }
-    }
-}
-impl PartialEq for StickyNoteConfig {
-    fn eq(&self, other: &Self) -> bool {
-        fn bits(x: f32) -> u32 {
-            if x == 0.0 {
-                0
-            } else if x.is_nan() {
-                f32::NAN.to_bits()
-            } else {
-                x.to_bits()
-            }
-        }
-        self.enabled == other.enabled
-            && self.z_order == other.z_order
-            && self.collapsed == other.collapsed
-            && bits(self.opacity) == bits(other.opacity)
-            && self.monitor_id == other.monitor_id
-            && self.offset_dip_x.map(bits) == other.offset_dip_x.map(bits)
-            && self.offset_dip_y.map(bits) == other.offset_dip_y.map(bits)
-            && self.fallback_px_x == other.fallback_px_x
-            && self.fallback_px_y == other.fallback_px_y
-    }
-}
-impl Eq for StickyNoteConfig {}

@@ -23,8 +23,6 @@ pub enum TrayIconState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenDetail,
-    ToggleSticky,
-    ImportProjects,
     ToggleOverlay,
     SetPlacement(DisplayPlacement),
     SetTaskbarPosition(TaskbarPosition),
@@ -40,7 +38,6 @@ pub enum TrayCommand {
 }
 #[derive(Clone, Copy, Default)]
 pub struct TrayMenuState {
-    pub sticky_visible: bool,
     pub overlay_visible: bool,
     pub placement: DisplayPlacement,
     pub taskbar_position: TaskbarPosition,
@@ -366,8 +363,6 @@ impl TrayHost {
         unsafe {
             let menu = Menu(CreatePopupMenu()?);
             let entries = [
-                Item::Cmd(ToggleSticky, "显示/隐藏项目进度贴", "Show project sticky note", flags.sticky_visible),
-                Item::Cmd(ImportProjects, "从剪贴板导入项目进展", "Import projects from clipboard", false),
                 Item::Cmd(OpenDetail, "打开详情面板", "Open detail dashboard", false),
                 Item::Cmd(
                     ToggleOverlay,

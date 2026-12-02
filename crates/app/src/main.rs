@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config_store;
-mod project_notes_store;
 mod desktop;
 mod export_dialog;
 mod folder_sync;
@@ -19,7 +18,7 @@ use std::{
 use tokenpulse_provider_antigravity::AntigravityRoots;
 use tokenpulse_provider_codex::CodexRoots;
 
-const USAGE: &str = "tokenpulse [--verify-codex | --verify-all | --bench-desktop-ms <ms> [--bench-tray-only | --bench-sticky-note]] [--codex-home <dir>] [--antigravity-brain <dir>] [--db <path>]";
+const USAGE: &str = "tokenpulse [--verify-codex | --verify-all | --bench-desktop-ms <ms> [--bench-tray-only]] [--codex-home <dir>] [--antigravity-brain <dir>] [--db <path>]";
 
 fn db_files(path: &Path) -> [PathBuf; 3] {
     ["", "-wal", "-shm"].map(|suffix| {
@@ -48,7 +47,6 @@ fn run() -> Result<bool, String> {
     let mut verify = false;
     let mut verify_all = false;
     let mut bench_ms: Option<u64> = None;
-    let mut bench_sticky = false;
     let mut bench_tray_only = false;
     let mut home = None;
     let mut ag_brain = None;
@@ -66,7 +64,6 @@ fn run() -> Result<bool, String> {
                     .ok_or(USAGE)?;
                 bench_ms = Some(raw.parse::<u64>().map_err(|_| USAGE)?);
             }
-            Some("--bench-sticky-note") if !bench_sticky => bench_sticky = true,
             Some("--bench-tray-only") if !bench_tray_only => bench_tray_only = true,
             Some("--codex-home" | "--antigravity-brain" | "--db") => {
                 let slot = if flag == "--db" {
@@ -87,9 +84,8 @@ fn run() -> Result<bool, String> {
             _ => return Err(USAGE.into()),
         }
     }
-    if bench_sticky && (bench_tray_only || bench_ms.is_none()) {return Err(USAGE.into());}
     if let Some(ms) = bench_ms {
-        desktop::run_bench(bench_tray_only, bench_sticky, ms)?;
+        desktop::run_bench(bench_tray_only, ms)?;
         return Ok(true);
     }
     if !verify && !verify_all {

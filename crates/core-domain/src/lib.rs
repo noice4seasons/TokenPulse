@@ -3,7 +3,6 @@ pub mod config;
 pub mod dto;
 pub mod models;
 pub mod pricing;
-pub mod project_notes;
 pub mod quota;
 pub mod sync;
 
