@@ -110,10 +110,20 @@ impl Default for PersistedState {
 pub fn load_state(path: &Path) -> PersistedState {
     let raw = fs::read(path).ok();
     let existed = raw.is_some();
-    let mut state: PersistedState = raw
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default();
     let mut dirty = false;
+    let mut state: PersistedState = raw
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|mut val| {
+            let stripped = val
+                .get_mut("config")
+                .and_then(|c| c.as_object_mut())
+                .and_then(|obj| obj.remove("sticky_note"))
+                .is_some();
+            let parsed = serde_json::from_value(val).ok()?;
+            dirty = stripped;
+            Some(parsed)
+        })
+        .unwrap_or_default();
     if existed && state.config_schema_version < CURRENT_CONFIG_SCHEMA {
         // V1.0 defaulted offline Antigravity to false with no UI switch and had only Floating mode.
         state.config.antigravity.enabled = true;
