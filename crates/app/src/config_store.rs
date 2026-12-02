@@ -54,6 +54,7 @@ pub struct AppPaths {
     #[allow(dead_code)]
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
+    pub project_notes_path: PathBuf,
     pub db_path: PathBuf,
     pub webview_udf_dir: PathBuf,
 }
@@ -65,11 +66,14 @@ impl AppPaths {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or("LOCALAPPDATA must be a nonempty absolute path")?;
-        let data_dir = base.join("TokenPulse");
+        Self::in_directory(base.join("TokenPulse"))
+    }
+    pub fn in_directory(data_dir: PathBuf) -> Result<Self, String> {
         let webview_udf_dir = data_dir.join("webview2");
         fs::create_dir_all(&webview_udf_dir).map_err(|e| e.to_string())?;
         Ok(Self {
             config_path: data_dir.join("config.json"),
+            project_notes_path: data_dir.join("project-notes.json"),
             db_path: data_dir.join("usage.db"),
             data_dir,
             webview_udf_dir,
@@ -177,4 +181,18 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
     atomic_write(path, &bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn schema_two_without_sticky_settings_keeps_user_preferences() {
+        let saved: PersistedState = serde_json::from_str(r#"{"config_schema_version":2,"config":{"theme":"Light","overlay_opacity_pct":65},"overlay_visible":false}"#).unwrap();
+        assert_eq!(saved.config_schema_version, CURRENT_CONFIG_SCHEMA);
+        assert_eq!(saved.config.theme, tokenpulse_core_domain::config::Theme::Light);
+        assert_eq!(saved.config.overlay_opacity_pct,65);
+        assert!(!saved.overlay_visible);
+        assert_eq!(saved.config.sticky_note, Default::default());
+    }
 }

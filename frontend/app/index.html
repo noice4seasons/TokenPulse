@@ -15,6 +15,7 @@
           <img src="./logo.svg" alt="TokenPulse">
           <span>TokenPulse</span>
         </div>
+        <nav class="ctrl-group" aria-label="Views"><button id="view-overview" type="button" class="action-btn"><span data-note-zh="统计概览" data-note-en="Overview">统计概览</span></button><button id="view-notes" type="button" class="action-btn"><span data-note-zh="项目进度" data-note-en="Notes">项目进度</span></button></nav>
         <span id="sync-status-badge" class="badge badge-neutral sync-pill" role="button" tabindex="0"></span>
         <span id="status-toast" class="status-toast" aria-live="polite"></span>
       </div>
@@ -37,7 +38,41 @@
       </div>
     </header>
 
-    <main class="detail-body">
+    <section id="notes-panel" class="detail-body hidden">
+      <div class="notes-tools"><label><input id="notes-visible" type="checkbox"> <span data-note-zh="显示桌面贴" data-note-en="Show sticky note">显示桌面贴</span></label>
+        <button id="notes-new" type="button" class="action-btn"><span data-note-zh="新建项目" data-note-en="New project">新建项目</span></button> <button id="notes-import" type="button" class="action-btn"><span data-note-zh="导入 Markdown / JSON" data-note-en="Import Markdown / JSON">导入 Markdown / JSON</span></button>
+      </div>
+      <div id="notes-warning" role="alert" hidden></div>
+      <div id="notes-message" role="status"></div>
+      <div class="notes-columns">
+        <div id="notes-list"></div>
+        <form id="note-form" class="card"><fieldset id="note-fields" disabled>
+          <label><span data-note-zh="项目名称" data-note-en="Project name">项目名称</span><input id="note-name" required></label>
+          <div class="notes-tools"><label><span data-note-zh="状态" data-note-en="Status">状态</span><select id="note-status"><option value="Active" data-note-zh="进行中" data-note-en="Active">进行中</option><option value="Review" data-note-zh="待验证" data-note-en="Review">待验证</option><option value="Blocked" data-note-zh="阻塞" data-note-en="Blocked">阻塞</option><option value="Paused" data-note-zh="暂停" data-note-en="Paused">暂停</option><option value="Done" data-note-zh="已收尾" data-note-en="Done">已收尾</option></select></label>
+          <label><span data-note-zh="进度 %" data-note-en="Progress %">进度 %</span><input id="note-progress" type="number" min="0" max="100" step="1"></label></div>
+          <label><span data-note-zh="当前进展" data-note-en="Current progress">当前进展</span><textarea id="note-current" rows="3"></textarea></label>
+          <label><span data-note-zh="下一步推进" data-note-en="Next steps">下一步推进</span></label><div id="note-steps"></div><button id="note-add-step" type="button" class="action-btn"><span data-note-zh="添加一步" data-note-en="Add step">添加一步</span></button>
+          <label><span data-note-zh="备注 / 阻塞点" data-note-en="Note / blocker">备注 / 阻塞点</span><input id="note-remark"></label>
+          <div class="notes-tools"><button class="action-btn" type="submit"><span data-note-zh="保存项目" data-note-en="Save project">保存项目</span></button><button id="note-reload" type="button" class="action-btn"><span data-note-zh="重新加载" data-note-en="Reload">重新加载</span></button></div>
+        </fieldset></form>
+      </div>
+      <dialog id="note-import-dialog" class="notes-dialog">
+        <h2><span data-note-zh="导入项目进展" data-note-en="Import project updates">导入项目进展</span></h2>
+        <button id="note-paste" type="button" class="action-btn"><span data-note-zh="从剪贴板一键导入" data-note-en="Import from clipboard">从剪贴板一键导入</span></button>
+        <label><span data-note-zh="Markdown / JSON 文本" data-note-en="Markdown / JSON text">Markdown / JSON 文本</span><textarea id="note-source" rows="5"></textarea></label>
+        <button id="note-submit-text" type="button" class="action-btn"><span data-note-zh="导入文本" data-note-en="Import text">导入文本</span></button>
+        <pre>项目: TokenPulse
+状态: 进行中
+进度: 65%
+当前进展: 已完成初稿
+下一步: 验证桌面体验
+备注: 等待反馈</pre><button id="note-copy" type="button" class="action-btn"><span data-note-zh="复制模板" data-note-en="Copy template">复制模板</span></button>
+        <p><span data-note-zh="JSON 支持单项目、数组或 projects 对象。" data-note-en="JSON accepts a project, an array, or a projects wrapper.">JSON 支持单项目、数组或 projects 对象。</span></p>
+        <div id="import-message" role="status"></div><button id="note-import-close" type="button" class="action-btn"><span data-note-zh="关闭" data-note-en="Close">关闭</span></button>
+      </dialog>
+      <dialog id="note-delete-dialog" class="notes-dialog"><p id="note-delete-title"></p><button id="note-delete-ok" type="button" class="action-btn"><span data-note-zh="确认删除" data-note-en="Delete project">确认删除</span></button> <button id="note-delete-cancel" type="button" class="action-btn"><span data-note-zh="取消" data-note-en="Cancel">取消</span></button></dialog>
+    </section>
+    <main class="detail-body" id="overview-panel">
       <!-- KPI Row -->
       <section class="kpi-grid">
         <article class="card">

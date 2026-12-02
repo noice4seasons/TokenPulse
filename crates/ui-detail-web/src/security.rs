@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
-use tokenpulse_core_domain::{config::AppConfig, dto::PROTOCOL_VERSION};
+use tokenpulse_core_domain::{config::AppConfig, dto::*};
 
 pub fn is_allowed_top_level_navigation(url: &str) -> bool {
     matches!(url.strip_prefix(APP_ORIGIN), Some("/" | "/index.html"))
@@ -13,6 +13,15 @@ pub fn is_allowed_top_level_navigation(url: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostCommand {
+    ProjectsGet,
+    ProjectSave(SaveProjectPayload),
+    ProjectDelete(DeleteProjectPayload),
+    ProjectsReorder(ReorderProjectsPayload),
+    ProjectsSetActive(SetActiveProjectPayload),
+    ProjectsImportClipboard,
+    ProjectsImportText(ImportTextPayload),
+    ProjectsCopyTemplate,
+    StickyNoteToggle(StickyTogglePayload),
     Ready,
     Refresh,
     Filter {
@@ -115,6 +124,30 @@ pub fn validate_incoming_message(
     // Deserialize typed payloads directly from the original bytes. Going through
     // a JSON map would silently overwrite duplicate config and filter fields.
     match msg.command.as_str() {
+        "project_save" => Ok(HostCommand::ProjectSave(payload(
+            raw_json,
+            msg.payload.as_ref(),
+        )?)),
+        "project_delete" => Ok(HostCommand::ProjectDelete(payload(
+            raw_json,
+            msg.payload.as_ref(),
+        )?)),
+        "projects_reorder" => Ok(HostCommand::ProjectsReorder(payload(
+            raw_json,
+            msg.payload.as_ref(),
+        )?)),
+        "projects_set_active" => Ok(HostCommand::ProjectsSetActive(payload(
+            raw_json,
+            msg.payload.as_ref(),
+        )?)),
+        "projects_import_text" => Ok(HostCommand::ProjectsImportText(payload(
+            raw_json,
+            msg.payload.as_ref(),
+        )?)),
+        "sticky_note_toggle" => Ok(HostCommand::StickyNoteToggle(payload(
+            raw_json,
+            msg.payload.as_ref(),
+        )?)),
         "filter" => {
             let Filter {
                 provider,
@@ -151,6 +184,9 @@ pub fn validate_incoming_message(
         )),
         name => {
             let command = match name {
+                "projects_get" => HostCommand::ProjectsGet,
+                "projects_import_clipboard" => HostCommand::ProjectsImportClipboard,
+                "projects_copy_template" => HostCommand::ProjectsCopyTemplate,
                 "ready" => HostCommand::Ready,
                 "refresh" => HostCommand::Refresh,
                 "export_json" => HostCommand::ExportJson,
@@ -180,7 +216,11 @@ fn payload<T: serde::de::DeserializeOwned>(
     let fields = value
         .and_then(Value::as_object)
         .ok_or(SecurityRejectReason::InvalidPayload)?;
-    if fields.values().any(Value::is_array) {
+    if fields
+        .iter()
+        .any(|(k, v)| v.is_array() && k != "ordered_ids")
+        || fields.get("input").is_some_and(|v| !v.is_object())
+    {
         return Err(SecurityRejectReason::InvalidPayload);
     }
     serde_json::from_str::<Envelope<T>>(raw)

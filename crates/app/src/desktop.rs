@@ -1,3 +1,7 @@
+#[path="desktop_projects.rs"]
+mod projects;
+use tokenpulse_core_domain::project_notes::ProjectNotesStoreData;
+use native::sticky_note::{self, StickyNoteWindow};
 use crate::{
     config_store::{default_device_name, load_state, save_state, AppPaths, PersistedState},
     export_dialog::{pick_sync_folder, save_export},
@@ -393,6 +397,7 @@ enum Event {
     Export(u64, Arc<AtomicBool>, ExportFormat, Box<ExactRange>),
     Web(u64, HostCommand),
     Tray(isize),
+    StickyAction(usize),
     OverlayAction(usize),
     Open,
     Power,
@@ -950,6 +955,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         };
         let event = if msg == TRAY_MESSAGE {
             Event::Tray(lp.0)
+        } else if msg == sticky_note::MESSAGE {
+            Event::StickyAction(wp.0)
         } else if msg == WM_OVERLAY_ACTION {
             Event::OverlayAction(wp.0)
         } else if msg != 0 && msg == route.activate {
@@ -1090,6 +1097,10 @@ struct Desktop {
     paths: AppPaths,
     state: PersistedState,
     tray: Option<TrayHost>,
+    projects: ProjectNotesStoreData,
+    store_error: Option<String>,
+    sticky: Option<StickyNoteWindow>,
+    open_projects: bool,
     overlay: Option<OverlayWindow>,
     detail: Option<DetailWindowHost>,
     detail_session: u64,
@@ -1288,12 +1299,13 @@ impl Desktop {
             next.config.folder_sync.device_name = default_device_name();
         }
         self.state = next;
-        if let Err(e) = self.setup_overlay().and_then(|()| self.persist()) {
+        if let Err(e) = self.setup_overlay().and_then(|()| self.refresh_sticky(false)).and_then(|()| self.persist()) {
             self.state = before;
             if let Some(exe) = &exe {
                 native::autostart::set_enabled(self.state.config.start_on_login, exe)?;
             }
             self.setup_overlay()?;
+            self.refresh_sticky(false)?;
             return Err(e);
         }
         if providers_changed || sync_changed {
@@ -1469,6 +1481,7 @@ impl Desktop {
         if self.detail.as_ref().is_some_and(|host| host.is_closed()) {
             let closed = self.detail.take().unwrap();
             self.ready = false;
+            self.open_projects = false;
             self.view_revision += 1;
             if let Some(e) = closed.take_close_error() {
                 return Err(err(e));
@@ -1550,6 +1563,8 @@ impl Desktop {
                 self.tray_status()?;
                 return Ok(true);
             }
+            TrayCommand::ToggleSticky => {self.set_sticky_visible(!next.config.sticky_note.enabled)?;return Ok(true);}
+            TrayCommand::ImportProjects => {self.project_command(HostCommand::ProjectsImportClipboard,true)?;return Ok(true);}
             TrayCommand::ToggleOverlay => next.overlay_visible = !next.overlay_visible,
             TrayCommand::SetPlacement(placement) => {
                 next.config.display_placement = placement;
@@ -1593,6 +1608,7 @@ impl Desktop {
     }
     fn menu_flags(&self) -> TrayMenuState {
         TrayMenuState {
+            sticky_visible: self.state.config.sticky_note.enabled,
             overlay_visible: self.state.overlay_visible,
             placement: self.state.config.display_placement,
             taskbar_position: self.state.config.taskbar_position,
@@ -1662,8 +1678,10 @@ impl Desktop {
     }
     fn web(&mut self, cmd: HostCommand) -> AppResult<()> {
         match cmd {
+            HostCommand::ProjectsGet => self.push_projects()?,
             HostCommand::Ready => {
                 self.ready = true;
+                if std::mem::take(&mut self.open_projects) {if let Some(d)=&self.detail {d.open_projects_tab().map_err(err)?;}}
                 self.push_update_status();
                 self.read_detail(None)?;
             }
@@ -1680,12 +1698,13 @@ impl Desktop {
                 self.view_revision += 1;
                 self.read_detail(None)?;
             }
-            HostCommand::UpdateConfig(config) => {
+            HostCommand::UpdateConfig(mut config) => {
                 let mut next = self.state.clone();
                 let placement_changed =
                     config.display_placement != next.config.display_placement;
                 let taskbar_position_changed =
                     config.taskbar_position != next.config.taskbar_position;
+                config.sticky_note = next.config.sticky_note.clone();
                 next.config = config;
                 if taskbar_position_changed {
                     next.taskbar_offset_x = None;
@@ -1698,6 +1717,9 @@ impl Desktop {
                 }
                 self.apply(next)?;
             }
+            HostCommand::ProjectSave(_) | HostCommand::ProjectDelete(_) | HostCommand::ProjectsSetActive(_) |
+            HostCommand::ProjectsReorder(_) | HostCommand::ProjectsImportClipboard | HostCommand::ProjectsImportText(_) |
+            HostCommand::ProjectsCopyTemplate | HostCommand::StickyNoteToggle(_) => self.project_command(cmd,false)?,
             HostCommand::PickSyncFolder => {
                 let title = if self.state.config.language == Language::ZhCn {
                     "选择坚果云 / 本地同步目录"
@@ -1975,6 +1997,7 @@ impl Desktop {
                 self.web(cmd)?
             }
             Event::Tray(lp) if !self.bench => return self.tray_click(lp),
+            Event::StickyAction(action) if !self.bench => self.sticky_action(action)?,
             Event::OverlayAction(action) if !self.bench => return self.overlay_action(action),
             Event::Open if !self.bench => self.open_detail()?,
             Event::Power => self.tray_status()?,
@@ -2038,6 +2061,8 @@ fn pump(
     duration: Option<Duration>,
 ) -> AppResult<Option<serde_json::Value>> {
     let mut first_frame = None;
+    let commits=|app:&Desktop| (app.overlay.as_ref().map_or(0,OverlayWindow::present_commit_count),app.sticky.as_ref().map_or(0,StickyNoteWindow::present_commit_count));
+    let mut baseline=(0,0);
     let mut timer_armed = false;
     loop {
         if let Err(e) = app.reap() {
@@ -2066,13 +2091,25 @@ fn pump(
                 Err(e) => app.report_error(&e),
             }
             if initial {
+                baseline=commits(app);
                 first_frame = Some(Instant::now());
             }
         }
         if let (Some(first), Some(target)) = (first_frame, duration) {
             let elapsed = first.elapsed();
             if elapsed >= target {
-                return bench_sample(app, first.duration_since(started), elapsed).map(Some);
+                let mut sample=bench_sample(app,first.duration_since(started),elapsed)?;
+                if app.state.config.sticky_note.enabled {
+                    let end=commits(app);
+                    sample["sticky_active"]=app.sticky.as_ref().is_some_and(StickyNoteWindow::is_visible).into();
+                    sample["sticky_present_commits"]=end.1.into();
+                    sample["overlay_start_commits"]=baseline.0.into();
+                    sample["sticky_start_commits"]=baseline.1.into();
+                    sample["overlay_idle_delta"]=(end.0-baseline.0).into();
+                    sample["sticky_idle_delta"]=(end.1-baseline.1).into();
+                    if sample["sticky_active"]!=true || sample["overlay_active"]!=true || baseline.0==0 || baseline.1==0 || end!=baseline {return Err(format!("dual window idle check failed: {sample}"));}
+                }
+                return Ok(Some(sample));
             }
             if !timer_armed {
                 let tick = (target - elapsed).as_millis().clamp(1, 0x7fff_ffff) as u32;
@@ -2104,7 +2141,7 @@ fn pump(
     }
 }
 
-fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
+fn run(bench: Option<(bool, bool, Duration)>) -> AppResult<()> {
     let started = Instant::now();
     native::enable_per_monitor_dpi_v2().map_err(err)?;
     unsafe {
@@ -2141,10 +2178,19 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
             },
         }))
     });
-    let paths = AppPaths::discover()?;
+    struct BenchDir(PathBuf);
+    impl Drop for BenchDir {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    let bench_dir=if bench.is_some_and(|(_,sticky,_)|sticky){
+        let dir=std::env::temp_dir().join(format!("tokenpulse-sticky-bench-{}-{}",std::process::id(),now_ms()));
+        std::fs::create_dir(&dir).map_err(err)?;
+        Some(BenchDir(dir))
+    }else{None};
+    let paths=match &bench_dir {Some(d)=>AppPaths::in_directory(d.0.clone())?,None=>AppPaths::discover()?};
     let mut state = load_state(&paths.config_path);
-    if let Some((tray_only, _)) = bench {
+    if let Some((tray_only, sticky, _)) = bench {
         state.overlay_visible = !tray_only;
+        state.config.sticky_note.enabled=sticky;
+        if sticky {state.overlay_pos=Some((48,48));state.config.display_placement=DisplayPlacement::Floating;state.config.codex.enabled=false;state.config.antigravity.enabled=false;}
     } else {
         state.config.start_on_login = native::autostart::is_enabled()?;
     }
@@ -2235,7 +2281,22 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
     } else {
         Arc::new(AtomicBool::new(false))
     };
+    let (projects, store_error) = if bench_dir.is_some() {
+        use tokenpulse_core_domain::project_notes::*;
+        let mut fixture = ProjectNotesStoreData::default();
+        let drafts = parse_project_notes_input(PROJECT_NOTE_MARKDOWN_TEMPLATE)?;
+        apply_imported_drafts(&mut fixture, drafts, 1_700_000_000).map_err(err)?;
+        (fixture, None)
+    } else if bench.is_some() {
+        (ProjectNotesStoreData::default(), None)
+    } else {
+        match crate::project_notes_store::load_project_notes(&paths.project_notes_path) {
+            Ok(store) => (store, None),
+            Err(error) => (ProjectNotesStoreData::default(), Some(error)),
+        }
+    };
     let mut app = Desktop {
+        projects,store_error,sticky:None,open_projects:false,
         hwnd: host.hwnd,
         paths,
         state,
@@ -2256,11 +2317,12 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         ui,
         workers,
     };
+    app.refresh_sticky(false)?;
     let result = pump(
         &mut app,
         events,
         started,
-        bench.map(|(_, duration)| duration),
+        bench.map(|(_, _, duration)| duration),
     );
     if bench.is_some() {
         unsafe {
@@ -2304,6 +2366,6 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
 pub fn run_desktop() -> Result<(), String> {
     run(None)
 }
-pub fn run_bench(tray_only: bool, duration_ms: u64) -> Result<(), String> {
-    run(Some((tray_only, Duration::from_millis(duration_ms))))
+pub fn run_bench(tray_only: bool, sticky: bool, duration_ms: u64) -> Result<(), String> {
+    run(Some((tray_only, sticky, Duration::from_millis(duration_ms))))
 }

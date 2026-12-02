@@ -794,7 +794,155 @@
     }
   }
 
+  const byId = id => document.getElementById(id);
+  const noteText = (zh,en) => uiState.config.language === 'EnUs' ? en : zh;
+  const statuses = {Active:'进行中', Review:'待验证', Blocked:'阻塞', Paused:'暂停', Done:'已收尾'};
+  let notesState = null;
+  let editing = null;
+  let draftRevision = null;
+  let pendingDelete = null;
+  let pendingSave = false;
+  let notesLanguage = null;
+
+  function translateNotes() {
+    if (notesLanguage === uiState.config.language) return;
+    notesLanguage = uiState.config.language;
+    document.querySelectorAll('[data-note-zh]').forEach(n => {n.textContent = noteText(n.dataset.noteZh,n.dataset.noteEn);});
+    if (notesState) drawNoteList();
+  }
+  function switchNotes(open) {
+    byId('notes-panel').classList.toggle('hidden', !open);
+    byId('overview-panel').classList.toggle('hidden', open);
+    document.querySelector('.win-right').classList.toggle('hidden',open);
+    byId('view-notes').setAttribute('aria-pressed',String(open));
+    byId('view-overview').setAttribute('aria-pressed',String(!open));
+    if (open) postToHost('projects_get');
+  }
+  function addStep(value) {
+    const row = el('div','note-step');
+    const input = el('input');
+    input.required = true;
+    input.value = value;
+    input.setAttribute('aria-label',noteText('下一步','Next step'));
+    const remove = el('button','action-btn','−');
+    remove.type = 'button';
+    remove.setAttribute('aria-label',noteText('移除此步','Remove step'));
+    remove.onclick = () => { if (row.parentNode.children.length > 1) {row.remove();byId('note-add-step').disabled=false;} };
+    row.append(input,remove);
+    byId('note-steps').append(row);
+    byId('note-add-step').disabled = byId('note-steps').children.length >= 3;
+  }
+  function editNote(project) {
+    if (!notesState) return;
+    pendingSave = false;
+    editing = project?.id ?? null;
+    draftRevision = notesState.revision;
+    byId('note-name').value = project?.name ?? '';
+    byId('note-status').value = project?.status ?? 'Active';
+    byId('note-progress').value = project?.progress ?? '';
+    byId('note-current').value = project?.current_summary ?? '';
+    byId('note-remark').value = project?.note ?? '';
+    byId('note-steps').replaceChildren();
+    (project?.next_steps ?? ['']).forEach(addStep);
+    byId('note-fields').disabled = Boolean(notesState.store_error);
+  }
+  function drawNoteList() {
+    const s = notesState;
+    const locked = Boolean(s.store_error);
+    const list = byId('notes-list');
+    list.replaceChildren();
+    byId('notes-visible').checked = s.sticky_visible;
+    byId('notes-visible').disabled = false;
+    byId('notes-warning').hidden = !locked;
+    byId('notes-warning').textContent = locked ? noteText('项目库只读 · ','Read-only project store · ') + s.store_error : '';
+    ['notes-new','notes-import','note-paste','note-submit-text'].forEach(id=>{byId(id).disabled=locked;});
+    if (locked) byId('note-fields').disabled=true;
+    s.projects.forEach((p,i) => {
+      const card = el('article','card note-list-item');
+      card.classList.toggle('active',p.id===s.active_id);
+      card.onclick = e => {
+        if (!locked && !e.target.closest('button')) postToHost('projects_set_active',{id:p.id});
+      };
+      const heading = el('button','note-heading',p.name);
+      heading.disabled = locked;
+      heading.onclick = () => postToHost('projects_set_active',{id:p.id});
+      const badgeClasses = {Active:'badge-ok',Review:'badge-warn',Blocked:'badge-danger',Paused:'badge-neutral',Done:'badge-ok'};
+      const badge = el('span','badge '+badgeClasses[p.status],noteText(statuses[p.status],p.status));
+      const meta = el('div','notes-tools');
+      meta.append(badge);
+      if (p.progress != null) meta.append(el('span','mono',String(p.progress)+'%'));
+      meta.append(el('time','muted-xs',new Date(p.updated_at*1000).toLocaleString()));
+      const actions = el('div','note-actions');
+      function action(label,fn,disabled=false) {
+        const button=el('button','action-btn',label);
+        button.disabled=locked||disabled;
+        button.onclick=fn;
+        actions.append(button);
+      }
+      const move = delta => {
+        const ids=s.projects.map(v=>v.id);
+        [ids[i],ids[i+delta]]=[ids[i+delta],ids[i]];
+        postToHost('projects_reorder',{ordered_ids:ids,revision:s.revision});
+      };
+      action('↑',()=>move(-1),i===0);
+      action('↓',()=>move(1),i===s.projects.length-1);
+      action(noteText('编辑','Edit'),()=>editNote(p));
+      action(noteText('删除','Delete'),()=>{
+        pendingDelete={id:p.id,revision:s.revision};
+        byId('note-delete-title').textContent=noteText('确认删除项目 ','Delete project ')+p.name+'?';
+        byId('note-delete-dialog').showModal();
+      });
+      card.append(heading,meta,el('div','',p.current_summary),actions);
+      list.append(card);
+    });
+  }
+  function receiveNotes(state) {
+    notesState=state;
+    drawNoteList();
+    if (draftRevision===null) editNote(state.projects.find(p=>p.id===state.active_id));
+  }
+  function bindNotes() {
+    ['notes-new','notes-import','notes-visible'].forEach(id => {byId(id).disabled=true;});
+    byId('view-notes').onclick=()=>switchNotes(true);
+    byId('view-overview').onclick=()=>switchNotes(false);
+    byId('notes-new').onclick=()=>editNote(null);
+    byId('note-add-step').onclick=()=>{if(byId('note-steps').children.length<3)addStep('');};
+    byId('note-reload').onclick=()=>editNote(notesState.projects.find(p=>p.id===editing));
+    byId('notes-visible').onchange=e=>postToHost('sticky_note_toggle',{visible:e.target.checked});
+    byId('note-form').onsubmit=e=>{
+      e.preventDefault();
+      if (pendingSave) return;
+      const value=id=>byId(id).value.trim();
+      const input={name:value('note-name'),status:value('note-status'),progress:value('note-progress')===''?null:Number(value('note-progress')),
+        current_summary:value('note-current'),next_steps:Array.from(byId('note-steps').querySelectorAll('input'),n=>n.value.trim()),note:value('note-remark')||null};
+      if(!input.name || [...input.name].length>80 || [...input.current_summary].length>400 || [...(input.note||'')].length>160 ||
+          input.next_steps.some(step=>!step || [...step].length>160)) {
+        byId('notes-message').textContent=noteText('请核对字段长度和非空步骤。','Check field lengths and enter a nonempty next step.');
+        return;
+      }
+      pendingSave=true;
+      postToHost('project_save',{id:editing,input,revision:draftRevision});
+    };
+    byId('note-delete-ok').onclick=()=>{postToHost('project_delete',pendingDelete);byId('note-delete-dialog').close();};
+    byId('note-delete-cancel').onclick=()=>byId('note-delete-dialog').close();
+    const dialog=byId('note-import-dialog');
+    byId('notes-import').onclick=()=>dialog.showModal();
+    byId('note-import-close').onclick=()=>dialog.close();
+    byId('note-copy').onclick=()=>postToHost('projects_copy_template');
+    byId('note-paste').onclick=()=>postToHost('projects_import_clipboard');
+    byId('note-submit-text').onclick=()=>{
+      const payload={text:byId('note-source').value};
+      const wire=JSON.stringify({protocol_version:PROTOCOL_VERSION,command:'projects_import_text',payload});
+      if(new TextEncoder().encode(wire).length>16384) {
+        byId('import-message').textContent=noteText('文本超限，请从剪贴板一键导入。','Use Import from clipboard for longer text.');
+        return;
+      }
+      postToHost('projects_import_text',payload);
+    };
+    switchNotes(false);
+  }
   function render() {
+    translateNotes();
     document.documentElement.setAttribute('data-theme', uiState.config.theme === 'Light' ? 'light' : 'dark');
     document.querySelectorAll('[data-i18n]').forEach(n => { n.textContent = t(n.getAttribute('data-i18n')); });
 
@@ -1086,6 +1234,23 @@
       window.chrome.webview.addEventListener('message', event => {
         const msg = event.data;
         if (!msg || typeof msg !== 'object' || msg.protocol_version !== PROTOCOL_VERSION) return;
+        if (msg.type === 'open_projects_tab') return switchNotes(true);
+        if (msg.type === 'projects_state') return receiveNotes(msg.state);
+        if (msg.type === 'project_op_result') {
+          const r=msg.result;
+          receiveNotes(r.state);
+          const message=r.conflict ? noteText('项目库已更改。草稿已保留，可重新加载当前项目。','Projects changed. Your draft is preserved. Reload the project to continue.') : r.message;
+          byId('notes-message').textContent=message;
+          byId('import-message').textContent=message;
+          if (pendingSave && msg.operation==='save') {
+            pendingSave=false;
+            if(r.ok) {
+              editing=editing??r.state.active_id;
+              draftRevision=r.state.revision;
+            }
+          }
+          return;
+        }
         if (msg.type === 'snapshot' && msg.snapshot) {
           uiState.snapshot = msg.snapshot;
           uiState.deviceId = msg.snapshot.selected_device_id ?? null;
@@ -1111,6 +1276,7 @@
   }
 
   bindUi();
+  bindNotes();
   render();
   postToHost('ready');
 })();

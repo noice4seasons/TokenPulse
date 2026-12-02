@@ -249,3 +249,63 @@ impl UsageQueryResponse {
         Ok(())
     }
 }
+
+pub type ProjectNoteDto = crate::project_notes::ProjectNote;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectNotesStateDto {
+    pub projects: Vec<ProjectNoteDto>,
+    pub active_id: Option<String>,
+    pub revision: u64,
+    pub sticky_visible: bool,
+    pub store_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOpResultDto {
+    pub ok: bool,
+    pub message: String,
+    pub conflict: bool,
+    pub state: ProjectNotesStateDto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveProjectPayload {
+    pub id: Option<String>,
+    pub input: crate::project_notes::ProjectDraft,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteProjectPayload {
+    pub id: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReorderProjectsPayload {
+    pub ordered_ids: Vec<String>,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportTextPayload {
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetActiveProjectPayload {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StickyTogglePayload {
+    pub visible: bool,
+}

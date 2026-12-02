@@ -110,6 +110,28 @@ mod tests {
     }
 
     #[test]
+    fn project_commands_and_import_boundary() {
+        for command in ["projects_get","projects_import_clipboard","projects_copy_template"] {
+            assert!(check(&message(command,Value::Null)).is_ok());
+            assert!(check(&message(command,json!({}))).is_err());
+        }
+        for (command,payload) in [
+            ("project_save",json!({"id":null,"revision":0,"input":{"name":"demo","status":"Active","current_summary":"ok","next_steps":["test"]}})),
+            ("project_delete",json!({"id":"a","revision":0})),
+            ("projects_reorder",json!({"ordered_ids":["a"],"revision":0})),
+            ("projects_set_active",json!({"id":"a"})),
+            ("projects_import_text",json!({"text":"test"})),
+            ("sticky_note_toggle",json!({"visible":true})),
+        ] {
+            assert!(check(&message(command,payload)).is_ok(),"{command}");
+            assert!(check(&message(command,json!({"unexpected":true}))).is_err());
+        }
+        let extra=16384-message("projects_import_text",json!({"text":""})).len();
+        assert!(check(&message("projects_import_text",json!({"text":"a".repeat(extra)}))).is_ok());
+        assert_eq!(check(&message("projects_import_text",json!({"text":"a".repeat(extra+1)}))),Err(SecurityRejectReason::PayloadTooLarge));
+    }
+
+    #[test]
     fn message_size_is_a_utf8_byte_limit_including_whitespace() {
         let exact = format!("{READY}{}", " ".repeat(16 * 1024 - READY.len()));
         assert_eq!(check(&exact), Ok(HostCommand::Ready));

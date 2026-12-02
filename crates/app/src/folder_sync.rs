@@ -586,6 +586,51 @@ mod tests {
     }
 
     #[test]
+    fn project_notes_privacy_isolation() {
+        use crate::{config_store::{AppPaths,load_state},project_notes_store::*};
+        use tokenpulse_core_domain::project_notes::*;
+        use tokenpulse_store_sqlite::{export,ExportFormat};
+        let app=TestDir::new();
+        let provider=TestDir::new();
+        let shared=TestDir::new();
+        let note="PROJECT_NOTE_SENTINEL_7493";
+        let credential="PROVIDER_CREDENTIAL_SENTINEL_0834";
+        fs::write(provider.0.join("auth.json"),format!(r#"{{"access_token":"{credential}"}}"#)).unwrap();
+        let paths=AppPaths::in_directory(app.0.clone()).unwrap();
+        let _state=load_state(&paths.config_path);
+        let mut notes=load_project_notes(&paths.project_notes_path).unwrap();
+        let drafts=parse_project_notes_input(&format!("name: {note}\nnext: test")).unwrap();
+        apply_imported_drafts(&mut notes,drafts,1).unwrap();
+        save_project_notes(&paths.project_notes_path,&notes).unwrap();
+        let saved=fs::read_to_string(&paths.project_notes_path).unwrap();
+        assert!(saved.contains(note));assert!(!saved.contains(credential));
+        let store=StoreHandle::open(&paths.db_path).unwrap();
+        fs::create_dir(provider.0.join("sessions")).unwrap();
+        fs::write(provider.0.join("sessions/privacy.jsonl"),
+            format!(r#"{{"type":"response_item","payload":{{"type":"message","content":[{{"text":"{credential}"}}]}}}}"#)).unwrap();
+        let roots=tokenpulse_provider_codex::CodexRoots::new(provider.0.clone());
+        let scan=crate::pipeline::sync_codex_once(&roots,&store,NOW,false,
+            crate::pipeline::ScanScope{paths:None,cancelled:&||false}).unwrap();
+        assert_eq!(scan.scanned_files,1);
+        seed_local(&store,"privacy-turn",12,NOW-10,vec![]);
+        let range=store.query_merged_exact_range(NOW-HOUR_MS,NOW+1,None,DeviceScope::All).unwrap();
+        for format in [ExportFormat::Json,ExportFormat::Csv] {
+            assert!(!export(&range,format).unwrap().contains(note));
+        }
+        let mut runtime=SyncRuntimeState::new("local".into(),1,0);
+        assert!(sync_folder_once(&shared.config("test"),&mut runtime,&store,&[app.0.clone()],NOW,true).unwrap().published);
+        let shard=shared.0.join("groups/shared/devices/local").join(SNAPSHOT_FILENAME);
+        assert!(!fs::read_to_string(shard).unwrap().contains(note));
+        assert!(!fs::read_to_string(&paths.project_notes_path).unwrap().contains(credential));
+        for entry in fs::read_dir(&app.0).unwrap() {
+            let path=entry.unwrap().path();
+            if path!=paths.project_notes_path && path.is_file(){
+                assert!(!fs::read(path).unwrap().windows(note.len()).any(|s|s==note.as_bytes()));
+            }
+        }
+    }
+
+    #[test]
     fn two_devices_merge_usage_quotas_and_summaries() {
         let dir = TestDir::new();
         let home = StoreHandle::open_in_memory().unwrap();

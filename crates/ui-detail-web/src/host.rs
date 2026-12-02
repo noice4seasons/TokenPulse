@@ -534,6 +534,15 @@ impl DetailWindowHost {
         })
     }
 
+    pub fn projects_state(&self, state:&tokenpulse_core_domain::dto::ProjectNotesStateDto)->HostResult<()> {
+        self.post(&serde_json::json!({"protocol_version":PROTOCOL_VERSION,"type":"projects_state","state":state}))
+    }
+    pub fn project_op_result(&self, operation:&str, result:&tokenpulse_core_domain::dto::ProjectOpResultDto)->HostResult<()> {
+        self.post(&serde_json::json!({"protocol_version":PROTOCOL_VERSION,"type":"project_op_result","operation":operation,"result":result}))
+    }
+    pub fn open_projects_tab(&self)->HostResult<()> {
+        self.post(&serde_json::json!({"protocol_version":PROTOCOL_VERSION,"type":"open_projects_tab"}))
+    }
     pub fn push_toast(&self, msg: &str) -> HostResult<()> {
         self.post(&serde_json::json!({"protocol_version": PROTOCOL_VERSION, "type": "toast", "message": msg}))
     }

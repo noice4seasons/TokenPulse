@@ -1,3 +1,6 @@
+pub mod clipboard;
+pub mod sticky_note;
+mod render_surface;
 pub mod autostart;
 pub mod overlay;
 pub mod power;

@@ -6,10 +6,13 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $repoRoot
 
 try {
-    Write-Output "=== [1/5] Cargo Workspace Tests ==="
-    cargo test --workspace
+    Write-Output "=== [1/5] Cargo Workspace Tests (including project_notes_privacy_isolation) ==="
+    cargo test --workspace | Tee-Object -Variable workspaceTestOutput
     if ($LASTEXITCODE -ne 0) {
         Write-Error "cargo test --workspace failed with exit code $LASTEXITCODE"
+    }
+    if (-not ($workspaceTestOutput -match '::project_notes_privacy_isolation \.\.\. ok$')) {
+        Write-Error "Project notes privacy isolation test did not run successfully"
     }
 
     Write-Output "`n=== [2/5] Zero-Network Crate Audit (Cargo.lock) ==="
