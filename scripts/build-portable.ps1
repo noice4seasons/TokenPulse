@@ -1,4 +1,5 @@
 # TokenPulse Windows 11 x64 Portable Release Builder
+param([string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 
@@ -14,7 +15,7 @@ try {
 
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
     $exePath = Join-Path $targetDir "release\tokenpulse.exe"
-    $distRoot = Join-Path $repoRoot "dist"
+    $distRoot = if ($OutputDirectory) { $OutputDirectory } else { Join-Path $repoRoot "dist" }
     $stageDir = Join-Path $distRoot "TokenPulse-win11-x64-portable"
     $zipPath = Join-Path $distRoot "TokenPulse-win11-x64-portable.zip"
 
@@ -25,6 +26,9 @@ try {
     Copy-Item -Force (Join-Path $repoRoot "LICENSE") (Join-Path $stageDir "LICENSE")
     Copy-Item -Force (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") (Join-Path $stageDir "THIRD_PARTY_NOTICES.md")
     Copy-Item -Force (Join-Path $repoRoot "docs\security-and-privacy.md") (Join-Path $stageDir "SECURITY_AND_PRIVACY.md")
+    Copy-Item -Force (Join-Path $repoRoot "scripts\antigravity-statusline-bridge.ps1") (Join-Path $stageDir "antigravity-statusline-bridge.ps1")
+
+    Copy-Item -Force (Join-Path $repoRoot "docs\jianguoyun-webdav.md") (Join-Path $stageDir "JIANGUOYUN_WEBDAV.md")
 
     $readmeTxt = @"
 TokenPulse (Windows 11 x64 Portable)
@@ -36,11 +40,31 @@ Quick Start:
 3. Click the tray icon or right-click -> "Open Detail Dashboard" to view full trends, 5-tier heatmap, model breakdown, and settings.
    Closing the detail window immediately destroys its dedicated WebView2 browser process.
 
+Antigravity desktop quota display
+TokenPulse reads Gemini weekly and five-hour balances through the official desktop UI.
+It opens View Usage at startup and the context ring after a completed visible conversation turn.
+Only local snapshots are retained. The native English UI is supported. No CLI setup is required.
+For a manual Gemini reading click Refresh, switch to the Antigravity desktop window and pause typing briefly.
+
+Optional Nutstore WebDAV sync
+Open Settings > Multi-device sync > Connect Nutstore WebDAV. See JIANGUOYUN_WEBDAV.md.
+No Nutstore desktop client is required. The tray and dashboard indicate cloud confirmation.
+
+Optional Antigravity CLI quota display
+Sign into the official CLI and merge the following setting into
+%USERPROFILE%\.gemini\antigravity-cli\settings.json. Replace the example path
+with the absolute path to the PowerShell script beside tokenpulse.exe.
+{"statusLine":{"type":"command","command":"powershell.exe -NoProfile -NonInteractive -File \"C:\\TokenPulse\\antigravity-statusline-bridge.ps1\""}}
+TokenPulse checks the local snapshot every 90 seconds by default. Each refresh
+makes zero network requests. The supported windows depend on what the CLI
+reports. After switching accounts, wait for the CLI to write its next status.
+Compare the displayed quota with /usage in the CLI.
+
 Security & Privacy:
 - 100% local read-only monitoring for OpenAI Codex & Google Antigravity logs.
-- Zero third-party network crates, zero telemetry, zero extra model tokens, zero local data uploaded.
+- Zero third-party network crates, zero telemetry, zero extra model tokens, optional Nutstore WebDAV uploads of sanitized device snapshots only.
 - New installations start offline. Startup price refresh (OpenRouter) and automatic updates (GitHub) have separate opt-in settings. You can also check for updates manually.
-- Never reads auth.json, OAuth tokens, or prompt/response bodies.
+- Never reads Codex or Antigravity sign-in credentials. Its own optional Nutstore app password is protected with Windows DPAPI.
 - See SECURITY_AND_PRIVACY.md and THIRD_PARTY_NOTICES.md for full details.
 
 Note:
@@ -49,7 +73,7 @@ Note:
     Set-Content -Path (Join-Path $stageDir "README.txt") -Value $readmeTxt -Encoding UTF8
 
     Write-Output "[3/4] Compressing portable ZIP..."
-    $packageFiles = @("tokenpulse.exe", "LICENSE", "THIRD_PARTY_NOTICES.md", "SECURITY_AND_PRIVACY.md", "README.txt") |
+    $packageFiles = @("tokenpulse.exe", "LICENSE", "THIRD_PARTY_NOTICES.md", "SECURITY_AND_PRIVACY.md", "README.txt", "JIANGUOYUN_WEBDAV.md", "antigravity-statusline-bridge.ps1") |
         ForEach-Object { Join-Path $stageDir $_ }
     Compress-Archive -LiteralPath $packageFiles -DestinationPath $zipPath -CompressionLevel Optimal -Force
 

@@ -120,13 +120,18 @@
       syncModeFolder: '目录同步',
       syncDevicesCount: '台设备',
       syncPublishedPrefix: '本机已发布于 ',
-      syncSetupHint: '配置坚果云等本地同步文件夹后，可按设备汇总家里与工位电脑的用量与订阅进度。',
+      syncSetupHint: '连接坚果云 WebDAV 后，可按设备查看用量与额度。',
+      webdavMode: '坚果云 WebDAV',
+      connectDrive: '连接坚果云 WebDAV',
+      driveSetupHint: '在本机输入坚果云账号邮箱和应用密码。两台设备使用同一账号和同步组。',
+      drivePending: '待云端确认',
+      driveConfirmed: '云端已确认 ',
       btnConfigureSync: '去配置同步',
-      syncSectionTitle: '坚果云 / 本地目录同步',
-      cfgSyncEnabled: '启用多设备目录同步',
-      cfgSyncDir: '同步文件夹',
+      syncSectionTitle: '多设备同步',
+      cfgSyncEnabled: '启用同步',
+      cfgSyncDir: '同步位置',
       btnPickFolder: '选择文件夹...',
-      syncDirUnset: '未选择（请选择坚果云同步目录）',
+      syncDirUnset: '尚未连接，可选择坚果云 WebDAV 或本地目录',
       cfgDeviceName: '本机设备名称',
       cfgGroupId: '同步组 ID',
       cfgGroupIdHint: '多台电脑保持一致即可自动配对（仅字母、数字、-、_）',
@@ -268,13 +273,18 @@
       syncModeFolder: 'Folder Sync',
       syncDevicesCount: 'devices',
       syncPublishedPrefix: 'Published ',
-      syncSetupHint: 'Select a Nutstore / cloud sync folder to merge usage and Codex quota progress across PCs.',
+      syncSetupHint: 'Connect Nutstore WebDAV to view usage and quotas across your devices.',
+      webdavMode: 'Nutstore WebDAV',
+      connectDrive: 'Connect Nutstore WebDAV',
+      driveSetupHint: 'Enter your Nutstore email and an app password. Use the same account and sync group on both PCs.',
+      drivePending: 'Awaiting cloud confirmation',
+      driveConfirmed: 'Cloud confirmed ',
       btnConfigureSync: 'Configure Sync',
-      syncSectionTitle: 'Nutstore / Local Folder Sync',
-      cfgSyncEnabled: 'Enable multi-device folder sync',
-      cfgSyncDir: 'Sync folder',
+      syncSectionTitle: 'Multi-device sync',
+      cfgSyncEnabled: 'Enable sync',
+      cfgSyncDir: 'Sync location',
       btnPickFolder: 'Choose Folder...',
-      syncDirUnset: 'Not set (choose a Nutstore sync folder)',
+      syncDirUnset: 'Choose Nutstore WebDAV or a local folder',
       cfgDeviceName: 'This device name',
       cfgGroupId: 'Sync group ID',
       cfgGroupIdHint: 'Use the same ID on all PCs to pair (ASCII letters, digits, -, _)',
@@ -788,7 +798,56 @@
     return block;
   }
 
+  function quotaGroups(p) {
+    const codex = p.provider === 'codex';
+    const groups = new Map();
+    for (const q of p.quotas || []) {
+      if (q.state?.ContextUsage || (codex && isProPlan(p.credits?.plan_type) && q.period_kind === 'FiveHour')) continue;
+      const name = codex || q.state?.TokenWindow ? '' : q.target_label;
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(q);
+    }
+    for (const [name, rows] of groups) {
+      if (codex || !name) continue;
+      const periods = ['Weekly', 'FiveHour'];
+      if (!rows.some(q => periods.includes(q.period_kind))) continue;
+      // Only a group with an explicit window gets a placeholder for its missing peer.
+      for (const period of periods) {
+        if (!rows.some(q => q.period_kind === period)) rows.push({ period_kind: period, state: 'NoData' });
+      }
+    }
+    return groups;
+  }
+
+  function antigravityQuota(q, snapshotAt, now, cached) {
+    const st = q.state;
+    const en = uiState.config.language === 'EnUs';
+    const active = st?.Active;
+    const awaiting = st?.AwaitingNewActivity;
+    const resetAt = st?.UnknownBalance?.resets_at_ms ?? awaiting?.expired_at_ms ??
+      (Number.isFinite(active?.resets_in_ms) && Number.isFinite(snapshotAt) ? snapshotAt + active.resets_in_ms : null);
+    const left = resetAt == null ? null : resetAt - now;
+    const expired = !!awaiting || (left != null && left <= 0);
+    const raw = active?.remaining_pct ?? (Number.isFinite(awaiting?.last_used_pct) ? 100 - awaiting.last_used_pct : null);
+    const pct = Number.isFinite(raw) && raw >= 0 && raw <= 100 ? Math.round(raw) : null;
+    let value = '—';
+    if (pct != null) {
+      value = en ? `${pct}% left` : `剩余 ${pct}%`;
+      if (expired) value = en ? `Previously ${pct}% left` : `上次剩余 ${pct}%`;
+    }
+    if (st?.PlanRestricted) value = en ? 'Plan restricted' : '套餐受限';
+    const reset = expired ? t('awaitingReset') : fmtResetTarget(left, now) || st?.PlanRestricted?.reason;
+    const source = cached ? (en ? 'Cached snapshot' : '缓存快照') : (en ? 'Local snapshot' : '本地快照');
+    const observed = q.observed_at_ms == null ? '' : `${source} · ${fmtDateTimeLocal(q.observed_at_ms)}`;
+    const detail = [reset, observed].filter(Boolean).join(' · ');
+    return { value, pct, detail, nextTick: left > 0 ? Math.min(left, 60000) : Infinity };
+  }
+
+  let quotaTimer;
   function renderQuotas(providers = []) {
+    clearTimeout(quotaTimer);
+    const now = Date.now();
+    let nextTick = Infinity;
     const stack = document.getElementById('detail-quota-stack');
     const en = uiState.config.language === 'EnUs';
     stack.replaceChildren();
@@ -798,58 +857,61 @@
     usage.append(el('h3', '', en ? 'Usage' : '用量'));
     for (const p of providers || []) {
       const codex = p.provider === 'codex';
-      const groups = new Map();
-      let offline = false;
-      for (const q of p.quotas || []) {
-        const st = q.state;
-        if (st?.ContextUsage || (codex && isProPlan(p.credits?.plan_type) && q.period_kind === 'FiveHour')) continue;
-        const win = st?.TokenWindow;
-        const group = codex || win ? '' : q.target_label;
-        if (!groups.has(group)) groups.set(group, []);
-        const row = el('div', 'usage-row');
-        const left = el('div');
-        const right = el('div', 'usage-value mono');
-        let title = periodLabel(q);
-        let meta = '';
-        if (win) {
-          offline = true;
-          title = win.window_label + (en ? ' window usage' : ' 窗口消耗');
-          right.textContent = fmtTokens(win.total_tokens) + ' tokens';
-          right.classList.add('window-value');
-          right.append(el('small', '', win.request_count + (en ? ' requests' : ' 次请求')));
-          meta = en ? 'Window total' : '窗口累计';
-        } else {
-          const active = st?.Active;
-          const pct = active ? Math.max(0, Math.min(100, active.remaining_pct)) : null;
-          if (active) {
-            right.textContent = en ? `${Math.round(pct)}% left` : `剩余 ${Math.round(pct)}%`;
-            meta = fmtResetTarget(active.resets_in_ms, uiState.snapshot?.updated_at_ms);
-          } else {
-            right.textContent = st?.AwaitingNewActivity ? t('awaitingReset') :
-              st?.PlanRestricted ? (en ? 'Plan restricted' : '套餐受限') : t('noData');
-            meta = st?.PlanRestricted?.reason || '';
-          }
-          right.append(quotaRing(pct));
-        }
-        meta = [meta, q.source_device_name].filter(Boolean).join(' · ');
-        left.append(el('div', '', title), el('small', '', meta));
-        row.title = fmtTime(q.observed_at_ms);
-        row.append(left, right);
-        groups.get(group).push(row);
-      }
+      const groups = quotaGroups(p);
       if (!groups.size && !p.credits) continue;
       usage.append(el('h4', '', codex ? 'Codex' : 'Antigravity'));
+      let offline = false;
       for (const [group, rows] of groups) {
         if (group) usage.append(el('h4', '', group));
-        usage.append(...rows);
+        for (const q of rows) {
+          const st = q.state;
+          const win = st?.TokenWindow;
+          const row = el('div', 'usage-row');
+          const left = el('div');
+          const right = el('div', 'usage-value mono');
+          let title = periodLabel(q);
+          let meta = '';
+          if (win) {
+            offline = true;
+            title = win.window_label + (en ? ' window usage' : ' 窗口消耗');
+            right.textContent = fmtTokens(win.total_tokens) + ' tokens';
+            right.classList.add('window-value');
+            right.append(el('small', '', win.request_count + (en ? ' requests' : ' 次请求')));
+            meta = en ? 'Window total' : '窗口累计';
+          } else if (!codex) {
+            const { value, pct, detail, nextTick: tick } = antigravityQuota(q, uiState.snapshot?.updated_at_ms, now, p.availability === 'CachedOnly');
+            nextTick = Math.min(nextTick, tick);
+            right.textContent = value;
+            if (pct != null) right.append(quotaRing(pct));
+            meta = detail;
+          } else {
+            const active = st?.Active;
+            const pct = active ? Math.max(0, Math.min(100, active.remaining_pct)) : null;
+            if (active) {
+              right.textContent = en ? `${Math.round(pct)}% left` : `剩余 ${Math.round(pct)}%`;
+              meta = fmtResetTarget(active.resets_in_ms, uiState.snapshot?.updated_at_ms);
+            } else {
+              right.textContent = st?.AwaitingNewActivity ? t('awaitingReset') :
+                st?.PlanRestricted ? (en ? 'Plan restricted' : '套餐受限') : t('noData');
+              meta = st?.PlanRestricted?.reason || '';
+            }
+            right.append(quotaRing(pct));
+          }
+          meta = [meta, q.source_device_name].filter(Boolean).join(' · ');
+          left.append(el('div', '', title), el('small', '', meta));
+          row.title = fmtTime(q.observed_at_ms);
+          row.append(left, right);
+          usage.append(row);
+        }
       }
       if (p.credits) usage.append(el('small', '', [t('creditsLabel'), p.credits.plan_type,
         p.credits.service_tier, formatCreditState(p.credits.state)].filter(Boolean).join(' · ')));
       if (offline) usage.append(el('p', 'bridge-note', en
-        ? 'Run scripts/antigravity-statusline-bridge.ps1 and configure statusLine in ~/.gemini/antigravity-cli/settings.json to show official Weekly limit and 5h limit percentages.'
-        : '运行 scripts/antigravity-statusline-bridge.ps1，并在 ~/.gemini/antigravity-cli/settings.json 中配置 statusLine，即可显示官方每周和 5 小时剩余额度。'));
+        ? 'Local Gemini balance: click Refresh, then switch to Antigravity and pause typing.'
+        : '本机 Gemini 余额：点「刷新」，再切到 Antigravity 并暂停输入几秒。'));
     }
     stack.append(usage.children.length > 1 ? usage : el('div', 'empty-state', t('noData')));
+    if (Number.isFinite(nextTick)) quotaTimer = setTimeout(() => renderQuotas(uiState.snapshot?.providers), nextTick);
   }
 
   function postFilter() {
@@ -976,7 +1038,7 @@
     const devices = all.filter(d => !d.retired);
     const activeCount = snap.active_device_count ?? devices.filter(d => d.is_local || !d.empty_or_orphan_hint).length;
     renderRecovery(snap.config_recovery_notice);
-    renderDeviceGroups(devices, all.filter(d => d.retired), syncEnabled);
+    renderDeviceGroups(devices, all.filter(d => d.retired), syncEnabled && !syncCfg.webdav_connection);
     const pill = document.getElementById('sync-status-badge');
 
     if (syncEnabled) {
@@ -986,7 +1048,7 @@
         pill.title = snap.sync_error;
       } else {
         pill.className = 'badge badge-ok sync-pill';
-        pill.textContent = `${t('syncModeFolder')} · ${activeCount} ${t('syncDevicesCount')}`;
+        pill.textContent = `${syncCfg.webdav_connection ? t('webdavMode') : t('syncModeFolder')} · ${activeCount} ${t('syncDevicesCount')}`;
         pill.title = syncCfg.sync_dir || '';
       }
     } else {
@@ -1012,9 +1074,13 @@
 
     const pubNode = document.getElementById('sync-published-at');
     if (syncEnabled && snap.sync_last_published_at_ms) {
-      pubNode.textContent = `${t('syncPublishedPrefix')}${fmtDateTimeLocal(snap.sync_last_published_at_ms)}`;
+      pubNode.textContent = `${t(syncCfg.webdav_connection ? 'driveConfirmed' : 'syncPublishedPrefix')}${fmtDateTimeLocal(snap.sync_last_published_at_ms)}`;
     } else {
       pubNode.textContent = '';
+    }
+
+    if (syncEnabled && syncCfg.webdav_connection && snap.drive_pending) {
+      pubNode.textContent = [t('drivePending'), pubNode.textContent].filter(Boolean).join(' · ');
     }
 
     const selectedId = uiState.deviceId;
@@ -1055,7 +1121,7 @@
         nameWrap.appendChild(el('span', 'badge badge-codex', t('deviceLocalBadge')));
       }
       if (dev.empty_or_orphan_hint) nameWrap.appendChild(el('span', 'badge badge-warn', t('orphan')));
-      if (syncEnabled && !dev.is_local) nameWrap.appendChild(deviceButton('retire_device', dev));
+      if (syncEnabled && !syncCfg.webdav_connection && !dev.is_local) nameWrap.appendChild(deviceButton('retire_device', dev));
       tdName.appendChild(nameWrap);
 
       const tdStatus = el('td');
@@ -1363,6 +1429,7 @@
     });
     document.getElementById('btn-sync-now').addEventListener('click', () => postToHost('sync_now'));
     document.getElementById('btn-sync-now-drawer').addEventListener('click', () => postToHost('sync_now'));
+    document.getElementById('btn-connect-drive').addEventListener('click', () => postToHost('connect_drive'));
     document.getElementById('btn-pick-sync-dir').addEventListener('click', () => postToHost('pick_sync_folder'));
     document.getElementById('btn-check-update').addEventListener('click', () => postToHost('check_update'));
     document.getElementById('btn-apply-update').addEventListener('click', () => postToHost('apply_update'));
@@ -1515,6 +1582,10 @@
     }
   }
 
+  if (typeof module === 'object' && module.exports) {
+    module.exports = { quotaGroups, antigravityQuota };
+    return;
+  }
   bindUi();
   render();
   postToHost('ready');

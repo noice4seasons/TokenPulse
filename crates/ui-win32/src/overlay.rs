@@ -299,8 +299,15 @@ impl Model {
             QuotaWindowState::Active { remaining_pct, resets_in_ms, .. }
                 if (0.0..=100.).contains(&remaining_pct) && resets_in_ms.is_none_or(|ms|
                     snapshot.is_some_and(|dto| dto.updated_at_ms.saturating_add(ms) > now)));
-        let fallback = (taskbar || compact) && snapshot.is_some_and(|dto|
-            !dto.codex.iter().any(valid) && dto.antigravity.iter().any(valid));
+        let fallback = (taskbar || compact) && snapshot.is_some_and(|dto| {
+            if dto.codex.iter().any(valid) { return false; }
+            // These two rings share one caption. Use them only for windows from a single group.
+            let mut windows = dto.antigravity.iter().filter(|bar|
+                matches!(bar.period_kind, QuotaPeriodKind::FiveHour | QuotaPeriodKind::Weekly) && valid(bar));
+            let Some(first) = windows.next() else { return false };
+            windows.all(|bar| bar.target_label == first.target_label
+                && bar.source_device_name == first.source_device_name)
+        });
         let source = snapshot.map(|dto| if fallback { &dto.antigravity } else { &dto.codex });
         let has = |kind| source.is_some_and(|rows| rows.iter().any(|bar| bar.period_kind == kind
             && (!fallback || valid(bar))));
@@ -2084,6 +2091,34 @@ mod tests {
         }
     }
     #[test]
+    fn small_rings_never_pair_windows_from_different_groups_or_models() {
+        let mut model = model();
+        model.mode = OverlayMode::CompactCapsule;
+        let dto = model.snapshot.as_mut().unwrap();
+        let mut five_hour = dto.codex.pop().unwrap();
+        five_hour.target_label = "Gemini".into();
+        let mut weekly = five_hour.clone();
+        weekly.period_kind = QuotaPeriodKind::Weekly;
+        weekly.state = QuotaWindowState::Active {
+            used_pct: 100., remaining_pct: 0., resets_in_ms: Some(1000),
+        };
+        let mut single_model = five_hour.clone();
+        single_model.target_label = "another model".into();
+        single_model.period_kind = QuotaPeriodKind::Unknown(None);
+        for placement in [DisplayPlacement::Floating, DisplayPlacement::Taskbar] {
+            model.placement = placement;
+            for (rows, expected) in [
+                (vec![single_model.clone()], ["—", "—"]),
+                (vec![single_model.clone(), weekly.clone()], ["—", "0%"]),
+                (vec![five_hour.clone(), weekly.clone(), single_model.clone()], ["75%", "0%"]),
+                (vec![five_hour.clone(), QuotaBarDto { target_label: "Claude".into(), ..weekly.clone() }], ["—", "—"]),
+            ] {
+                model.snapshot.as_mut().unwrap().antigravity = rows;
+                assert_eq!(model.frame(100).0.bars.map(|bar| bar.percent()), expected);
+            }
+        }
+    }
+    #[test]
     fn invisible_fields_and_formatting() {
         let mut model = model();
         model.mode = OverlayMode::CompactCapsule;
@@ -2144,6 +2179,7 @@ mod tests {
     #[ignore = "requires a composited Windows desktop"]
     fn desktop_dirty_check() -> Result<()> {
         let window = OverlayWindow::create(OverlayMode::CompactCapsule, Some((30, 30)))?;
+        window.set_theme(Theme::Dark)?;
         window.show()?;
         let count = window.present_commit_count();
         window.set_theme(Theme::Dark)?;

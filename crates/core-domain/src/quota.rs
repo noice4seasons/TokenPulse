@@ -60,6 +60,7 @@ pub enum QuotaWindowState {
         reason: Option<String>,
     },
     NoData,
+    UnknownBalance { resets_at_ms: i64 },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaObservation {
@@ -79,6 +80,11 @@ pub struct QuotaObservation {
 impl QuotaObservation {
     pub fn window_state(&self, now_ms: i64) -> QuotaWindowState {
         let Some(used_pct) = self.used_pct.filter(|p| (0.0..=100.0).contains(p)) else {
+            if self.provider == ProviderId::Antigravity {
+                if let Some(resets_at_ms) = self.resets_at_ms {
+                    return QuotaWindowState::UnknownBalance { resets_at_ms };
+                }
+            }
             return QuotaWindowState::NoData;
         };
         if let Some(end) = self.resets_at_ms {

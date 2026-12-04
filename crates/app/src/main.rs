@@ -2,6 +2,8 @@
 
 use tokenpulse::{config_store, folder_sync};
 mod desktop;
+mod desktop_quota;
+mod drive;
 mod export_dialog;
 mod net;
 mod pipeline;

@@ -9,6 +9,32 @@ function Get-Label($value) {
     }
 }
 
+function Get-GroupLabel($value) {
+    if ($value -is [string] -and $value.Trim() -cmatch '\A[\p{L}\p{N} ._()+&-]{1,96}\z') { return $value.Trim() }
+}
+
+function Get-ScopeTag($email, $project) {
+    if ($email -isnot [string] -or $email.Length -gt 320 -or
+        $email.Trim() -notmatch '\A[^\s@\p{C}]+@[^\s@\p{C}]+\z') { return }
+    if ($null -ne $project -and $project -isnot [string]) { return }
+    # Hash a framed tuple so distinct accounts/projects cannot alias through concatenation.
+    $parts = @([Environment]::MachineName, [Environment]::UserDomainName, [Environment]::UserName,
+        $email.Trim().ToLowerInvariant(), ([string]$project).Trim())
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $parts -Compress))
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-','').ToLowerInvariant() }
+    finally { $hash.Dispose() }
+}
+
+function Copy-Reset($value, $destination, $key) {
+    if ($value -is [DateTime]) {
+        $value = $value.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($value -is [string] -and $value -match '\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)\z') {
+        $destination[$key] = $value
+    }
+}
+
 function Copy-Numbers($source, $destination, $names, [bool]$integer) {
     foreach ($name in $names) {
         $value = $source.$name
@@ -24,8 +50,14 @@ function Copy-Numbers($source, $destination, $names, [bool]$integer) {
 }
 
 try {
+    [Console]::InputEncoding = [Text.UTF8Encoding]::new($false, $true)
     $inputObject = [Console]::In.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+    if ($inputObject.agent_state -ceq 'authenticating') {
+        $inputObject = [PSCustomObject]@{timestamp_ms = $inputObject.timestamp_ms}
+    }
     $snapshot = @{}
+    $tag = Get-ScopeTag $inputObject.email $inputObject.cloudaicompanionProject
+    if ($tag) { $snapshot.scope_tag = $tag }
     Copy-Numbers $inputObject $snapshot @('timestamp_ms') $true
     $plan = Get-Label $inputObject.plan_tier
     if ($plan) { $snapshot.plan_tier = $plan }
@@ -36,18 +68,46 @@ try {
         $key = Get-Label $entry.Name
         if (!$key -or $entry.Value -isnot [PSCustomObject]) { continue }
         $q = @{}
+        if ($entry.Value.disabled -is [bool] -and $entry.Value.disabled) { $q.disabled = $true }
         Copy-Numbers $entry.Value $q @('remaining_fraction','remaining_percentage','used_percentage') $false
         Copy-Numbers $entry.Value $q @('reset_in_seconds') $true
-        $reset = $entry.Value.reset_time
-        if ($reset -is [DateTime]) {
-            $reset = $reset.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)
-        }
-        if ($reset -is [string] -and $reset -match '\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)\z') {
-            $q.reset_time = $reset
-        }
-        if ($q.Count) { $quota[$key] = $q }
+        Copy-Reset $entry.Value.reset_time $q 'reset_time'
+        $quota[$key] = $q
     }
     if ($quota.Count) { $snapshot.quota = $quota }
+    # Only project quota fields delivered on stdin. Never copy the full response.
+    $groups = @(foreach ($group in $inputObject.quotaSummary.groups) {
+        if ($group -isnot [PSCustomObject] -or $group.buckets -isnot [Array]) { continue }
+        $g = @{}
+        foreach ($key in @('groupId','id','displayName','groupName')) {
+            $value = Get-GroupLabel $group.$key
+            if ($value) { $g[$key] = $value }
+        }
+        if ($group.disabled -is [bool] -and $group.disabled) { $g.disabled = $true }
+        $g.buckets = @(foreach ($bucket in $group.buckets) {
+            if ($bucket.window -isnot [string] -or $bucket.window -cnotin @('weekly','5h')) { continue }
+            $b = @{ window = $bucket.window }
+            if ($bucket.disabled -is [bool] -and $bucket.disabled) { $b.disabled = $true }
+            Copy-Numbers $bucket $b @('remainingFraction') $false
+            Copy-Reset $bucket.resetTime $b 'resetTime'
+            $b
+        })
+        $g
+    })
+    if ($groups.Count) { $snapshot.quotaSummary = @{ groups = $groups } }
+    $models = @{}
+    foreach ($entry in $inputObject.models.PSObject.Properties) {
+        $key = Get-Label $entry.Name
+        if (!$key -or $entry.Value.quotaInfo -isnot [PSCustomObject]) { continue }
+        $info = @{}
+        Copy-Numbers $entry.Value.quotaInfo $info @('remainingFraction') $false
+        Copy-Reset $entry.Value.quotaInfo.resetTime $info 'resetTime'
+        $m = @{quotaInfo = $info}
+        $name = Get-GroupLabel $entry.Value.displayName
+        if ($name) { $m.displayName = $name }
+        $models[$key] = $m
+    }
+    if ($models.Count) { $snapshot.models = $models }
     $context = @{}
     $source = $inputObject.context_window
     Copy-Numbers $source $context @('context_window_size','total_input_tokens','total_output_tokens') $true
@@ -58,7 +118,7 @@ try {
     if ($context.Count) { $snapshot.context_window = $context }
 
     $encoding = [Text.UTF8Encoding]::new($false)
-    $bytes = $encoding.GetBytes(($snapshot | ConvertTo-Json -Depth 5 -Compress))
+    $bytes = $encoding.GetBytes(($snapshot | ConvertTo-Json -Depth 8 -Compress))
     if ($bytes.Length -gt 65536) { throw 'size' }
     if ($env:LOCALAPPDATA -notmatch '\A[A-Za-z]:[\\/]') { throw 'path' }
     $dir = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'TokenPulse'))
@@ -81,7 +141,7 @@ try {
         [IO.File]::Replace($tempPath, $path, [System.Management.Automation.Language.NullString]::Value)
         $tempPath = $null
     }
-    [Console]::WriteLine("Antigravity | {0} quota windows" -f $quota.Count)
+    [Console]::WriteLine(("Antigravity | {0} quota groups, {1} model or legacy entries" -f $groups.Count,($models.Count + $quota.Count)))
 } catch {
     [Console]::WriteLine('Antigravity | status unavailable')
     exit 1

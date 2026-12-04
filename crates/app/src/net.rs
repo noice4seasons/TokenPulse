@@ -1,5 +1,5 @@
 use std::{collections::HashSet, ffi::c_void, ptr, sync::mpsc, time::{Duration, Instant}};
-use windows::{core::{w, PCWSTR}, Win32::Networking::WinHttp::*};
+use windows::{core::PCWSTR, Win32::Networking::WinHttp::*};
 
 #[derive(Clone, Copy)]
 pub struct FetchPolicy {
@@ -84,23 +84,37 @@ pub fn https_get(url:&str,policy:&FetchPolicy)->Result<Vec<u8>,String>{
 }
 
 fn get(mut target:Target,policy:FetchPolicy,deadline:Instant)->Result<Vec<u8>,String>{
+    request(&mut target,policy,deadline,"GET",None,&[])
+}
+
+pub fn webdav(path:&str,method:&str,headers:&str,data:&[u8],limit:usize,deadline:Instant)->Result<Vec<u8>,String> {
+    let host="dav.jianguoyun.com";
+    let hosts:&'static [&str]=&["dav.jianguoyun.com"];
+    let mut target=parse_and_validate_https_url(&format!("https://{host}{path}"),hosts)?;
+    let policy=FetchPolicy{allowed_hosts:hosts,max_bytes:limit,max_redirects:0,timeout_ms:15000,user_agent:"TokenPulse",accept:None};
+    request(&mut target,policy,deadline,method,Some(headers),data)
+}
+
+fn request(target:&mut Target,policy:FetchPolicy,deadline:Instant,method:&str,extra:Option<&str>,data:&[u8])->Result<Vec<u8>,String>{
     let agent = wide(policy.user_agent);
     let null = PCWSTR::null();
     let session = Handle::new(unsafe {WinHttpOpen(PCWSTR(agent.as_ptr()),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,null,null,0)})?;
     session.timeout(deadline)?;
-    let headers = policy.accept.map(|value|format!("Accept: {value}\r\n").encode_utf16().collect::<Vec<_>>());
+    let headers = extra.map(str::to_owned).or_else(||policy.accept.map(|v|format!("Accept: {v}\r\n"))).map(|v|v.encode_utf16().collect::<Vec<_>>());
+    let verb=wide(method);
+    let len=u32::try_from(data.len()).map_err(|_|"HTTP body too large")?;
     let mut seen = HashSet::from([target.clone()]);
     for hops in 0..=policy.max_redirects {
         session.timeout(deadline)?;
         let host = wide(&target.0);
         let conn = Handle::new(unsafe {WinHttpConnect(session.0,PCWSTR(host.as_ptr()),443,0)})?;
         let path = wide(&target.1);
-        let req = Handle::new(unsafe {WinHttpOpenRequest(conn.0,w!("GET"),PCWSTR(path.as_ptr()),null,null,ptr::null(),WINHTTP_FLAG_SECURE)})?;
+        let req = Handle::new(unsafe {WinHttpOpenRequest(conn.0,PCWSTR(verb.as_ptr()),PCWSTR(path.as_ptr()),null,null,ptr::null(),WINHTTP_FLAG_SECURE)})?;
         req.option(WINHTTP_OPTION_REDIRECT_POLICY,WINHTTP_OPTION_REDIRECT_POLICY_NEVER)?;
         req.option(WINHTTP_OPTION_DISABLE_FEATURE,WINHTTP_DISABLE_COOKIES|WINHTTP_DISABLE_AUTHENTICATION)?;
         req.option(WINHTTP_OPTION_AUTOLOGON_POLICY,WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH)?;
         req.timeout(deadline)?;
-        unsafe {WinHttpSendRequest(req.0,headers.as_deref(),None,0,0,0)}.map_err(|err|err.to_string())?;
+        unsafe {WinHttpSendRequest(req.0,headers.as_deref(),(!data.is_empty()).then_some(data.as_ptr().cast()),len,len,0)}.map_err(|err|err.to_string())?;
         req.timeout(deadline)?;
         unsafe {WinHttpReceiveResponse(req.0,ptr::null_mut())}.map_err(|err|err.to_string())?;
         let mut status = 0u32;
@@ -110,10 +124,11 @@ fn get(mut target:Target,policy:FetchPolicy,deadline:Instant)->Result<Vec<u8>,St
             let mut bytes = (location.len()*2) as u32;
             req.header(WINHTTP_QUERY_LOCATION,location.as_mut_ptr().cast(),&mut bytes)?;
             let value = String::from_utf16(&location[..bytes as usize/2]).map_err(|err|err.to_string())?;
-            target = redirect(&target,&value,policy.allowed_hosts,&mut seen)?;
+            *target = redirect(target,&value,policy.allowed_hosts,&mut seen)?;
             continue;
         }
-        if status != 200 {return Err(format!("unexpected HTTP status {status}"));}
+        let accepted=match method {"PROPFIND"=>status==207,"PUT"=>matches!(status,200|201|204),"MKCOL"=>status==201,_=>status==200};
+        if !accepted {return Err(format!("HTTP {status}"));}
         let mut buffer = [0u8;16384];
         let mut body = Vec::new();
         loop {

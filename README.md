@@ -2,7 +2,7 @@
 
 > **Ultra-lightweight, offline-first Windows 11 native AI Token & Quota monitor for OpenAI Codex and Google Antigravity.**
 >
-> 面向 Windows 11 x64 的极致轻量、默认离线的 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.6 MB**），现已发布 **`v1.3.1`**。
+> 面向 Windows 11 x64 的极致轻量、默认离线的 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.8 MiB**），现已发布 **`v1.4.0`**。
 
 ---
 
@@ -23,12 +23,12 @@
   - **OpenAI Codex**：移植并增强 v4 防复算状态机，离线解析 `rate_limits`（5h / 7d）与 `credits` 四态，支持普通输入 / 缓存读取 / 输出（含推理）与 API 等效估算。
   - **Google Antigravity**：流式只读解析本地 `transcript.jsonl` 数值与模型字段，实时统计离线 Token 消耗与缓存命中率。
 - **深度分析面板**：内置深色（黑曜石）/ 浅色（青瓷霜）双主题与中/英文切换，提供**最近一轮 vs 累计双维缓存命中率**、近 7 天消耗趋势、**近 30 天 5 档活跃热力图**、模型分布表及原生脱敏 JSON / CSV 导出。
-- **多设备本地目录同步（坚果云 / 网盘友好）**：默认关闭、零网络依赖；开启后采用「分设备单写者（Per-Device Shard）」原子同步脱敏汇总与 Codex 5h/7d 额度进度，详情面板支持**按设备列表分类统计、单设备筛选、同步状态与最近同步时间展示**。
+- **多设备同步**默认关闭。可[连接坚果云 WebDAV](docs/jianguoyun-webdav.md)，无需安装网盘客户端。启动、观察到对话完成、距上次成功同步满 15 分钟时同步脱敏快照，详情显示云端确认时间。仍支持原来的本地同步目录。账号与项目标签留在本机。
 
 ### 3. 账号安全与可选联网
 - **默认离线**：用量和额度在本机统计。启动时检查软件更新（GitHub）和刷新模型价格（OpenRouter）是两个独立开关，新配置均默认关闭。也可手动检查更新。已有配置保留已保存的更新设置。
-- **绝不触碰敏感凭据与正文**：不读取 `auth.json` / OAuth Token，不采集或落盘任何对话正文；缺失或已到期的额度状态诚实展示，绝不伪造费用或自动补满 `100%`。
-  - *说明：Antigravity 的本地日志文件仅包含 Token 与模型统计，不包含官方剩余额度百分比；遵循零凭据与不盲信自签证书的安全边界，V1 仅统计其离线 Token 消耗。*
+- **绝不触碰敏感凭据与正文**：不读取 Codex 或 Antigravity 的登录凭据，仅在用户连接坚果云 WebDAV 后保存 TokenPulse 自己的授权，不采集或落盘任何对话正文；缺失或已到期的额度状态诚实展示，绝不伪造费用或自动补满 `100%`。
+  - Antigravity 的对话日志用于统计 Token。Windows 桌面版默认从官方界面读取 Gemini 剩余额度，无需 CLI。TokenPulse 不调用云端额度 API。
 
 ---
 
@@ -43,6 +43,31 @@
    - **拖动**：任务栏模式下支持沿任务栏水平微调；桌面组件 / 悬浮窗模式下可自由拖拽并自动吸附边缘。
 
 > 系统要求：Windows 11 x64。详情统计面板复用系统自带的 Microsoft Edge WebView2 Runtime；即使缺失 Runtime，系统托盘与任务栏/桌面组件仍可独立完整运行。
+
+### Antigravity 桌面版的 Gemini 额度
+
+打开官方桌面端，首次进入前台的本地项目时，TokenPulse 短暂展开模型选择器的 **View Usage**。现有日志扫描器发现当前对话有一条已完成、带回复且没有工具调用的模型记录时，优先读输入框旁的**上下文圆环**，没有圆环时回到 View Usage。两者都只读取 Gemini Models 下的周额度和 5 小时额度。页面未给出的值显示为「—」。相对重置时间以读取时刻换算，精度受官方文案限制。
+
+TokenPulse 每 5 秒检查窗口状态，不会每 5 秒查询额度。它不启动 Antigravity、不移动鼠标、不向其他程序发送按键。正在输入、窗口在后台或当前聊天不匹配时，不打开浮层。最近两分钟的结束信号可等当前会话回到前台再处理。同一会话的重复信号会合并，失败时保留同一窗口和项目上次读到的值与时间。该功能随设置中的 Antigravity 采集开关启停。
+
+手动更新本机 Gemini 余额时，点详情页顶部或托盘菜单的「刷新」，再切到 Antigravity 的本地主页或对话窗口，暂停输入几秒。若正在生成回复或其他菜单已打开，采集会等候。多设备面板的「立即同步」用于交换设备快照，不会打开 Antigravity 的额度菜单。
+
+快照单独保存在本机 SQLite 中，不同步到其他设备。菜单没有可核验的账号标识，重启、观察到登录或设置页面、客户端窗口或项目更换后，必须重新采集才会展示桌面快照。读取时间不能证明服务器刚更新过余额。当前匹配的是 Windows 桌面版英文原生控件。
+
+### 可选配置 · Antigravity CLI 剩余额度
+
+在已登录的官方 Antigravity CLI 中使用本地状态行。将以下配置合入 `%USERPROFILE%\.gemini\antigravity-cli\settings.json`，保留其他设置。把示例中的绝对路径换成实际脚本位置。按当前源码构建的便携包将脚本放在 `tokenpulse.exe` 旁，源码版本的脚本位于 `scripts/`。程序内自动更新只替换可执行文件，使用旧桥接脚本时请从同版本便携包取出新版脚本。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "powershell.exe -NoProfile -NonInteractive -File \"C:\\TokenPulse\\antigravity-statusline-bridge.ps1\""
+  }
+}
+```
+
+CLI 写出状态行后，打开 TokenPulse 详情面板查看 Antigravity 额度，也可在 CLI 中运行 `/usage` 核对。TokenPulse 默认每 90 秒检查 CLI 的本地快照。每组只显示 CLI 明确报告的周窗口或 5 小时窗口，缺失值显示为「—」，单模型额度单独显示。切换账号后，TokenPulse 要等 CLI 写出新状态才能识别变化。未配置桥接或客户端未提供窗口时，仍可查看本地 Token 用量。
 
 ---
 
@@ -72,7 +97,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 |---|---|
 | `crates/core-domain` | 领域模型、定价规则、额度状态机、强校验 DTO 与配置定义 |
 | `crates/provider-codex` | Codex JSONL 只读扫描器、v4 防复算状态机、离线 `rate_limits` / `credits` 解析与 `O(1)` 双轨断点 |
-| `crates/provider-antigravity` | Antigravity `transcript.jsonl` 流式纯数值解析器（零正文、零凭据）与 `O(1)` 双轨断点 |
+| `crates/provider-antigravity` | Antigravity 日志用量扫描、双轨断点与本地状态行额度快照解析 |
 | `crates/store-sqlite` | 内嵌 SQLite WAL 单写队列、乐观版本锁、四态原子提交、热力图与脱敏导出 |
 | `crates/scheduler` | `ReadDirectoryChangesW` 递归目录监听、防抖合并与锁屏/休眠代次取消 |
 | `crates/ui-win32` | Win32 原生托盘、Direct3D11/Direct2D/DirectComposition 任务栏贴靠/桌面组件/悬浮窗引擎 |

@@ -75,6 +75,18 @@ mod tests {
     use VerificationMode::{Full, Tail};
 
     #[test]
+    fn quota_capture_only_follows_a_new_completed_reply() {
+        let row=|extra:&str| format!("{},{}{}\n", ROW.trim_end_matches('}'),extra, "}");
+        let mut fixture=Fixture::new(row(r#""content":"fixture","tool_calls":[{}]"#).as_bytes());
+        let a=fixture.scan(None,Tail);assert_eq!(a.last_reply_at_ms,None);
+        fixture.append(row(r#""content":"fixture","tool_calls":[]"#).as_bytes());
+        let b=fixture.scan(Some(&a.next_checkpoint),Tail);assert_eq!(b.last_reply_at_ms,Some(123));
+        assert_eq!(fixture.scan(Some(&b.next_checkpoint),Tail).last_reply_at_ms,None);
+        fixture.append(row(r#""content":"fixture""#).replace("DONE","RUNNING").as_bytes());
+        assert_eq!(fixture.scan(Some(&b.next_checkpoint),Tail).last_reply_at_ms,None);
+    }
+
+    #[test]
     fn latest_context_uses_newest_file_and_last_completed_request() {
         let fixture = Fixture::new(ROW.as_bytes());
         let path = fixture.roots.brain_dir.join("new/.system_generated/logs/transcript.jsonl");

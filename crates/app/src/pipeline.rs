@@ -14,6 +14,7 @@ use tokenpulse_core_domain::{
     quota::{CreditObservation, QuotaObservation},
 };
 use tokenpulse_provider_antigravity::{
+    statusline::{self, SnapshotStamp},
     AntigravityRoots, AntigravityScanner, DualTrackCheckpoint as AgDualTrackCheckpoint,
     VerificationMode,
 };
@@ -32,8 +33,6 @@ fn err(e: impl Display) -> String {
 
 #[derive(Default, Debug, Serialize)]
 pub struct SyncSummary {
-    #[serde(skip)]
-    pub statusline_context: Option<tokenpulse_provider_antigravity::AntigravityContextSnapshot>,
     pub discovered_files: usize,
     pub scanned_files: usize,
     pub checkpoint_writes: usize,
@@ -46,6 +45,8 @@ pub struct SyncSummary {
     pub files_with_gaps: usize,
     pub elapsed_ms: u128,
     pub service_tier: Option<String>,
+    #[serde(skip)]
+    pub finished_replies: Vec<(String, i64)>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -304,7 +305,10 @@ pub fn sync_codex_once(
         }
         summary.checkpoint_writes += 1;
         match store.commit(batch).map_err(err)? {
-            CommitOutcome::Committed(counts) => summary.committed_entries += counts.inserted,
+            CommitOutcome::Committed(counts) => {
+                summary.committed_entries += counts.inserted;
+                if let Some(at)=scan.last_completion_ms {summary.finished_replies.push((id.to_string(),at));}
+            }
             CommitOutcome::StaleConflict => summary.skipped_stale += 1,
         }
     }
@@ -312,15 +316,74 @@ pub fn sync_codex_once(
     Ok(summary)
 }
 
-fn commit_statusline(
+/// Owned by the serial dashboard reader. A bridge write replaces the file, so
+/// switching accounts is visible even when the previous snapshot is still fresh.
+#[derive(Default)]
+pub(crate) struct StatusLineCache {
+    path: Option<PathBuf>,
+    stamp: Option<SnapshotStamp>,
+    invalid_stamp: bool,
+    pub(crate) key: Option<String>,
+    pub(crate) readable: bool,
+    pub(crate) observed_at_ms: Option<i64>,
+    pub(crate) context: Option<tokenpulse_provider_antigravity::AntigravityContextSnapshot>,
+}
+
+impl StatusLineCache {
+    fn cache_key(path: &Path, tag: Option<&str>) -> String {
+        let mut hash = Sha256::new();
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(tag.unwrap_or_default().as_bytes());
+        hex::encode(hash.finalize())
+    }
+
+    pub(crate) fn refresh(&mut self, store: &StoreHandle, path: &Path, now: i64) -> Result<bool, String> {
+        if self.path.as_deref() != Some(path) {
+            *self = Self { path: Some(path.into()), ..Self::default() };
+        }
+        self.readable = false;
+        let (stamp, snapshot) = statusline::read_changed(path, now, self.stamp.as_ref()).map_err(|error| {
+            if let Some(invalid) = error.get_ref().and_then(|e| e.downcast_ref::<statusline::InvalidSnapshot>()) {
+                if let Some(tag) = invalid.scope_tag.as_deref() {
+                    let key = Self::cache_key(path, Some(tag));
+                    if self.key.as_ref() != Some(&key) {
+                        self.key = Some(key);
+                        self.observed_at_ms = None;
+                        self.context = None;
+                    }
+                }
+                self.stamp = Some(invalid.stamp.clone());
+                self.invalid_stamp = true;
+            }
+            err(error)
+        })?;
+        if let Some(mut snapshot) = snapshot {
+            // Never display a previous account if committing its successor fails.
+            self.stamp = None;
+            let key = Self::cache_key(path, snapshot.scope_tag.as_deref());
+            self.key = Some(key.clone());
+            self.context = snapshot.context.take();
+            self.observed_at_ms = snapshot.quotas.first().and_then(|q| q.event_time_ms);
+            commit_quota_snapshot(store, snapshot, key, now, statusline::SCOPE)?;
+            self.stamp = Some(stamp);
+            self.invalid_stamp = false;
+            self.readable = true;
+            Ok(true)
+        } else {
+            self.readable = !self.invalid_stamp;
+            Ok(false)
+        }
+    }
+}
+
+pub(crate) fn commit_quota_snapshot(
     store: &StoreHandle,
     mut snapshot: tokenpulse_provider_antigravity::statusline::StatusLineSnapshot,
+    cache_key: String,
     now: i64,
+    scope: &str,
 ) -> Result<(), String> {
-    use tokenpulse_provider_antigravity::statusline;
-    if snapshot.quotas.is_empty() && snapshot.credit.is_none() {
-        return Ok(());
-    }
     // Hash only projected metadata. Arrival time must not turn an idle poll
     // into a new observation or refresh its age.
     for q in &mut snapshot.quotas {
@@ -329,8 +392,8 @@ fn commit_statusline(
     if let Some(c) = &mut snapshot.credit {
         c.ingested_at_ms = 0;
     }
-    let revision = digest(&serde_json::to_vec(&(&snapshot.quotas, &snapshot.credit)).map_err(err)?);
-    let old = store.source_state(statusline::SCOPE).map_err(err)?;
+    let revision = digest(&serde_json::to_vec(&(&cache_key, &snapshot.quotas, &snapshot.credit)).map_err(err)?);
+    let old = store.source_state(scope).map_err(err)?;
     if old.as_ref().is_some_and(|s| s.version_token == revision) { return Ok(()) }
     for q in &mut snapshot.quotas {
         q.ingested_at_ms = if q.event_time_trusted {
@@ -346,19 +409,21 @@ fn commit_statusline(
     let batch = CommitBatch {
         expected,
         source: SourceState {
-            source_id: statusline::SCOPE.into(), provider: ProviderId::Antigravity,
-            current_path_hash: digest(statusline::SCOPE.as_bytes()),
+            source_id: scope.into(), provider: ProviderId::Antigravity,
+            current_path_hash: cache_key,
             volume_serial: String::new(), file_index: String::new(), creation_time_100ns: None,
             generation: 0, committed_offset: 0, version_token: revision,
             checkpoint_json: "{}".into(), resume_state_json: "{}".into(),
             sealed_before_ms: None, updated_at_ms: now,
         },
-        mode: CommitMode::Tail, entries: vec![], identity_links: vec![], identity_seeds: vec![],
+        mode: CommitMode::ReplaceQuotaSnapshot, entries: vec![], identity_links: vec![], identity_seeds: vec![],
         quotas: snapshot.quotas,
         credits: snapshot.credit.into_iter().collect(),
     };
-    store.commit(batch).map_err(err)?;
-    Ok(())
+    match store.commit(batch).map_err(err)? {
+        CommitOutcome::Committed(_) => Ok(()),
+        CommitOutcome::StaleConflict => Err("Superseded statusLine snapshot".into()),
+    }
 }
 
 pub fn sync_antigravity_once(
@@ -370,13 +435,6 @@ pub fn sync_antigravity_once(
     scope: ScanScope<'_>,
 ) -> Result<SyncSummary, String> {
     let start = Instant::now();
-    let mut statusline_context = None;
-    if !(scope.cancelled)() {
-        if let Ok(mut snapshot) = tokenpulse_provider_antigravity::statusline::read(now_ms) {
-            statusline_context = snapshot.context.take();
-            commit_statusline(store, snapshot, now_ms)?;
-        }
-    }
     let files = scope
         .files(
             || {
@@ -389,7 +447,6 @@ pub fn sync_antigravity_once(
         )
         .map_err(err)?;
     let mut summary = SyncSummary {
-        statusline_context,
         discovered_files: files.len(),
         ..Default::default()
     };
@@ -422,6 +479,15 @@ pub fn sync_antigravity_once(
                 scope.cancelled,
             )
             .map_err(err)?;
+        if !force_rebuild && !scan.rebased {
+            if let Some(created) = scan.last_reply_at_ms {
+                // A long reply can be created well before its terminal record is appended.
+                let at = if scan.scanned_from_offset > 0 { file.mtime_ms } else { created };
+                if (0..=120_000).contains(&now_ms.saturating_sub(at)) {
+                    summary.finished_replies.push((file.conversation_id.clone(), at));
+                }
+            }
+        }
         let cp = &scan.next_checkpoint;
         summary.scanned_files += 1;
         summary.rebased_files += usize::from(scan.rebased);
@@ -705,16 +771,40 @@ mod tests {
     }
 
     #[test]
+    fn desktop_snapshot_is_local_and_scoped_separately_from_cli() {
+        use crate::desktop_quota::SCOPE;
+        let dir=std::env::temp_dir().join(format!("tokenpulse-uia-quota-{}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture=Fixture(dir);
+        let store=StoreHandle::open(fixture.0.join("usage.db")).unwrap();
+        let path=fixture.0.join("sample.json");
+        fs::write(&path,br#"{"timestamp_ms":1000,"quota":{"gemini-weekly":{"remaining_fraction":0}}}"#).unwrap();
+        let mut cache=StatusLineCache::default();cache.refresh(&store,&path,1000).unwrap();
+        for key in ["desktop-1","desktop-2"] {
+            let mut snap=statusline::read_path(&path,1000).unwrap();
+            for row in &mut snap.quotas {row.scope_id=SCOPE.into();}
+            commit_quota_snapshot(&store,snap,key.into(),1000,SCOPE).unwrap();
+        }
+        let read=|scope,key:String| store.local_quota_snapshot(ProviderId::Antigravity,scope,key).unwrap().0;
+        assert!(read(SCOPE,"desktop-1".into()).is_empty());
+        assert_eq!(read(SCOPE,"desktop-2".into())[0].used_pct,Some(100.));
+        assert_eq!(read(statusline::SCOPE,cache.key.unwrap()).len(),1);
+        let merged=store.query_merged_quotas(Some(ProviderId::Antigravity),"local",1000).unwrap();
+        assert!(merged.iter().all(|q|q.observation.scope_id!=SCOPE));
+    }
+
+    #[test]
     fn statusline_only_commit_survives_idle_polls() {
-        use tokenpulse_provider_antigravity::statusline::{read_path, SCOPE};
+        use tokenpulse_provider_antigravity::statusline::SCOPE;
         let dir = std::env::temp_dir().join(format!("tokenpulse-statusline-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let fixture = Fixture(dir);
         let path = fixture.0.join("quota.json");
         fs::write(&path, br#"{"timestamp_ms":1000,"plan_tier":"Pro","quota":{"gemini_5h":{"remaining_fraction":0.75}}}"#).unwrap();
         let store = StoreHandle::open(fixture.0.join("usage.db")).unwrap();
+        let mut cache = StatusLineCache::default();
         for now in [1000, 2000] {
-            commit_statusline(&store, read_path(&path, now).unwrap(), now).unwrap();
+            assert_eq!(cache.refresh(&store, &path, now).unwrap(), now == 1000);
             let state = store.source_state(SCOPE).unwrap().unwrap();
             assert_eq!(state.updated_at_ms, 1000);
             let quotas = store.query_merged_quotas(Some(ProviderId::Antigravity), "local", now).unwrap();
@@ -723,6 +813,52 @@ mod tests {
             let credit = store.query_merged_credit(ProviderId::Antigravity, now).unwrap().unwrap();
             assert_eq!(credit.plan_type.as_deref(), Some("Pro"));
         }
+    }
+
+    #[test]
+    fn statusline_failure_switch_and_empty_snapshot_never_fill_from_history() {
+        use tokenpulse_provider_antigravity::statusline::SCOPE;
+        let dir = std::env::temp_dir().join(format!("tokenpulse-quota-switch-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let path = fixture.0.join("quota.json");
+        let store = StoreHandle::open(fixture.0.join("usage.db")).unwrap();
+        let mut cache = StatusLineCache::default();
+        let query = |key: &String| store.local_quota_snapshot(ProviderId::Antigravity, SCOPE, key.clone()).unwrap();
+        let write = |account: char, quota: Value| fs::write(&path, json!({
+            "scope_tag": account.to_string().repeat(64), "timestamp_ms":1000, "quota":quota
+        }).to_string()).unwrap();
+        write('a', json!({"gemini_5hr":{"remaining_fraction":0.4}, "claude_week":{"remaining_fraction":0.5}}));
+        assert!(cache.refresh(&store, &path, 1001).unwrap());
+        let a = cache.key.clone().unwrap();
+        assert_eq!(query(&a).0.len(), 2);
+        fs::write(&path, "{bad").unwrap();
+        assert!(cache.refresh(&store, &path, 2000).is_err());
+        assert!(!cache.readable);
+        assert_eq!(cache.key.as_ref(), Some(&a));
+        assert!(query(&a).0.iter().all(|q| q.event_time_ms == Some(1000)));
+        assert!(!cache.refresh(&store, &path, 2001).unwrap()); // Same malformed file is not reparsed.
+        assert!(!cache.readable);
+        write('b', json!("invalid quota section"));
+        assert!(cache.refresh(&store, &path, 2002).is_err());
+        let pending = cache.key.clone().unwrap();
+        assert_ne!(a, pending);
+        assert!(query(&pending).0.is_empty());
+        write('b', json!({"claude_week":{"remaining_fraction":0}}));
+        assert!(cache.refresh(&store, &path, 3000).unwrap());
+        let b = cache.key.clone().unwrap();
+        assert_eq!(b, pending);
+        assert_ne!(a, b);
+        assert!(query(&a).0.is_empty());
+        let (rows, credit) = query(&b);
+        assert!(credit.is_none());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].used_pct, Some(100.));
+        write('b', json!({}));
+        assert!(cache.refresh(&store, &path, 4000).unwrap());
+        assert!(query(&b).0.is_empty());
+        assert!(cache.refresh(&store, &fixture.0.join("other.json"), 5000).is_err());
+        assert!(cache.key.is_none());
     }
 
     #[test]

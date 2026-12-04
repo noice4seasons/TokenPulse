@@ -5,7 +5,7 @@ use crate::{
         claim_device, restore_device, retire_device, sync_folder_once, validate_sync_root,
         verify_claim_candidate, SyncRuntimeState,
     },
-    pipeline::{sync_antigravity_once, sync_codex_once, ScanScope},
+    pipeline::{sync_antigravity_once, sync_codex_once, ScanScope, StatusLineCache},
     single_instance::{activate_message_id, InstanceGuard},
 };
 use std::{
@@ -28,7 +28,7 @@ use tokenpulse_core_domain::{
     },
     models::ProviderId,
     quota::{
-        should_alert_low_quota, ProviderAvailability, QuotaObservation, QuotaPeriodKind,
+        should_alert_low_quota, CreditObservation, ProviderAvailability, QuotaObservation, QuotaPeriodKind,
         QuotaWindowState,
     },
 };
@@ -110,11 +110,16 @@ struct SyncShared {
     publish_paused: bool,
     recovery_notice: Option<String>,
     ag_context: Option<tokenpulse_provider_antigravity::AntigravityContextSnapshot>,
+    ag_cache_key: Option<String>,
+    ag_cache_readable: bool,
+    desktop_key: Option<String>,
+    desktop_readable: bool,
     device_id: String,
     device_name: String,
     generation: u64,
     seq: u64,
     last_published_at_ms: Option<i64>,
+    drive_pending: bool,
     last_error: Option<String>,
     sync_enabled: bool,
 }
@@ -200,7 +205,7 @@ fn fresh_context(observed: i64, now: i64) -> bool {
 }
 
 fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: DeviceScope)
-    -> AppResult<(Vec<QuotaBarDto>, ProviderAvailability)> {
+    -> AppResult<(Vec<QuotaBarDto>, ProviderAvailability, Option<CreditObservation>)> {
     let mut bars = Vec::new();
     if let Some(c) = sync.ag_context.as_ref().filter(|c|
         !matches!(scope, DeviceScope::Remote(_)) && fresh_context(c.observed_at_ms, now)) {
@@ -213,17 +218,31 @@ fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: Dev
             },
         });
     }
-    let mut active = false;
-    for q in store.query_merged_quotas(Some(ProviderId::Antigravity), &sync.device_name, now).map_err(err)? {
-        let obs = q.observation;
+    let (mut rows, mut credit) = match (&scope, &sync.ag_cache_key) {
+        (DeviceScope::Remote(id), _) => store.remote_quota_snapshot(ProviderId::Antigravity, id, now).map_err(err)?,
+        (_, Some(key)) => store.local_quota_snapshot(ProviderId::Antigravity,
+            tokenpulse_provider_antigravity::statusline::SCOPE, key.clone()).map_err(err)?,
+        _ => Default::default(),
+    };
+    let desktop = sync.desktop_key.as_ref().filter(|_| !matches!(scope, DeviceScope::Remote(_)));
+    if let Some(key) = desktop {
+        rows.retain(|q| matches!(q.period_kind, QuotaPeriodKind::Unknown(_)));
+        for model in &mut rows { model.target_label = format!("CLI · {}", model.target_label); }
+        credit = None; // The desktop popup does not establish that the CLI uses the same account.
+        rows.extend(store.local_quota_snapshot(ProviderId::Antigravity, crate::desktop_quota::SCOPE, key.clone()).map_err(err)?.0);
+    }
+    let has_quotas = !rows.is_empty();
+    for obs in rows {
         let state = obs.window_state(now);
-        active |= matches!(state, QuotaWindowState::Active { .. });
         bars.push(QuotaBarDto {
             observed_at_ms: Some(effective(&obs)), target_label: obs.target_label, period_kind: obs.period_kind,
-            account_confirmed: obs.account_confirmed, source_device_name: q.source_device_name.filter(|_| sync.sync_enabled), state,
+            account_confirmed: obs.account_confirmed, source_device_name: None, state,
         });
     }
-    if active { return Ok((bars, ProviderAvailability::Available)); }
+    if has_quotas {
+        let available = if desktop.is_some() { sync.desktop_readable && bars.iter().any(|q| q.target_label == "Gemini Models" && q.observed_at_ms.is_some_and(|at| (0..=60_000).contains(&now.saturating_sub(at)))) } else { sync.ag_cache_readable && !matches!(scope, DeviceScope::Remote(_)) };
+        return Ok((bars, if available { ProviderAvailability::Available } else { ProviderAvailability::CachedOnly }, credit));
+    }
     for (hours, period_kind, window_label) in [(5, QuotaPeriodKind::FiveHour, "5h"), (168, QuotaPeriodKind::Weekly, "7d")] {
         let range = store.query_merged_exact_range(now.saturating_sub(hours * 3_600_000), now,
             Some(ProviderId::Antigravity), scope.clone()).map_err(err)?.aggregate;
@@ -234,7 +253,7 @@ fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: Dev
                 request_count: range.metrics.request_count, window_label: window_label.into() },
         });
     }
-    Ok((bars, ProviderAvailability::CachedOnly))
+    Ok((bars, ProviderAvailability::CachedOnly, credit))
 }
 
 fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<Frame> {
@@ -257,6 +276,7 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
     let metrics = today.metrics;
     let prompt =
         u128::from(metrics.non_cached_input_tokens) + u128::from(metrics.cache_read_tokens);
+    let (antigravity, _, ag_credit) = antigravity_bars(store, sync, now, DeviceScope::All)?;
     let overlay = OverlaySnapshotDto {
         protocol_version: PROTOCOL_VERSION,
         codex: resolved_quotas
@@ -275,9 +295,8 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
             })
             .collect(),
         codex_plan_type,
-        antigravity: antigravity_bars(store, sync, now, DeviceScope::All)?.0,
-        antigravity_plan_type: store.query_merged_credit(ProviderId::Antigravity, now)
-            .map_err(err)?.and_then(|c| c.plan_type),
+        antigravity,
+        antigravity_plan_type: ag_credit.and_then(|c| c.plan_type),
         today_tokens: (today.coverage != Coverage::Unknown).then_some(metrics.total_tokens),
         today_coverage: today.coverage,
         cache_hit_ratio: (prompt > 0).then(|| metrics.cache_read_tokens as f64 / prompt as f64),
@@ -347,7 +366,7 @@ fn dashboard(
         if filter.provider.is_some_and(|wanted| wanted != p) {
             continue;
         }
-        let (bars, availability) = if p == ProviderId::Antigravity {
+        let (bars, availability, credit) = if p == ProviderId::Antigravity {
             antigravity_bars(store, sync, now, scope.clone())?
         } else {
             let quotas = store.query_merged_quotas(Some(p), &sync.device_name, now).map_err(err)?;
@@ -366,9 +385,8 @@ fn dashboard(
                     },
                 })
                 .collect();
-            (bars, ProviderAvailability::CachedOnly)
+            (bars, ProviderAvailability::CachedOnly, store.query_merged_credit(p, now).map_err(err)?)
         };
-        let credit = store.query_merged_credit(p, now).map_err(err)?;
         providers.push(ProviderCardDto {
             provider: p,
             availability,
@@ -425,6 +443,7 @@ fn dashboard(
         config_recovery_notice: sync.recovery_notice.clone(),
         selected_device_id: filter.device_id.clone(),
         sync_last_published_at_ms: sync.last_published_at_ms,
+        drive_pending: sync.drive_pending,
         sync_error: sync.last_error.clone(),
         updated_at_ms: now,
     })
@@ -437,6 +456,7 @@ enum Read {
     Stop,
 }
 enum Work {
+    ManualRefresh,
     Watch(WatchEvent),
     Refresh { full: bool },
     SyncNow,
@@ -458,6 +478,8 @@ enum Event {
     Cached(Box<Frame>),
     Synced(CancelToken, Box<Frame>),
     SyncSeqAdvanced,
+    DriveSetup(AppResult<Option<(String,String)>>),
+    DriveStatus,
     DeviceFinished {
         session: u64,
         action: DeviceAction,
@@ -530,17 +552,56 @@ impl Mailbox {
 fn read_loop(
     store: StoreHandle,
     sync_shared: Arc<Mutex<SyncShared>>,
+    settings: Arc<Mutex<AppConfig>>,
+    gate: Arc<Gate>,
     rx: Receiver<Read>,
     ui: Mailbox,
     shutdown: Arc<AtomicBool>,
 ) {
     let reader = store.with_cancellation(shutdown.clone());
+    let mut cache = StatusLineCache::default();
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         let now = now_ms();
-        let sync = sync_shared.lock().unwrap().clone();
+        let mut sync = sync_shared.lock().unwrap().clone();
+        match &job {
+            Read::Stop => break,
+            Read::Snapshot(token, _) if token.is_cancelled() => continue,
+            Read::Detail(_, _, _, flag) if flag.load(Ordering::Acquire) => continue,
+            _ => {}
+        }
+        let (ag_enabled, poll_secs) = {
+            let cfg = settings.lock().unwrap();
+            (cfg.antigravity.enabled, cfg.antigravity.poll_interval_secs)
+        };
+        let uses_local_quotas = match &job {
+            Read::Detail(_, filter, format, _) => format.is_none() && filter.provider != Some(ProviderId::Codex)
+                && !matches!(filter.device_scope(&sync.device_id), DeviceScope::Remote(_)),
+            _ => true,
+        };
+        if !ag_enabled || gate.ctl.active_token().is_none() { sync.desktop_key = None; }
+        if ag_enabled && uses_local_quotas {
+            // The file is already the producer's local cache. On open or on the
+            // existing polling tick only decode it again if its revision changed.
+            let running = gate.ctl.active_token().is_some();
+            if running {
+                if let Ok(path) = tokenpulse_provider_antigravity::statusline::snapshot_path() {
+                    let _ = cache.refresh(&reader, &path, now);
+                }
+            }
+            sync.ag_cache_key.clone_from(&cache.key);
+            sync.ag_cache_readable = running && cache.readable && cache.observed_at_ms.is_some_and(|at|
+                (0..=i64::from(poll_secs) * 1_000).contains(&now.saturating_sub(at)));
+            if let Some(context) = cache.context.as_ref().filter(|c| fresh_context(c.observed_at_ms, now)) {
+                sync.ag_context = Some(context.clone());
+                sync_shared.lock().unwrap().ag_context = sync.ag_context.clone();
+            } else if sync.ag_context.as_ref().is_some_and(|c| !c.estimated) {
+                sync.ag_context = None;
+                sync_shared.lock().unwrap().ag_context = None;
+            }
+        }
         match job {
             Read::Stop => break,
             Read::Initial => match cached_frame(&reader, &sync, now) {
@@ -645,6 +706,7 @@ fn refresh_log_watch(
 }
 
 fn scan_loop(
+    desktop_capture: bool,
     store: &StoreHandle,
     data_dir: &Path,
     settings: &Mutex<AppConfig>,
@@ -675,13 +737,53 @@ fn scan_loop(
     let mut queue = DebounceQueue::new(Default::default());
     let mut periodic = Instant::now() + WATCH_HEALTH_INTERVAL;
     let mut pending = PendingScan::default();
+    let mut desktop_monitor = crate::desktop_quota::Monitor::default();
+    let mut next_desktop = Instant::now();
+    let started_at = now_ms();
     let mut next_ag_poll = Instant::now();
     let mut next_inventory = Instant::now() + INVENTORY_INTERVAL;
     let mut full = false;
     let mut force_sync = false;
+    let mut drive=crate::drive::Drive::default();
+    let mut drive_wake=None;
+    let mut drive_completions=HashMap::<String,i64>::new();
     let mut started = false;
     loop {
         let now = Instant::now();
+        if drive_wake.is_some_and(|t|now>=t){
+            drive_wake=None;
+            queue.mark_dirty(DirtyKey::Source(()),now);
+        }
+        if desktop_capture && now >= next_desktop {
+            next_desktop = now + Duration::from_secs(5);
+            let enabled = started && settings.lock().unwrap().antigravity.enabled;
+            let token = gate.begin().filter(|_| enabled);
+            let change = if token.is_some() { desktop_monitor.tick(now_ms()) } else { desktop_monitor.clear() };
+            use crate::desktop_quota::Change;
+            let mut shared = sync_shared.lock().unwrap();
+            let changed = match change {
+                Change::Clear => { shared.desktop_key = None; shared.desktop_readable=false; true }
+                Change::Failed => std::mem::take(&mut shared.desktop_readable),
+                Change::Snapshot(key,rows) if token.as_ref().is_some_and(|(t,_)| !t.is_cancelled()) => {
+                    let snapshot = tokenpulse_provider_antigravity::statusline::StatusLineSnapshot {
+                        quotas: rows, credit: None, context: None, scope_tag: None,
+                    };
+                    let stored = crate::pipeline::commit_quota_snapshot(store, snapshot, key.clone(), now_ms(), crate::desktop_quota::SCOPE).is_ok();
+                    if stored {
+                        shared.desktop_key = Some(key);
+                    } else {
+                        ui.post(Event::Error("无法保存本次 Gemini 额度快照，已保留上次成功值。".into()));
+                    }
+                    shared.desktop_readable = stored;
+                    true
+                }
+                _ => false,
+            };
+            drop(shared);
+            if changed {
+                if let Some((t,f))=token { reads.send(Read::Snapshot(t,f)).map_err(err)?; }
+            }
+        }
         if now >= next_ag_poll {
             let ag_config = &settings.lock().unwrap().antigravity;
             next_ag_poll = now + Duration::from_secs(u64::from(ag_config.poll_interval_secs.max(1)));
@@ -709,6 +811,14 @@ fn scan_loop(
                 let cancelled = || token.is_cancelled();
                 let live = store.with_cancellation(flag.clone());
                 let config = settings.lock().unwrap().clone();
+                let drive_mode=desktop_capture && config.folder_sync.enabled && config.folder_sync.webdav_connection.is_some();
+                let mut completed=false;
+                let mut completion=|id:String,at:i64| {
+                    if drive_mode && at>=started_at && at<=now_ms() {
+                        let last=drive_completions.entry(id).or_default();
+                        if at>*last {*last=at;completed=true;}
+                    }
+                };
                 if config.codex.enabled {
                     let result = codex.as_ref().map_err(Clone::clone).and_then(|codex| {
                         if changes.maintenance {
@@ -719,13 +829,14 @@ fn scan_loop(
                             );
                         }
                         if changes.codex.pending() && !cancelled() {
-                            sync_codex_once(
+                            let scan=sync_codex_once(
                                 codex,
                                 &live,
                                 now_ms(),
                                 rebuild,
                                 changes.codex.scope(&cancelled),
                             )?;
+                            for (id,at) in scan.finished_replies {completion(id,at);}
                         }
                         Ok(())
                     });
@@ -751,7 +862,7 @@ fn scan_loop(
                             );
                         }
                         if (changes.ag_poll || changes.ag.pending()) && !cancelled() {
-                            let summary = sync_antigravity_once(
+                            let ag_scan = sync_antigravity_once(
                                 ag,
                                 &live,
                                 &mut scanners,
@@ -759,10 +870,16 @@ fn scan_loop(
                                 rebuild,
                                 changes.ag.scope(&cancelled),
                             )?;
-                            let at = now_ms();
-                            let context = summary.statusline_context.filter(|c| fresh_context(c.observed_at_ms, at))
-                                .or_else(|| tokenpulse_provider_antigravity::latest_context(ag).ok().flatten());
-                            if !cancelled() { sync_shared.lock().unwrap().ag_context = context; }
+                            for (id,at) in ag_scan.finished_replies {
+                                completion(format!("ag:{id}"),at);
+                                if desktop_capture && at >= started_at { desktop_monitor.reply(id,at); next_desktop=Instant::now(); }
+                            }
+                            let has_live_context = sync_shared.lock().unwrap().ag_context.as_ref()
+                                .is_some_and(|c| !c.estimated && fresh_context(c.observed_at_ms, now_ms()));
+                            if !has_live_context && !cancelled() {
+                                let context = tokenpulse_provider_antigravity::latest_context(ag).ok().flatten();
+                                if !cancelled() { sync_shared.lock().unwrap().ag_context = context; }
+                            }
                         }
                         Ok(())
                     });
@@ -774,13 +891,17 @@ fn scan_loop(
                 }
                 if !token.is_cancelled() {
                     let sync_now_ms = now_ms();
+                    let cache=Path::new(config.folder_sync.sync_dir.as_deref().unwrap_or(""));
+                    if drive_mode {drive.select(config.folder_sync.webdav_connection.as_deref().unwrap(),cache,&config.folder_sync.group_id,&sync_runtime.device_id);}
+                    else {drive=Default::default();drive_wake=None;}
+                    let drive_due=drive_mode && drive.schedule.due(Instant::now(),completed||publish_now);
                     let sync_res = sync_folder_once(
                         &config.folder_sync,
                         &mut sync_runtime,
                         &live,
                         &forbidden_roots,
                         sync_now_ms,
-                        publish_now,
+                        publish_now || drive_due || completed,
                     );
                     let dev_name = if config.folder_sync.device_name.trim().is_empty() {
                         default_device_name()
@@ -789,11 +910,26 @@ fn scan_loop(
                     };
                     match sync_res {
                         Ok(outcome) => {
+                            if drive_due && outcome.publication_error.is_none() && outcome.published_at_ms.is_some(){
+                                if let Some(devices)=outcome.active_watch_dir.as_deref(){
+                                    {
+                                        let mut s=sync_shared.lock().unwrap();
+                                        s.drive_pending=drive.confirmed.is_none_or(|(seq,_)|seq!=sync_runtime.seq);
+                                    }
+                                    ui.post(Event::DriveStatus);
+                                    drive.sync(cache,devices,&config.folder_sync.group_id,&sync_runtime.device_id,sync_runtime.seq,now_ms);
+                                    drive_wake=drive.schedule.retry.or(drive.schedule.next);
+                                    if token.is_cancelled() {continue;}
+                                    // Import any validated, downloaded peers without another cloud request.
+                                    queue.mark_dirty(DirtyKey::Source(()),Instant::now());
+                                }
+                            }
                             {
                                 let mut shared = sync_shared.lock().unwrap();
                                 shared.device_name = dev_name;
                                 shared.seq = sync_runtime.seq;
-                                shared.last_published_at_ms = outcome.published_at_ms;
+                                shared.last_published_at_ms = if drive_mode {drive.confirmed.map(|(_,at)|at)}else{outcome.published_at_ms};
+                                shared.drive_pending=drive_mode && (outcome.publication_error.is_some() || drive.confirmed.is_none_or(|(seq,_)|seq!=sync_runtime.seq));
                                 shared.sync_enabled = config.folder_sync.enabled
                                     && config.folder_sync.sync_dir.is_some();
                                 shared.last_error = if outcome.publication_error.is_some() {
@@ -804,7 +940,7 @@ fn scan_loop(
                                         outcome.peer_errors
                                     ))
                                 } else {
-                                    None
+                                    drive.error.clone()
                                 };
                             }
                             if outcome.seq_advanced {
@@ -846,6 +982,7 @@ fn scan_loop(
                         }
                         Err(e) => {
                             let mut shared = sync_shared.lock().unwrap();
+                            shared.drive_pending=drive_mode;
                             shared.device_name = dev_name;
                             shared.sync_enabled =
                                 config.folder_sync.enabled && config.folder_sync.sync_dir.is_some();
@@ -859,6 +996,8 @@ fn scan_loop(
             }
         }
         let deadline = queue.next_deadline().unwrap_or(periodic).min(periodic).min(next_ag_poll);
+        let deadline = if desktop_capture { deadline.min(next_desktop) } else { deadline };
+        let deadline=drive_wake.map_or(deadline,|t|deadline.min(t));
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Work::Watch(event)) => {
                 match event {
@@ -888,6 +1027,13 @@ fn scan_loop(
                 full |= rebuild;
                 queue.reconcile_all(Instant::now());
             }
+            Ok(Work::ManualRefresh) => {
+                desktop_monitor.request_usage();
+                next_desktop = Instant::now();
+                pending.reconcile();
+                started = true;
+                queue.reconcile_all(Instant::now());
+            }
             Ok(Work::SyncNow) => {
                 pending.reconcile();
                 started = true;
@@ -896,8 +1042,11 @@ fn scan_loop(
             }
             Ok(Work::Device { session, action, target, mut state }) => {
                 let cfg = &state.config.folder_sync;
+                let cloud=cfg.webdav_connection.is_some();
                 let now = now_ms();
-                let result = if *cfg != settings.lock().unwrap().folder_sync {
+                let result = if cfg.webdav_connection.is_some() {
+                    Err("Device retirement and identity claims are available only for folder sync.".into())
+                } else if *cfg != settings.lock().unwrap().folder_sync {
                     Err("Sync settings changed. Refresh the device list and try again.".into())
                 } else if gate.begin().is_none() {
                     Err("Resume synchronization before managing devices.".into())
@@ -922,7 +1071,7 @@ fn scan_loop(
                     shared.device_id.clone_from(&sync_runtime.device_id);
                     shared.generation = sync_runtime.generation;
                     shared.seq = sync_runtime.seq;
-                    shared.last_published_at_ms = sync_runtime.last_published_at_ms;
+                    if !cloud {shared.last_published_at_ms = sync_runtime.last_published_at_ms;}
                 }
                 ui.post(Event::DeviceFinished { session, action, target, result });
                 queue.mark_dirty(DirtyKey::Source(()), Instant::now());
@@ -945,7 +1094,7 @@ fn scan_loop(
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
-    // Best-effort final publish on clean shutdown so latest session activity syncs to Nutstore.
+    // Persist the newest local snapshot even if the network is unavailable.
     let final_cfg = settings.lock().unwrap().folder_sync.clone();
     if final_cfg.enabled && final_cfg.sync_dir.is_some() {
         if let Ok(outcome) = sync_folder_once(
@@ -956,10 +1105,16 @@ fn scan_loop(
             now_ms(),
             true,
         ) {
+            if desktop_capture && final_cfg.webdav_connection.is_some() && outcome.publication_error.is_none() && outcome.published_at_ms.is_some() && drive.confirmed.is_none_or(|(seq,_)|seq!=sync_runtime.seq) {
+                if let (Some(cache),Some(devices))=(final_cfg.sync_dir.as_deref(),outcome.active_watch_dir.as_deref()){
+                    drive.select(final_cfg.webdav_connection.as_deref().unwrap(),Path::new(cache),&final_cfg.group_id,&sync_runtime.device_id);
+                    drive.sync(Path::new(cache),devices,&final_cfg.group_id,&sync_runtime.device_id,sync_runtime.seq,now_ms);
+                }
+            }
             if outcome.seq_advanced {
                 let mut shared = sync_shared.lock().unwrap();
                 shared.seq = sync_runtime.seq;
-                shared.last_published_at_ms = outcome.published_at_ms;
+                shared.last_published_at_ms = if final_cfg.webdav_connection.is_some(){drive.confirmed.map(|(_,at)|at)}else{outcome.published_at_ms};
             }
         }
     }
@@ -983,6 +1138,7 @@ struct Workers {
 }
 impl Workers {
     fn start(
+        desktop_capture: bool,
         path: PathBuf,
         data_dir: PathBuf,
         config: AppConfig,
@@ -1003,6 +1159,8 @@ impl Workers {
         let worker_settings = settings.clone();
         let shared = Arc::new(Mutex::new(sync_shared));
         let reader_shared = shared.clone();
+        let reader_settings = settings.clone();
+        let reader_gate = gate.clone();
         let worker_shared = shared.clone();
         let join = thread::Builder::new()
             .name("TokenPulse sync".into())
@@ -1013,9 +1171,10 @@ impl Workers {
                     let target = ui.clone();
                     let reader = thread::Builder::new()
                         .name("TokenPulse cache".into())
-                        .spawn(move || read_loop(source, reader_shared, queries, target, stop))
+                        .spawn(move || read_loop(source, reader_shared, reader_settings, reader_gate, queries, target, stop))
                         .map_err(err)?;
                     let outcome = scan_loop(
+                        desktop_capture,
                         &store,
                         &data_dir,
                         &worker_settings,
@@ -1091,7 +1250,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             Event::OverlayAction(wp.0)
         } else if msg != 0 && msg == route.activate {
             Event::Open
-        } else if msg == WM_CLOSE {
+        } else if msg == WM_CLOSE || (msg==WM_ENDSESSION && wp.0!=0) {
             Event::Exit
         } else if let Some(change) = native::classify_window_message(msg, wp.0) {
             let (reason, pause) = match change {
@@ -1237,6 +1396,7 @@ struct Desktop {
     paused: bool,
     bench: bool,
     update_in_flight: Arc<AtomicBool>,
+    drive_connecting: bool,
     update_status: UpdateUiStatus,
     available_update: Option<crate::updater::UpdateCandidate>,
     pending_update: Option<crate::updater::StagedUpdate>,
@@ -1296,6 +1456,8 @@ impl Desktop {
             let ag = if self.state.config.antigravity.enabled {
                 f.ag_today_tokens
             } else {
+                dto.antigravity.clear();
+                dto.antigravity_plan_type = None;
                 None
             };
             o.update_snapshot_with_offline_tokens(dto, ag)
@@ -1310,6 +1472,14 @@ impl Desktop {
         let threshold = f64::from(cfg.low_quota_threshold_pct);
         let mut status = TrayIconState::Offline;
         let mut lines = Vec::new();
+        if cfg.folder_sync.enabled && cfg.folder_sync.webdav_connection.is_some() {
+            let s=self.workers.sync_shared.lock().unwrap();
+            let zh=cfg.language==Language::ZhCn;
+            let text=if s.last_error.is_some(){if zh{"同步失败，稍后重试"}else{"Sync failed"}}
+                else if s.drive_pending || s.last_published_at_ms.is_none(){if zh{"待云端确认"}else{"Awaiting confirmation"}}
+                else if zh{"云端已确认"}else{"Confirmed"};
+            lines.push(format!("坚果云 WebDAV · {text}"));
+        }
         if let Some(f) = &self.frame {
             let hide_5h = is_pro_plan(f.overlay.codex_plan_type.as_deref());
             if cfg.codex.enabled && !f.quotas.is_empty() {
@@ -1440,6 +1610,11 @@ impl Desktop {
                 shared.device_name = self.state.config.folder_sync.device_name.clone();
                 shared.sync_enabled = self.state.config.folder_sync.enabled
                     && self.state.config.folder_sync.sync_dir.is_some();
+                if sync_changed {
+                    shared.last_published_at_ms=None;
+                    shared.drive_pending=shared.sync_enabled && self.state.config.folder_sync.webdav_connection.is_some();
+                    shared.last_error=None;
+                }
                 if !shared.sync_enabled {
                     shared.last_error = None;
                 }
@@ -1479,6 +1654,10 @@ impl Desktop {
                 };
                 if !enabled {
                     card.availability = ProviderAvailability::Disabled;
+                    if card.provider == ProviderId::Antigravity {
+                        card.quotas.clear();
+                        card.credits = None;
+                    }
                 }
             }
             let mut command_config = self.state.config.clone();
@@ -1668,7 +1847,7 @@ impl Desktop {
             TrayCommand::RefreshNow => {
                 self.workers
                     .tx
-                    .send(Work::Refresh { full: false })
+                    .send(Work::ManualRefresh)
                     .map_err(err)?;
                 return Ok(true);
             }
@@ -1808,6 +1987,17 @@ impl Desktop {
             }
             HostCommand::Refresh => {
                 self.command(TrayCommand::RefreshNow)?;
+                if self.state.config.antigravity.enabled && self.filter.provider != Some(ProviderId::Codex)
+                    && !matches!(self.filter.device_scope(&self.state.device_id),DeviceScope::Remote(_)) {
+                    if let Some(host)=&self.detail {
+                        let zh=self.state.config.language==Language::ZhCn;
+                        let msg=if self.workers.gate.ctl.active_token().is_none() {
+                            if zh {"采集已暂停，恢复后再刷新。"} else {"Collection is paused. Resume before refreshing."}
+                        } else if zh {"已请求刷新 Gemini 额度。请切到 Antigravity，暂停输入几秒。"}
+                        else {"Gemini quota refresh requested. Switch to Antigravity and pause input briefly."};
+                        host.push_toast(msg).map_err(err)?;
+                    }
+                }
                 self.read_detail(None)?;
             }
             HostCommand::Filter {
@@ -1821,6 +2011,9 @@ impl Desktop {
             }
             HostCommand::UpdateConfig(mut config) => {
                 config.copy_extensions_from(&self.state.config);
+                // A WebView message must not select an upload source or grant on its own.
+                config.folder_sync.sync_dir.clone_from(&self.state.config.folder_sync.sync_dir);
+                config.folder_sync.webdav_connection.clone_from(&self.state.config.folder_sync.webdav_connection);
                 let mut next = self.state.clone();
                 let placement_changed =
                     config.display_placement != next.config.display_placement;
@@ -1838,6 +2031,20 @@ impl Desktop {
                 }
                 self.apply(next)?;
             }
+            HostCommand::ConnectDrive => {
+                if !self.drive_connecting {
+                    let cfg=&self.state.config.folder_sync;
+                    let existing=cfg.sync_dir.as_deref().map(Path::new).filter(|p| p.is_dir() && (cfg.webdav_connection.is_some() || p.file_name().is_some_and(|n| n=="sync-cache")));
+                    let dir=if let Some(p)=existing {p.to_owned()} else {
+                        let Some(p)=pick_sync_folder(detail_hwnd()?, "选择本机 TokenPulse 快照缓存目录（不要选网盘同步目录）")? else {return Ok(());};
+                        PathBuf::from(p)
+                    };
+                    let cache=validate_sync_root(&dir,&forbidden_sync_roots(&self.paths.data_dir))?.to_string_lossy().into_owned();
+                    self.drive_connecting=true;
+                    let ui=self.ui.clone();
+                    thread::spawn(move||ui.post(Event::DriveSetup(crate::drive::connect().map(|id|id.map(|id|(cache,id)))) ));
+                }
+            }
             HostCommand::PickSyncFolder => {
                 let title = if self.state.config.language == Language::ZhCn {
                     "选择坚果云 / 本地同步目录"
@@ -1849,6 +2056,7 @@ impl Desktop {
                     match validate_sync_root(Path::new(&dir), &forbidden) {
                         Ok(valid) => {
                             let mut next = self.state.clone();
+                            next.config.folder_sync.webdav_connection=None;
                             next.config.folder_sync.sync_dir =
                                 Some(valid.to_string_lossy().into_owned());
                             next.config.folder_sync.enabled = true;
@@ -1943,6 +2151,22 @@ impl Desktop {
             Event::SyncSeqAdvanced => {
                 self.workers.sync_shared.lock().unwrap().copy_identity_to(&mut self.state);
                 let _ = self.persist();
+            }
+            Event::DriveStatus => {self.tray_status()?;self.read_detail(None)?;}
+            Event::DriveSetup(result) => {
+                self.drive_connecting=false;
+                match result {
+                    Ok(Some((path,binding)))=>{
+                        let mut next=self.state.clone();
+                        next.config.folder_sync.webdav_connection=Some(binding);
+                        next.config.folder_sync.sync_dir=Some(path);
+                        next.config.folder_sync.enabled=true;
+                        self.apply(next)?;
+                        if let Some(host)=&self.detail {host.push_toast("坚果云 WebDAV 已连接，正在同步").map_err(err)?;}
+                    }
+                    Ok(None)=>{}
+                    Err(e)=>{if let Some(host)=&self.detail {host.push_toast(&e).map_err(err)?;}}
+                }
             }
             Event::DeviceFinished { session, action, target, result } => {
                 self.workers.sync_shared.lock().unwrap().copy_identity_to(&mut self.state);
@@ -2331,6 +2555,10 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         publish_paused: state.publish_paused,
         recovery_notice: state.recovery_notice.clone(),
         ag_context: None,
+        ag_cache_key: None,
+        ag_cache_readable: false,
+        desktop_key: None,
+        desktop_readable: false,
         device_id: state.device_id.clone(),
         device_name: if state.config.folder_sync.device_name.trim().is_empty() {
             default_device_name()
@@ -2340,6 +2568,7 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         generation: state.sync_generation,
         seq: state.sync_seq,
         last_published_at_ms: None,
+        drive_pending: state.config.folder_sync.enabled && state.config.folder_sync.webdav_connection.is_some(),
         last_error: None,
         sync_enabled: state.config.folder_sync.enabled
             && state.config.folder_sync.sync_dir.is_some(),
@@ -2355,6 +2584,7 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         None
     };
     let workers = Workers::start(
+        bench.is_none(),
         paths.db_path.clone(),
         paths.data_dir.clone(),
         state.config.clone(),
@@ -2425,6 +2655,7 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         paused: false,
         bench: bench.is_some(),
         update_in_flight,
+        drive_connecting:false,
         update_status: UpdateUiStatus::default(),
         available_update: None,
         pending_update: None,

@@ -203,6 +203,7 @@ mod tests {
             ("export_csv", HostCommand::ExportCsv),
             ("toggle_overlay", HostCommand::ToggleOverlay),
             ("pick_sync_folder", HostCommand::PickSyncFolder),
+            ("connect_drive", HostCommand::ConnectDrive),
             ("sync_now", HostCommand::SyncNow),
             ("open_repository", HostCommand::OpenRepository),
             ("check_update", HostCommand::CheckUpdate),

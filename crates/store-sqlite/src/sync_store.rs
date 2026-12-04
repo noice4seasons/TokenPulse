@@ -20,7 +20,7 @@ use tokenpulse_core_domain::{
     quota::{CreditObservation, CreditState, QuotaObservation, QuotaPeriodKind},
     sync::{
         DeviceRetirement, DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation, SyncHourlyBucket,
-        SyncQuotaObservation, SyncSnapshotPayload, SYNC_SNAPSHOT_VERSION,
+        SyncQuotaObservation, SyncSnapshotPayload, MAX_SYNC_QUOTAS, SYNC_SNAPSHOT_VERSION,
     },
 };
 
@@ -231,7 +231,7 @@ impl StoreHandle {
     ) -> Result<Vec<ResolvedQuota>> {
         let local_device_name = local_device_name.to_owned();
         snapshot(self, move |db| {
-            resolve_quotas(db, provider_filter, Some(&local_device_name), now_ms, true)
+            resolve_quotas(db, provider_filter, Some(&local_device_name), now_ms, &DeviceScope::All)
         })
     }
 
@@ -241,8 +241,17 @@ impl StoreHandle {
         now_ms: i64,
     ) -> Result<Option<CreditObservation>> {
         snapshot(self, move |db| {
-            resolve_credit(db, provider_filter, now_ms, true)
+            resolve_credit(db, provider_filter, now_ms, &DeviceScope::All)
         })
+    }
+
+    pub fn remote_quota_snapshot(&self, p: ProviderId, id: &str, now: i64)
+        -> Result<(Vec<QuotaObservation>, Option<CreditObservation>)> {
+        let scope = DeviceScope::Remote(id.to_owned());
+        snapshot(self, move |db| Ok((
+            resolve_quotas(db, Some(p), None, now, &scope)?.into_iter().map(|r| r.observation).collect(),
+            resolve_credit(db, p, now, &scope)?,
+        )))
     }
 
     pub fn query_merged_latest_turn_cache_ratio(
@@ -468,7 +477,7 @@ fn export_local(db: &Connection, params: ExportSyncParams) -> Result<SyncSnapsho
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let quotas = resolve_quotas(db, None, None, params.now_ms, false)?
+    let mut quotas: Vec<_> = resolve_quotas(db, None, None, params.now_ms, &DeviceScope::LocalOnly)?
         .into_iter()
         .map(|resolved| {
             let q = resolved.observation;
@@ -486,12 +495,21 @@ fn export_local(db: &Connection, params: ExportSyncParams) -> Result<SyncSnapsho
                 account_confirmed: q.account_confirmed,
             }
         })
+        .filter(|q| q.provider != ProviderId::Antigravity || q.validate().is_ok())
         .collect();
+    // Local groups and model labels can exceed the v1 sync protocol's limits.
+    // Keep Codex intact; spend remaining slots on known AG windows before models.
+    if quotas.len() > MAX_SYNC_QUOTAS {
+        quotas.sort_by_key(|q| (q.provider == ProviderId::Antigravity,
+            matches!(q.period_kind, QuotaPeriodKind::Unknown(_))));
+        let codex_count = quotas.iter().take_while(|q| q.provider == ProviderId::Codex).count();
+        quotas.truncate(MAX_SYNC_QUOTAS.max(codex_count));
+    }
     let mut credits = Vec::new();
     let mut latest_cache_candidates = Vec::new();
     for p in PROVIDERS {
         if params.include_credits {
-            if let Some(c) = resolve_credit(db, p, params.now_ms, false)? {
+            if let Some(c) = resolve_credit(db, p, params.now_ms, &DeviceScope::LocalOnly)? {
                 credits.push(SyncCreditObservation {
                     provider: c.provider,
                     event_time_ms: c.event_time_ms,
@@ -832,7 +850,7 @@ fn resolve_quotas(
     p: Option<ProviderId>,
     local_device_name: Option<&str>,
     now_ms: i64,
-    include_remote: bool,
+    scope: &DeviceScope,
 ) -> Result<Vec<ResolvedQuota>> {
     let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
     let mut winners = BTreeMap::new();
@@ -860,24 +878,27 @@ fn resolve_quotas(
         }
     };
     // Reset tolerance is pairwise. Traverse records in a reproducible order.
+    let remote_id = match scope { DeviceScope::Remote(id) => Some(id), _ => None };
     let mut local = db.prepare_cached(
         "SELECT observation_json FROM quota_observation
-         WHERE (?1 IS NULL OR provider=?1) AND (event_time_ms IS NULL OR event_time_ms<=?2)
+         WHERE ?3 IS NULL AND scope_id != 'antigravity:desktop-usage'
+           AND (?1 IS NULL OR provider=?1) AND (event_time_ms IS NULL OR event_time_ms<=?2)
          ORDER BY provider,scope_id,target_id,period_kind,effective_ms",
     )?;
-    let mut rows = local.query(params![p.map(provider), cutoff])?;
+    let mut rows = local.query(params![p.map(provider), cutoff, remote_id])?;
     while let Some(row) = rows.next()? {
         let observation = serde_json::from_str(&row.get::<_, String>(0)?).map_err(json_column)?;
         consider(observation, local_device_name.map(str::to_owned));
     }
-    if include_remote {
+    if *scope != DeviceScope::LocalOnly {
         let mut remote = db.prepare_cached(
             "SELECT q.observation_json,q.device_id,p.device_name FROM remote_quota_observation q
              JOIN active_sync_peer p ON p.device_id=q.device_id
              WHERE (?1 IS NULL OR q.provider=?1) AND (q.event_time_ms IS NULL OR q.event_time_ms<=?2)
+             AND (?3 IS NULL OR q.device_id=?3)
              ORDER BY q.device_id,q.provider,q.target_id,q.period_kind",
         )?;
-        let mut rows = remote.query(params![p.map(provider), cutoff])?;
+        let mut rows = remote.query(params![p.map(provider), cutoff, remote_id])?;
         while let Some(row) = rows.next()? {
             let q: SyncQuotaObservation =
                 serde_json::from_str(&row.get::<_, String>(0)?).map_err(json_column)?;
@@ -907,26 +928,27 @@ fn resolve_credit(
     db: &Connection,
     p: ProviderId,
     now_ms: i64,
-    include_remote: bool,
+    scope: &DeviceScope,
 ) -> Result<Option<CreditObservation>> {
     const LOCAL: &str =
         "SELECT scope_id,event_time_ms,ingested_at_ms,plan_type,service_tier,state_json,
             account_confirmed,effective_ms,0 AS is_remote
-         FROM credit_observation WHERE provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
+         FROM credit_observation WHERE ?3 IS NULL AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
     const REMOTE: &str =
         "SELECT device_id,event_time_ms,ingested_at_ms,plan_type,service_tier,state_json,
             account_confirmed,effective_ms,1 AS is_remote
          FROM remote_credit_observation
-         WHERE device_id IN (SELECT device_id FROM active_sync_peer) AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
+         WHERE (?3 IS NULL OR device_id=?3) AND device_id IN (SELECT device_id FROM active_sync_peer) AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
     const ORDER: &str = "ORDER BY effective_ms DESC,ingested_at_ms DESC,is_remote,scope_id";
-    let sql = if include_remote {
+    let sql = if *scope != DeviceScope::LocalOnly {
         format!("{LOCAL} UNION ALL {REMOTE} {ORDER}")
     } else {
         format!("{LOCAL} {ORDER}")
     };
     let mut stmt = db.prepare_cached(&sql)?;
     let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
-    let mut rows = stmt.query(params![provider(p), cutoff])?;
+    let remote_id = match scope { DeviceScope::Remote(id) => Some(id), _ => None };
+    let mut rows = stmt.query(params![provider(p), cutoff, remote_id])?;
     let mut latest = None;
     let mut state = None;
     let mut plan = None;
@@ -1290,6 +1312,59 @@ mod tests {
             state,
             account_confirmed: true,
         }
+    }
+
+    #[test]
+    fn antigravity_export_limits_preserve_usage_codex_and_known_windows() {
+        use ProviderId::Antigravity;
+        use QuotaPeriodKind::{FiveHour, Weekly, Unknown};
+        let store = StoreHandle::open_in_memory().unwrap();
+        let codex = quota(Weekly, NOW, NOW + DAY_MS, 21.);
+        let ag = |id: &str, name: &str, period| local_quota(SyncQuotaObservation {
+            provider: Antigravity, target_id: id.into(), target_label: name.into(),
+            ..quota(period, NOW, NOW + DAY_MS, 5.)
+        }, "local");
+        let mut rows = vec![local_quota(codex.clone(), "local"),
+            ag("group", "Group", FiveHour), ag("group", "Group", Weekly),
+            ag("invalid id", "Group", Weekly), ag("long_label", &"A".repeat(49), FiveHour),
+            ag(&"a".repeat(49), "Group", Weekly)];
+        rows.extend((0..MAX_SYNC_QUOTAS).map(|i| ag(&format!("model{i}"), "Model", Unknown(None))));
+        commit_local(&store, "local", vec![turn("turn", NOW)], rows, vec![]);
+        let payload = store.export_local_sync_payload(export_params(false)).unwrap();
+        assert!(payload.validate().is_ok());
+        assert_eq!(payload.hourly_buckets[0].metrics.total_tokens, 8);
+        assert_eq!(payload.quotas.len(), MAX_SYNC_QUOTAS);
+        assert!(payload.quotas.contains(&codex));
+        let known: Vec<_> = payload.quotas.iter()
+            .filter(|q| q.provider == Antigravity && !matches!(q.period_kind, Unknown(_)))
+            .map(|q| (q.target_id.as_str(), q.period_kind)).collect();
+        assert_eq!(known, [("group", FiveHour), ("group", Weekly)]);
+        assert_eq!(store.query_merged_quotas(Some(Antigravity), "local", NOW).unwrap().len(),
+            MAX_SYNC_QUOTAS + 5);
+    }
+
+    #[test]
+    fn remote_quota_snapshot_keeps_only_selected_device_quota_and_credit() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        let ag = ProviderId::Antigravity;
+        let base = SyncQuotaObservation { provider: ag, ..quota(QuotaPeriodKind::Weekly, NOW, NOW + DAY_MS, 99.) };
+        commit_local(&store, "local", vec![], vec![local_quota(base.clone(), "local")],
+            vec![CreditObservation { provider: ag, ..credit(NOW, CreditState::Unknown, Some("Local"), None) }]);
+        for (id, used) in [("one", 10.), ("two", 20.)] {
+            let mut peer = remote(id, 0);
+            peer.payload.quotas.push(SyncQuotaObservation { used_pct: Some(used), ..base.clone() });
+            peer.payload.credits.push(SyncCreditObservation { provider: ag, event_time_ms: Some(NOW),
+                ingested_at_ms: NOW, plan_type: Some(id.into()), service_tier: None,
+                state: CreditState::Unknown, account_confirmed: false });
+            store.upsert_remote_sync_snapshot(peer, NOW).unwrap();
+        }
+        for (id, used) in [("one", 10.), ("two", 20.)] {
+            let (rows, credit) = store.remote_quota_snapshot(ag, id, NOW).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].scope_id.as_str(), rows[0].used_pct), (id, Some(used)));
+            assert_eq!(credit.unwrap().plan_type.as_deref(), Some(id));
+        }
+        assert_eq!(store.remote_quota_snapshot(ag, "missing", NOW).unwrap(), (vec![], None));
     }
 
     #[test]

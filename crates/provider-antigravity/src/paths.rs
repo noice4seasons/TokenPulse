@@ -129,14 +129,14 @@ fn children(file: &File) -> io::Result<Vec<(std::ffi::OsString, bool)>> {
     }
 }
 
-pub(crate) fn open_statusline(path: &Path) -> io::Result<(File, i64)> {
+pub(crate) fn open_statusline(path: &Path) -> io::Result<(File, DiscoveredTranscript)> {
     let path = normalize(path)?;
     let file = open_local(&path, false)?;
     let info = describe(&file, path, String::new())?;
     if info.size > 65536 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized statusLine"));
     }
-    Ok((file, info.mtime_ms))
+    Ok((file, info))
 }
 
 pub(crate) fn open_log(root: &Path, path: &Path) -> io::Result<(File, DiscoveredTranscript)> {

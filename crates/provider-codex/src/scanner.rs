@@ -37,6 +37,7 @@ pub struct IdentityLink {
 }
 #[derive(Debug)]
 pub struct ScanBatchOutput {
+    pub last_completion_ms: Option<i64>,
     pub entries: Vec<UsageEntry>,
     pub identity_seeds: Vec<IdentitySeed>,
     pub identity_links: Vec<IdentityLink>,
@@ -106,6 +107,7 @@ struct Resume {
     words: [u32; 8],
 }
 struct Batch<'a> {
+    last_completion_ms: Option<i64>,
     options: &'a ScanOptions<'a>,
     accounting: CodexAccountingState,
     model: String,
@@ -156,6 +158,9 @@ impl Batch<'_> {
                     .filter(|s| !self.replay || s != source)
             });
         let kind = event["type"].as_str();
+        if !protected && kind == Some("event_msg") && p["type"] == "task_complete" {
+            self.last_completion_ms = self.last_completion_ms.max(time);
+        }
         if matches!(
             kind,
             Some("session_meta" | "turn_context" | "token_usage_record")
@@ -338,6 +343,7 @@ pub fn scan_file(
         .map(|r| (r.accounting, r.raw_model, r.last_time))
         .unwrap_or_else(|| (CodexAccountingState::new(generation), String::new(), None));
     let mut batch = Batch {
+        last_completion_ms: None,
         options,
         accounting,
         model,
@@ -423,6 +429,7 @@ pub fn scan_file(
         words: committed.words,
     };
     Ok(ScanBatchOutput {
+        last_completion_ms: batch.last_completion_ms,
         entries: batch.entries,
         identity_seeds: batch.seeds,
         identity_links: batch.links,

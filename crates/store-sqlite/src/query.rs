@@ -134,6 +134,20 @@ impl StoreHandle {
     ) -> Result<Vec<CreditObservation>> {
         self.snapshot(move |db| credits(db, p, scope.as_deref()))
     }
+    /// Read one complete local snapshot. A different bridge path (or an old
+    /// pre-snapshot cache) cannot supply rows for the currently selected source.
+    pub fn local_quota_snapshot(
+        &self, p: ProviderId, scope: &'static str, path_hash: String,
+    ) -> Result<(Vec<QuotaObservation>, Option<CreditObservation>)> {
+        self.snapshot(move |db| {
+            let current: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_source WHERE source_id=? AND provider=? AND current_path_hash=?)",
+                params![scope, provider(p), path_hash], |row| row.get(0),
+            )?;
+            if !current { return Ok((vec![], None)); }
+            Ok((quotas(db, Some(p), Some(scope))?, credits(db, Some(p), Some(scope))?.pop()))
+        })
+    }
     pub fn latest_turn_cache_hit_ratio(&self, p: Option<ProviderId>) -> Result<Option<f64>> {
         self.snapshot(move |db| latest_turn_cache_ratio(db, p))
     }
@@ -213,6 +227,7 @@ impl StoreHandle {
                 devices: Vec::new(),
                 selected_device_id: None,
                 sync_last_published_at_ms: None,
+                drive_pending: false,
                 sync_error: None,
                 config_recovery_notice: None,
                 active_device_count: 1,

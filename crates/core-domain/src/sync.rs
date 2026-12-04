@@ -104,6 +104,18 @@ pub fn is_valid_device_id(id: &str) -> bool {
     is_safe_id(id, 64)
 }
 
+impl SyncQuotaObservation {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !is_safe_id(&self.target_id, 48) || !is_safe_label(&self.target_label, 48) {
+            return Err("invalid quota target metadata");
+        }
+        if self.used_pct.is_some_and(|pct| !pct.is_finite() || !(0.0..=100.0).contains(&pct)) {
+            return Err("invalid quota percentage");
+        }
+        Ok(())
+    }
+}
+
 impl SyncSnapshotPayload {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != SYNC_SNAPSHOT_VERSION {
@@ -153,14 +165,7 @@ impl SyncSnapshotPayload {
             }
         }
         for q in &self.quotas {
-            if !is_safe_id(&q.target_id, 48) || !is_safe_label(&q.target_label, 48) {
-                return Err("invalid quota target metadata");
-            }
-            if let Some(pct) = q.used_pct {
-                if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-                    return Err("invalid quota percentage");
-                }
-            }
+            q.validate()?;
         }
         for c in &self.credits {
             if let Some(plan) = &c.plan_type {

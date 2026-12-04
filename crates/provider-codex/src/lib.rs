@@ -151,6 +151,21 @@ mod tests {
             prev = next;
         }
     }
+
+    #[test]
+    fn completion_requires_a_new_complete_event_record() {
+        let f=Fixture::new();
+        f.row(notice(10,10));
+        let start=f.scan();
+        assert_eq!(start.last_completion_ms,None);
+        f.append(br#"{"type":"event_msg","timestamp":"1970-01-01T00:00:02Z","payload":{"type":"task_complete"}}"#);
+        let partial=f.resume(&start);
+        assert_eq!(partial.last_completion_ms,None);
+        f.append(b"\n");
+        let done=f.resume(&partial);
+        assert_eq!(done.last_completion_ms,Some(2000));
+        assert_eq!(f.resume(&done).last_completion_ms,None);
+    }
     #[test]
     fn sha_continuation_every_block_boundary() {
         let f = Fixture::new();

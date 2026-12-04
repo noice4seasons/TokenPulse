@@ -18,6 +18,10 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Deserialize)]
 struct TranscriptLineMeta {
     step_index: Option<u64>,
+    // Only field presence is consumed. Never retain text or tool arguments.
+    content: Option<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "tool_calls_present")]
+    tool_calls: bool,
     #[serde(rename = "type")]
     kind: Option<String>,
     status: Option<String>,
@@ -26,6 +30,31 @@ struct TranscriptLineMeta {
     input_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
     output_tokens: Option<u64>,
+}
+
+// Skip tool payloads as they stream past. An explicitly empty array is also a final reply.
+fn tool_calls_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct Calls;
+    impl<'de> Visitor<'de> for Calls {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("tool call metadata") }
+        fn visit_seq<S: SeqAccess<'de>>(self, mut s:S)->Result<bool,S::Error> {
+            let mut any=false;
+            while s.next_element::<IgnoredAny>()?.is_some(){any=true;}
+            Ok(any)
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut m:M)->Result<bool,M::Error>{
+            while m.next_entry::<IgnoredAny,IgnoredAny>()?.is_some(){} Ok(true)
+        }
+        fn visit_unit<E>(self)->Result<bool,E>{Ok(false)}
+        fn visit_bool<E>(self,_:bool)->Result<bool,E>{Ok(true)}
+        fn visit_i64<E>(self,_:i64)->Result<bool,E>{Ok(true)}
+        fn visit_u64<E>(self,_:u64)->Result<bool,E>{Ok(true)}
+        fn visit_f64<E>(self,_:f64)->Result<bool,E>{Ok(true)}
+        fn visit_str<E>(self,_:&str)->Result<bool,E>{Ok(true)}
+    }
+    d.deserialize_any(Calls)
 }
 
 pub(crate) fn timestamp(raw: &str) -> Option<i64> {
@@ -313,6 +342,7 @@ pub enum VerificationMode {
 #[derive(Debug)]
 pub struct AntigravityScanBatch {
     pub entries: Vec<UsageEntry>,
+    pub last_reply_at_ms: Option<i64>,
     pub next_checkpoint: DualTrackCheckpoint,
     pub resume_state_json: String,
     pub rebased: bool,
@@ -416,6 +446,7 @@ impl AntigravityScanner {
         file.seek(SeekFrom::Start(start))?;
         let mut stream = BufReader::new(file.take(frozen_end_offset - start));
         let mut entries = Vec::new();
+        let mut last_reply_at_ms = None;
         let (mut malformed, mut oversized) = (0, 0);
         let mut position = start;
         while position < frozen_end_offset {
@@ -447,6 +478,10 @@ impl AntigravityScanner {
             if position - prefix.len - 1 > MAX_LINE_BYTES as u64 {
                 oversized += 1;
             } else if let Some(meta) = meta.filter(|_| valid_utf8) {
+                if meta.kind.as_deref() == Some("PLANNER_RESPONSE") {
+                    last_reply_at_ms = (meta.status.as_deref() == Some("DONE") && meta.content.is_some()
+                        && !meta.tool_calls).then(|| meta.created_at.as_deref().and_then(timestamp)).flatten();
+                }
                 if let Some(entry) = meta.entry(
                     &source.conversation_id,
                     source_id,
@@ -466,6 +501,7 @@ impl AntigravityScanner {
         self.aligned = Some(prefix.aligned);
         Ok(AntigravityScanBatch {
             entries,
+            last_reply_at_ms,
             next_checkpoint,
             resume_state_json: "{}".into(),
             rebased,

@@ -212,6 +212,7 @@ fn decode_object(mut top: Object, problems: &mut Vec<String>) -> PersistedState 
         folder_sync,
         enabled,
         sync_dir,
+        webdav_connection,
         device_name,
         group_id,
         sync_credits

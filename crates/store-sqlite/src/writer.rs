@@ -172,6 +172,8 @@ impl SourceState {
 #[derive(Clone, Debug)]
 pub enum CommitMode {
     Tail,
+    /// A complete quota/credit snapshot for this source, including an empty one.
+    ReplaceQuotaSnapshot,
     Rebuild {
         complete_without_gaps: bool,
         seen_request_ids: HashSet<String>,
@@ -437,12 +439,22 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
             return Err(StoreError::Invalid("codex recent observations exceed bound"));
         }
     }
+    let replace_snapshot = matches!(b.mode, CommitMode::ReplaceQuotaSnapshot);
+    if replace_snapshot && (b.quotas.iter().any(|q| q.provider != s.provider || q.scope_id != s.source_id)
+        || b.credits.iter().any(|c| c.provider != s.provider || c.scope_id != s.source_id)) {
+        return Err(StoreError::Invalid("quota snapshot contains a different source"));
+    }
     tx.execute("INSERT INTO usage_source(source_id,provider,current_path_hash,volume_serial,file_index,creation_time_100ns,generation,committed_offset,version_token,checkpoint_json,resume_state_json,sealed_before_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET
-      current_path_hash=CASE WHEN usage_source.volume_serial=excluded.volume_serial AND usage_source.file_index=excluded.file_index THEN usage_source.current_path_hash ELSE excluded.current_path_hash END,
+      current_path_hash=CASE WHEN NOT ?14 AND usage_source.volume_serial=excluded.volume_serial AND usage_source.file_index=excluded.file_index THEN usage_source.current_path_hash ELSE excluded.current_path_hash END,
       volume_serial=excluded.volume_serial,file_index=excluded.file_index,creation_time_100ns=excluded.creation_time_100ns,
       generation=excluded.generation,committed_offset=excluded.committed_offset,version_token=excluded.version_token,
       checkpoint_json=excluded.checkpoint_json,resume_state_json=excluded.resume_state_json,sealed_before_ms=excluded.sealed_before_ms,updated_at_ms=excluded.updated_at_ms",
-      params![s.source_id,provider(s.provider),s.current_path_hash,s.volume_serial,s.file_index,s.creation_time_100ns,s.generation,s.committed_offset,s.version_token,s.checkpoint_json,s.resume_state_json,s.sealed_before_ms,s.updated_at_ms])?;
+      params![s.source_id,provider(s.provider),s.current_path_hash,s.volume_serial,s.file_index,s.creation_time_100ns,s.generation,s.committed_offset,s.version_token,s.checkpoint_json,s.resume_state_json,s.sealed_before_ms,s.updated_at_ms,replace_snapshot])?;
+    if replace_snapshot {
+        let scope = params![provider(s.provider), s.source_id];
+        tx.execute("DELETE FROM quota_observation WHERE provider=?1 AND scope_id=?2", scope)?;
+        tx.execute("DELETE FROM credit_observation WHERE provider=?1 AND scope_id=?2", scope)?;
+    }
     let cutoff = schema::retained(&tx)?;
     let mut counts = CommitCounts::default();
     let tail = matches!(&b.mode, CommitMode::Tail);

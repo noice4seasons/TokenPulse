@@ -194,6 +194,8 @@ pub struct DashboardSnapshotDto {
     /// Timestamp of the local device's last published snapshot to the sync folder.
     #[serde(default)]
     pub sync_last_published_at_ms: Option<i64>,
+    #[serde(default)]
+    pub drive_pending: bool,
     /// Human-readable sync status warning/error if folder sync encountered an issue.
     #[serde(default)]
     pub sync_error: Option<String>,

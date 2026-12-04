@@ -89,7 +89,12 @@ try {
             }
         }
     }
-    Remove-Item -Recurse -Force $tmpDir
+    $cleanup = (Resolve-Path -LiteralPath $tmpDir).Path
+    if ((Split-Path -Parent $cleanup) -ne (Resolve-Path -LiteralPath $env:TEMP).Path -or
+        (Split-Path -Leaf $cleanup) -notmatch '^tokenpulse-sentinel-[0-9a-f]{32}$') {
+        throw "Unexpected sentinel cleanup path"
+    }
+    Remove-Item -LiteralPath $cleanup -Recurse -Force
     Write-Output "PASS: Privacy sentinel 0 hits across DB, WAL, SHM, and JSON output"
 
     Write-Output "`n=== [5/5] Real Local Dual-Provider End-to-End Verification ==="

@@ -188,7 +188,7 @@ pub fn content_fingerprint(payload: &SyncSnapshotPayload) -> Result<String, Stri
     })
 }
 
-fn ensure_local_dir(root: &Path, path: &Path) -> Result<PathBuf, String> {
+pub fn ensure_local_dir(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let checked = match validate_safe_local_path(root, path) {
         Ok(checked) => checked,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -208,7 +208,7 @@ fn ensure_local_dir(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(checked)
 }
 
-fn snapshot_file(root: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
+pub fn snapshot_file(root: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
     let checked = match validate_safe_local_path(root, path) {
         Ok(checked) => checked,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -316,7 +316,12 @@ fn read_peer(
         return Err("snapshot exceeds the size limit".into());
     }
 
-    let snap = decode_snapshot(&bytes)?;
+    checked_snapshot(&bytes, peer_id, group_id).map(Some)
+}
+
+pub fn checked_snapshot(bytes:&[u8], peer_id:&str, group_id:&str)->Result<DeviceSyncSnapshot,String>{
+    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {return Err("Snapshot exceeds size limit".into());}
+    let snap = decode_snapshot(bytes)?;
     snap.validate()?;
     if payload_sha256(&snap.payload)? != snap.payload_sha256 {
         return Err("snapshot payload_sha256 mismatch".into());
@@ -327,7 +332,7 @@ fn read_peer(
     if snap.payload.device_id != peer_id {
         return Err("snapshot device_id does not match its directory".into());
     }
-    Ok(Some(snap))
+    Ok(snap)
 }
 
 const RETIREMENTS: &str = "retired-devices-v1.json";
@@ -782,6 +787,19 @@ fn sync_with_hint(
         .iter()
         .any(|r| r.retired && r.device_id == runtime.device_id);
     let local_hint = machine_hint(&cfg.group_id);
+    if cfg.webdav_connection.is_some() && retired_here {
+        outcome.publication_error=Some("Local device is retired in this group".into());
+    }
+    // On restart the durable staging file is also our outbox. Reuse it when its
+    // contents and local identity match; listing Drive will detect a missing upload.
+    if cfg.webdav_connection.is_some() && outcome.publication_error.is_none() && runtime.last_content_fp.is_none() {
+        if let Ok(Some(snap))=read_peer(&devices_dir,&devices_dir.join(&runtime.device_id),&runtime.device_id,&cfg.group_id) {
+            if (snap.payload.generation,snap.payload.seq)==(runtime.generation,runtime.seq) {
+                runtime.last_content_fp=Some(content_fingerprint(&snap.payload)?);
+                runtime.last_published_at_ms=Some(snap.payload.exported_at_ms);
+            }
+        }
+    }
     if outcome.publication_error.is_none() && !retired_here {
         match publish_local(
             &cfg,
