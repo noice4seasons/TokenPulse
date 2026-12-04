@@ -46,72 +46,118 @@
   },
   "themes": {
     "dark": {
-      "label": "Obsidian Slate",
-      "bgCanvas": "#0C0F14",
-      "bgSurface": "#141922",
-      "bgSurfaceElevated": "#1B2230",
-      "bgOverlayRgba": [17, 22, 31, 0.90],
-      "bgOverlayCss": "rgba(17, 22, 31, 0.90)",
+      "label": "Antigravity Graphite",
+      "bgCanvas": "#121214",
+      "bgSurface": "#1A1A1D",
+      "bgSurfaceElevated": "#232327",
+      "bgOverlayRgba": [
+        26,
+        26,
+        29,
+        0.96
+      ],
+      "bgOverlayCss": "rgba(26, 26, 29, 0.96)",
       "borderSubtle": "rgba(255, 255, 255, 0.08)",
       "borderStrong": "rgba(255, 255, 255, 0.15)",
-      "textPrimary": "#F1F5F9",
-      "textSecondary": "#94A3B8",
-      "textMuted": "#64748B",
-      "accentCodex": "#818CF8",
-      "accentCodexSoft": "rgba(129, 140, 248, 0.16)",
-      "accentAntigravity": "#38BDF8",
-      "accentAntigravitySoft": "rgba(56, 189, 248, 0.16)",
-      "semanticOk": "#34D399",
-      "semanticOkSoft": "rgba(52, 211, 153, 0.15)",
-      "semanticWarn": "#FBBF24",
-      "semanticWarnSoft": "rgba(251, 191, 36, 0.16)",
-      "semanticDanger": "#FB7185",
-      "semanticDangerSoft": "rgba(251, 113, 133, 0.16)",
-      "semanticNeutral": "#64748B",
-      "trackBg": "rgba(148, 163, 184, 0.16)",
-      "heatmap": ["#1C2330", "#163A3A", "#145E52", "#10916F", "#34D399"],
+      "textPrimary": "#F4F4F5",
+      "textSecondary": "#A1A1AA",
+      "textMuted": "#71717A",
+      "accentCodex": "#D4D4D8",
+      "accentCodexSoft": "rgba(212, 212, 216, 0.12)",
+      "accentAntigravity": "#6EB257",
+      "accentAntigravitySoft": "rgba(110, 178, 87, 0.14)",
+      "semanticOk": "#6EB257",
+      "semanticOkSoft": "rgba(110, 178, 87, 0.12)",
+      "semanticWarn": "#EAB308",
+      "semanticWarnSoft": "rgba(234, 179, 8, 0.12)",
+      "semanticDanger": "#EF4444",
+      "semanticDangerSoft": "rgba(239, 68, 68, 0.12)",
+      "semanticNeutral": "#71717A",
+      "trackBg": "rgba(255, 255, 255, 0.10)",
+      "heatmap": [
+        "#232327",
+        "#233622",
+        "#31532D",
+        "#4A7D41",
+        "#6EB257"
+      ],
       "chartSeries": {
-        "cacheRead": "#34D399",
-        "nonCachedInput": "#818CF8",
-        "output": "#38BDF8",
-        "reasoning": "#C084FC"
+        "cacheRead": "#D4D4D8",
+        "nonCachedInput": "#8A8A94",
+        "output": "#6EB257",
+        "reasoning": "#52525B"
       },
-      "shadowOverlay": "0 14px 36px rgba(0, 0, 0, 0.55)",
-      "shadowCard": "0 4px 18px rgba(0, 0, 0, 0.28)"
+      "shadowOverlay": "0 12px 32px rgba(0, 0, 0, 0.45)",
+      "shadowCard": "0 1px 4px rgba(0, 0, 0, 0.28)",
+      "platformChartSeries": {
+        "codex": {
+          "cacheRead": "#52525B",
+          "nonCachedInput": "#8A8A94",
+          "output": "#D4D4D8"
+        },
+        "antigravity": {
+          "cacheRead": "#31532D",
+          "nonCachedInput": "#6EB257",
+          "output": "#B1D5A4"
+        }
+      }
     },
     "light": {
-      "label": "Porcelain Frost",
-      "bgCanvas": "#F4F6FA",
+      "label": "Antigravity Porcelain",
+      "bgCanvas": "#F7F8FA",
       "bgSurface": "#FFFFFF",
-      "bgSurfaceElevated": "#F8FAFC",
-      "bgOverlayRgba": [255, 255, 255, 0.92],
-      "bgOverlayCss": "rgba(255, 255, 255, 0.92)",
-      "borderSubtle": "rgba(15, 23, 42, 0.08)",
-      "borderStrong": "rgba(15, 23, 42, 0.16)",
-      "textPrimary": "#0F172A",
-      "textSecondary": "#475569",
-      "textMuted": "#94A3B8",
-      "accentCodex": "#4F46E5",
-      "accentCodexSoft": "rgba(79, 70, 229, 0.11)",
-      "accentAntigravity": "#0284C7",
-      "accentAntigravitySoft": "rgba(2, 132, 199, 0.11)",
-      "semanticOk": "#059669",
-      "semanticOkSoft": "rgba(5, 150, 105, 0.12)",
+      "bgSurfaceElevated": "#F3F4F6",
+      "bgOverlayRgba": [
+        255,
+        255,
+        255,
+        0.96
+      ],
+      "bgOverlayCss": "rgba(255, 255, 255, 0.96)",
+      "borderSubtle": "rgba(17, 24, 39, 0.09)",
+      "borderStrong": "rgba(17, 24, 39, 0.16)",
+      "textPrimary": "#18181B",
+      "textSecondary": "#6B7280",
+      "textMuted": "#9CA3AF",
+      "accentCodex": "#3F3F46",
+      "accentCodexSoft": "rgba(63, 63, 70, 0.08)",
+      "accentAntigravity": "#5B9A46",
+      "accentAntigravitySoft": "rgba(91, 154, 70, 0.10)",
+      "semanticOk": "#5B9A46",
+      "semanticOkSoft": "rgba(91, 154, 70, 0.12)",
       "semanticWarn": "#D97706",
-      "semanticWarnSoft": "rgba(217, 119, 6, 0.13)",
-      "semanticDanger": "#E11D48",
-      "semanticDangerSoft": "rgba(225, 29, 72, 0.12)",
-      "semanticNeutral": "#94A3B8",
-      "trackBg": "rgba(15, 23, 42, 0.08)",
-      "heatmap": ["#E8EDF4", "#C6F0DF", "#6EE7B7", "#10B981", "#047857"],
+      "semanticWarnSoft": "rgba(217, 119, 6, 0.12)",
+      "semanticDanger": "#DC2626",
+      "semanticDangerSoft": "rgba(220, 38, 38, 0.12)",
+      "semanticNeutral": "#9CA3AF",
+      "trackBg": "#ECEEF1",
+      "heatmap": [
+        "#EFEFF2",
+        "#DCECD6",
+        "#B1D5A4",
+        "#7BB568",
+        "#4D8839"
+      ],
       "chartSeries": {
-        "cacheRead": "#059669",
-        "nonCachedInput": "#4F46E5",
-        "output": "#0284C7",
-        "reasoning": "#9333EA"
+        "cacheRead": "#525252",
+        "nonCachedInput": "#8E95A2",
+        "output": "#5B9A46",
+        "reasoning": "#B4BDC9"
       },
-      "shadowOverlay": "0 12px 32px rgba(15, 23, 42, 0.14)",
-      "shadowCard": "0 2px 12px rgba(15, 23, 42, 0.05)"
+      "shadowOverlay": "0 8px 24px rgba(15, 23, 42, 0.08)",
+      "shadowCard": "0 1px 3px rgba(15, 23, 42, 0.04)",
+      "platformChartSeries": {
+        "codex": {
+          "cacheRead": "#A1A1AA",
+          "nonCachedInput": "#71717A",
+          "output": "#3F3F46"
+        },
+        "antigravity": {
+          "cacheRead": "#B1D5A4",
+          "nonCachedInput": "#5B9A46",
+          "output": "#365F2A"
+        }
+      }
     }
   }
 }

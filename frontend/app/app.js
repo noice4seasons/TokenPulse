@@ -29,6 +29,7 @@
       heatmapTitle: '近 30 天活跃热力图',
       less: '低',
       more: '高',
+      seriesReason: '推理',
       seriesCache: '缓存读取',
       seriesInput: '普通输入',
       seriesOutput: '输出',
@@ -37,8 +38,8 @@
       planRestrictedPrefix: '当前套餐无权限：',
       noData: '暂无数据',
       creditsLabel: 'Credits / 套餐',
-      quota5h: '5小时窗口 (5h)',
-      quota7d: '7天周额度 (7d)',
+      quota5h: '5 小时额度',
+      quota7d: '每周额度',
       tableTitle: '模型使用分布',
       colModel: '模型',
       colProvider: '平台',
@@ -55,8 +56,8 @@
       emptyModels: '当前筛选范围暂无记录。',
       settingsTitle: '偏好设置',
       themeLabel: '界面主题',
-      themeDark: '黑曜石',
-      themeLight: '青瓷霜',
+      themeDark: '石墨黑',
+      themeLight: '瓷白',
       langLabel: '显示语言',
       placementLabel: '展示形态',
       placeTaskbar: '任务栏',
@@ -176,6 +177,7 @@
       heatmapTitle: '30-Day Activity Heatmap',
       less: 'Less',
       more: 'More',
+      seriesReason: 'Reasoning',
       seriesCache: 'Cache Read',
       seriesInput: 'Uncached In',
       seriesOutput: 'Output',
@@ -184,8 +186,8 @@
       planRestrictedPrefix: 'Plan restricted: ',
       noData: 'No Data',
       creditsLabel: 'Credits / Plan',
-      quota5h: '5h Window',
-      quota7d: '7d Weekly',
+      quota5h: '5h limit',
+      quota7d: 'Weekly limit',
       tableTitle: 'Model Distribution',
       colModel: 'Model',
       colProvider: 'Provider',
@@ -202,7 +204,7 @@
       emptyModels: 'No records in the selected window.',
       settingsTitle: 'Preferences',
       themeLabel: 'Theme',
-      themeDark: 'Obsidian',
+      themeDark: 'Graphite',
       themeLight: 'Porcelain',
       langLabel: 'Language',
       placementLabel: 'Display Mode',
@@ -315,7 +317,7 @@
     range: 'today',
     deviceId: null,
     config: {
-      theme: 'Dark',
+      theme: 'Light',
       language: 'ZhCn',
       display_placement: 'Taskbar',
       taskbar_position: 'Right',
@@ -378,7 +380,7 @@
     if (n == null || !Number.isFinite(n)) return '—';
     if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
     if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}K`;
     return String(n);
   }
 
@@ -745,86 +747,109 @@
     host.appendChild(svg);
   }
 
-  function renderQuotas(providers) {
+  function quotaRing(percent) {
+    const svg = svgEl('svg', { width: 20, height: 20, viewBox: '0 0 20 20', 'aria-hidden': true });
+    const circle = { cx: 10, cy: 10, r: 8, fill: 'none', 'stroke-width': 2.2 };
+    svg.append(svgEl('circle', { ...circle, stroke: 'var(--track)' }));
+    if (percent > 0) svg.append(svgEl('circle', { ...circle, pathLength: 100,
+      stroke: quotaColor(100 - percent), 'stroke-dasharray': `${percent} 100`,
+      'stroke-linecap': 'round', transform: 'rotate(-90 10 10)' }));
+    return svg;
+  }
+
+  function renderContext(c, en) {
+    const block = el('section', 'quota-section');
+    const cap = c.capacity_tokens;
+    const used = Math.min(cap, c.used_tokens);
+    const model = c.model_label || '';
+    const summary = el('div', 'ov-row');
+    const pct = cap ? Math.round(100 * used / cap) : 0;
+    summary.append(el('strong', '', en ? `${pct}% used` : `已用 ${pct}%`),
+      el('span', 'context-total', `${fmtTokens(used)}${en ? ' of ' : ' / '}${fmtTokens(cap)} tokens${c.estimated ? (en ? ' (est.)' : ' (估算)') : ''}`));
+    summary.title = model;
+    const track = el('div', 'stack-bar');
+    block.append(el('h3', '', 'Context Window'), summary, track);
+    const cached = Math.min(used, c.cached_tokens);
+    for (const [label, value, color] of [
+      [en ? 'Cache and instructions' : '缓存与指令', cached, '--cached'],
+      [en ? 'Conversation and output' : '对话与输出', Math.min(used - cached, c.active_tokens), '--active'],
+      [en ? 'Available' : '剩余可用', cap - used, '--track'],
+    ]) {
+      const part = el('span');
+      part.style.width = `${cap ? 100 * value / cap : 0}%`;
+      part.style.background = `var(${color})`;
+      track.append(part);
+      const row = el('div', 'context-legend');
+      const dot = el('i', 'legend-swatch');
+      dot.style.background = part.style.background;
+      row.append(dot, el('span', '', label), el('span', 'mono', fmtTokens(value)));
+      block.append(row);
+    }
+    return block;
+  }
+
+  function renderQuotas(providers = []) {
     const stack = document.getElementById('detail-quota-stack');
+    const en = uiState.config.language === 'EnUs';
     stack.replaceChildren();
-    let renderedAny = false;
-
+    const context = providers?.find(p => p.provider === 'antigravity')?.quotas?.find(q => q.state?.ContextUsage);
+    if (context) stack.append(renderContext(context.state.ContextUsage, en));
+    const usage = el('section', 'quota-section');
+    usage.append(el('h3', '', en ? 'Usage' : '用量'));
     for (const p of providers || []) {
-      const pName = p.provider === 'codex' ? 'Codex' : 'Antigravity';
-      const pClass = p.provider === 'codex' ? 'badge badge-codex' : 'badge badge-ag';
-      const hide5h = p.provider === 'codex' && isProPlan(p.credits?.plan_type);
-
+      const codex = p.provider === 'codex';
+      const groups = new Map();
+      let offline = false;
       for (const q of p.quotas || []) {
-        if (hide5h && q.period_kind === 'FiveHour') continue;
-        renderedAny = true;
-        const item = el('div', 'quota-item');
-        const top = el('div', 'ov-row');
-        const left = el('div', 'ov-label');
-        left.append(el('span', pClass, pName), el('span', '', periodLabel(q)));
-        const right = el('span', 'ov-val tnum');
-        const track = el('div', 'progress-track');
-        const fill = el('div', 'progress-fill');
-        const meta = el('div', 'quota-meta tnum');
-
         const st = q.state;
-        if (st && typeof st === 'object' && 'Active' in st) {
-          const used = Number(st.Active.used_pct || 0);
-          const rem = Math.max(0, Math.min(100, Number(st.Active.remaining_pct ?? (100 - used))));
-          right.textContent = `${rem.toFixed(0)}% ${t('remaining')}`;
-          right.style.color = quotaColor(used);
-          fill.style.width = `${rem}%`;
-          fill.style.background = quotaColor(used);
-          const resetTxt = fmtResetTarget(st.Active.resets_in_ms, uiState.snapshot?.updated_at_ms);
-          const srcSuffix = q.source_device_name ? ` · ${q.source_device_name}` : '';
-          meta.append(
-            el('span', '', `${t('used')} ${used.toFixed(0)}%${resetTxt ? ` · ${resetTxt}` : ''}`),
-            el('span', '', `${t('observedAt')} ${fmtTime(q.observed_at_ms)}${srcSuffix}`),
-          );
-        } else if (st && typeof st === 'object' && 'AwaitingNewActivity' in st) {
-          right.textContent = uiState.config.language === 'EnUs' ? 'Awaiting' : '等待新活动';
-          right.style.color = 'var(--warn)';
-          const lastUsed = st.AwaitingNewActivity.last_used_pct;
-          if (typeof lastUsed === 'number') {
-            fill.style.width = `${Math.max(0, 100 - lastUsed)}%`;
-            fill.style.background = 'var(--warn)';
-            fill.style.opacity = '0.45';
-          }
-          meta.append(el('span', '', t('awaitingReset')));
-        } else if (st && typeof st === 'object' && 'PlanRestricted' in st) {
-          right.textContent = uiState.config.language === 'EnUs' ? 'Restricted' : '套餐受限';
-          right.style.color = 'var(--text-secondary)';
-          meta.append(el('span', '', `${t('planRestrictedPrefix')}${st.PlanRestricted.reason || ''}`));
+        if (st?.ContextUsage || (codex && isProPlan(p.credits?.plan_type) && q.period_kind === 'FiveHour')) continue;
+        const win = st?.TokenWindow;
+        const group = codex || win ? '' : q.target_label;
+        if (!groups.has(group)) groups.set(group, []);
+        const row = el('div', 'usage-row');
+        const left = el('div');
+        const right = el('div', 'usage-value mono');
+        let title = periodLabel(q);
+        let meta = '';
+        if (win) {
+          offline = true;
+          title = win.window_label + (en ? ' window usage' : ' 窗口消耗');
+          right.textContent = fmtTokens(win.total_tokens) + ' tokens';
+          right.classList.add('window-value');
+          right.append(el('small', '', win.request_count + (en ? ' requests' : ' 次请求')));
+          meta = en ? 'Window total' : '窗口累计';
         } else {
-          right.textContent = t('noData');
-          right.style.color = 'var(--text-muted)';
-          meta.append(el('span', '', t('noData')));
+          const active = st?.Active;
+          const pct = active ? Math.max(0, Math.min(100, active.remaining_pct)) : null;
+          if (active) {
+            right.textContent = en ? `${Math.round(pct)}% left` : `剩余 ${Math.round(pct)}%`;
+            meta = fmtResetTarget(active.resets_in_ms, uiState.snapshot?.updated_at_ms);
+          } else {
+            right.textContent = st?.AwaitingNewActivity ? t('awaitingReset') :
+              st?.PlanRestricted ? (en ? 'Plan restricted' : '套餐受限') : t('noData');
+            meta = st?.PlanRestricted?.reason || '';
+          }
+          right.append(quotaRing(pct));
         }
-
-        top.append(left, right);
-        track.appendChild(fill);
-        item.append(top, track, meta);
-        stack.appendChild(item);
+        meta = [meta, q.source_device_name].filter(Boolean).join(' · ');
+        left.append(el('div', '', title), el('small', '', meta));
+        row.title = fmtTime(q.observed_at_ms);
+        row.append(left, right);
+        groups.get(group).push(row);
       }
-
-      if (p.credits) {
-        renderedAny = true;
-        const cred = el('div', 'quota-item');
-        const cTop = el('div', 'ov-row');
-        cTop.append(el('span', 'ov-label', `${pName} · ${t('creditsLabel')}`), el('span', 'ov-val mono', formatCreditState(p.credits.state)));
-        const cMeta = el('div', 'quota-meta');
-        const planParts = [];
-        if (p.credits.plan_type) planParts.push(`plan: ${p.credits.plan_type}`);
-        if (p.credits.service_tier) planParts.push(`tier: ${p.credits.service_tier}`);
-        cMeta.append(el('span', 'mono', planParts.join(' · ') || t('noData')));
-        cred.append(cTop, cMeta);
-        stack.appendChild(cred);
+      if (!groups.size && !p.credits) continue;
+      usage.append(el('h4', '', codex ? 'Codex' : 'Antigravity'));
+      for (const [group, rows] of groups) {
+        if (group) usage.append(el('h4', '', group));
+        usage.append(...rows);
       }
+      if (p.credits) usage.append(el('small', '', [t('creditsLabel'), p.credits.plan_type,
+        p.credits.service_tier, formatCreditState(p.credits.state)].filter(Boolean).join(' · ')));
+      if (offline) usage.append(el('p', 'bridge-note', en
+        ? 'Run scripts/antigravity-statusline-bridge.ps1 and configure statusLine in ~/.gemini/antigravity-cli/settings.json to show official Weekly limit and 5h limit percentages.'
+        : '运行 scripts/antigravity-statusline-bridge.ps1，并在 ~/.gemini/antigravity-cli/settings.json 中配置 statusLine，即可显示官方每周和 5 小时剩余额度。'));
     }
-
-    if (!renderedAny) {
-      stack.appendChild(el('div', 'empty-state', t('noData')));
-    }
+    stack.append(usage.children.length > 1 ? usage : el('div', 'empty-state', t('noData')));
   }
 
   function postFilter() {

@@ -28,7 +28,7 @@ struct TranscriptLineMeta {
     output_tokens: Option<u64>,
 }
 
-fn timestamp(raw: &str) -> Option<i64> {
+pub(crate) fn timestamp(raw: &str) -> Option<i64> {
     let bytes = raw.as_bytes();
     let number = |start: usize, length: usize| -> Option<i64> {
         bytes
@@ -96,6 +96,62 @@ fn timestamp(raw: &str) -> Option<i64> {
             - 1
             - 719468;
     Some((((days * 24 + hour) * 60 + minute - zone) * 60 + second) * 1000 + millis)
+}
+
+/// Read backwards from a fixed file length so an active long session normally
+/// needs only one block. Discard oversized lines until their preceding LF.
+pub fn latest_context(roots: &AntigravityRoots) -> io::Result<Option<crate::AntigravityContextSnapshot>> {
+    let Some(latest) = crate::discover_transcript_files(roots)?.into_iter().max_by_key(|f| f.mtime_ms)
+        else { return Ok(None) };
+    let (mut file, info) = open_log(&roots.brain_dir, &latest.path)?;
+    let mut end = info.size;
+    let mut block = [0; 16384];
+    let mut line = Vec::new();
+    let mut oversized = false;
+    while end > 0 {
+        let len = end.min(block.len() as u64) as usize;
+        end -= len as u64;
+        file.seek(SeekFrom::Start(end))?;
+        file.read_exact(&mut block[..len])?;
+        for &byte in block[..len].iter().rev() {
+            if byte == b'\n' {
+                if !oversized {
+                    if let Some(snapshot) = context_line(&mut line, info.mtime_ms) {
+                        return Ok(Some(snapshot));
+                    }
+                }
+                line.clear();
+                oversized = false;
+            } else if line.len() < MAX_LINE_BYTES {
+                line.push(byte);
+            } else {
+                oversized = true;
+            }
+        }
+    }
+    Ok(if oversized { None } else { context_line(&mut line, info.mtime_ms) })
+}
+
+fn context_line(reversed: &mut [u8], mtime: i64) -> Option<crate::AntigravityContextSnapshot> {
+    reversed.reverse();
+    let row: TranscriptLineMeta = serde_json::from_slice(reversed).ok()?;
+    if row.kind.as_deref() != Some("PLANNER_RESPONSE") || row.status.as_deref() != Some("DONE") {
+        return None;
+    }
+    row.input_tokens.or(row.cache_read_tokens).or(row.output_tokens)?;
+    let cached_tokens = row.cache_read_tokens.unwrap_or(0);
+    let active_tokens = row.input_tokens.unwrap_or(0).checked_add(row.output_tokens.unwrap_or(0))?;
+    let model_label = row.model.as_deref().and_then(crate::statusline::label)
+        .map(|s| normalize_antigravity_model(&s));
+    let name = model_label.as_deref().unwrap_or("").to_ascii_lowercase();
+    let capacity_tokens = if name.contains("claude") { 200_000 }
+        else if name.contains("gemini") && (name.contains("1m") || name.contains("pro") || name.contains("gemini 4") || name.contains("gemini-4")) { 1_000_000 }
+        else { 512_000 };
+    Some(crate::AntigravityContextSnapshot {
+        observed_at_ms: row.created_at.as_deref().and_then(timestamp).unwrap_or(mtime),
+        used_tokens: cached_tokens.checked_add(active_tokens)?, capacity_tokens, cached_tokens,
+        active_tokens, estimated: true, model_label,
+    })
 }
 
 impl TranscriptLineMeta {

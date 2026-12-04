@@ -109,6 +109,7 @@ struct SyncShared {
     identity_path: PathBuf,
     publish_paused: bool,
     recovery_notice: Option<String>,
+    ag_context: Option<tokenpulse_provider_antigravity::AntigravityContextSnapshot>,
     device_id: String,
     device_name: String,
     generation: u64,
@@ -193,6 +194,49 @@ fn effective(q: &QuotaObservation) -> i64 {
         .unwrap_or(q.ingested_at_ms)
 }
 
+// A context window represents a live session. Stop displaying it after 30 idle minutes.
+fn fresh_context(observed: i64, now: i64) -> bool {
+    (0..=30 * 60_000).contains(&now.saturating_sub(observed))
+}
+
+fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: DeviceScope)
+    -> AppResult<(Vec<QuotaBarDto>, ProviderAvailability)> {
+    let mut bars = Vec::new();
+    if let Some(c) = sync.ag_context.as_ref().filter(|c|
+        !matches!(scope, DeviceScope::Remote(_)) && fresh_context(c.observed_at_ms, now)) {
+        bars.push(QuotaBarDto {
+            target_label: "Context Window".into(), period_kind: QuotaPeriodKind::Unknown(None),
+            observed_at_ms: Some(c.observed_at_ms), account_confirmed: false, source_device_name: None,
+            state: QuotaWindowState::ContextUsage {
+                used_tokens: c.used_tokens, capacity_tokens: c.capacity_tokens, cached_tokens: c.cached_tokens,
+                active_tokens: c.active_tokens, estimated: c.estimated, model_label: c.model_label.clone(),
+            },
+        });
+    }
+    let mut active = false;
+    for q in store.query_merged_quotas(Some(ProviderId::Antigravity), &sync.device_name, now).map_err(err)? {
+        let obs = q.observation;
+        let state = obs.window_state(now);
+        active |= matches!(state, QuotaWindowState::Active { .. });
+        bars.push(QuotaBarDto {
+            observed_at_ms: Some(effective(&obs)), target_label: obs.target_label, period_kind: obs.period_kind,
+            account_confirmed: obs.account_confirmed, source_device_name: q.source_device_name.filter(|_| sync.sync_enabled), state,
+        });
+    }
+    if active { return Ok((bars, ProviderAvailability::Available)); }
+    for (hours, period_kind, window_label) in [(5, QuotaPeriodKind::FiveHour, "5h"), (168, QuotaPeriodKind::Weekly, "7d")] {
+        let range = store.query_merged_exact_range(now.saturating_sub(hours * 3_600_000), now,
+            Some(ProviderId::Antigravity), scope.clone()).map_err(err)?.aggregate;
+        bars.push(QuotaBarDto {
+            target_label: window_label.into(), period_kind, observed_at_ms: Some(now),
+            account_confirmed: false, source_device_name: None,
+            state: QuotaWindowState::TokenWindow { total_tokens: range.metrics.total_tokens,
+                request_count: range.metrics.request_count, window_label: window_label.into() },
+        });
+    }
+    Ok((bars, ProviderAvailability::CachedOnly))
+}
+
 fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<Frame> {
     let (lo, hi) = utc_bounds(now, 1);
     let today = store
@@ -231,7 +275,9 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
             })
             .collect(),
         codex_plan_type,
-        antigravity: Vec::new(),
+        antigravity: antigravity_bars(store, sync, now, DeviceScope::All)?.0,
+        antigravity_plan_type: store.query_merged_credit(ProviderId::Antigravity, now)
+            .map_err(err)?.and_then(|c| c.plan_type),
         today_tokens: (today.coverage != Coverage::Unknown).then_some(metrics.total_tokens),
         today_coverage: today.coverage,
         cache_hit_ratio: (prompt > 0).then(|| metrics.cache_read_tokens as f64 / prompt as f64),
@@ -301,14 +347,11 @@ fn dashboard(
         if filter.provider.is_some_and(|wanted| wanted != p) {
             continue;
         }
-        let quotas = store
-            .query_merged_quotas(Some(p), &sync.device_name, now)
-            .map_err(err)?;
-        let credit = store.query_merged_credit(p, now).map_err(err)?;
-        providers.push(ProviderCardDto {
-            provider: p,
-            availability: ProviderAvailability::CachedOnly,
-            quotas: quotas
+        let (bars, availability) = if p == ProviderId::Antigravity {
+            antigravity_bars(store, sync, now, scope.clone())?
+        } else {
+            let quotas = store.query_merged_quotas(Some(p), &sync.device_name, now).map_err(err)?;
+            let bars = quotas
                 .into_iter()
                 .map(|rq| QuotaBarDto {
                     state: rq.observation.window_state(now),
@@ -322,7 +365,14 @@ fn dashboard(
                         None
                     },
                 })
-                .collect(),
+                .collect();
+            (bars, ProviderAvailability::CachedOnly)
+        };
+        let credit = store.query_merged_credit(p, now).map_err(err)?;
+        providers.push(ProviderCardDto {
+            provider: p,
+            availability,
+            quotas: bars,
             credits: credit.map(|c| CreditCardDto {
                 state: c.state,
                 plan_type: c.plan_type,
@@ -562,6 +612,7 @@ impl ChangedFiles {
 
 #[derive(Default)]
 struct PendingScan {
+    ag_poll: bool,
     codex: ChangedFiles,
     ag: ChangedFiles,
     maintenance: bool,
@@ -624,12 +675,21 @@ fn scan_loop(
     let mut queue = DebounceQueue::new(Default::default());
     let mut periodic = Instant::now() + WATCH_HEALTH_INTERVAL;
     let mut pending = PendingScan::default();
+    let mut next_ag_poll = Instant::now();
     let mut next_inventory = Instant::now() + INVENTORY_INTERVAL;
     let mut full = false;
     let mut force_sync = false;
     let mut started = false;
     loop {
         let now = Instant::now();
+        if now >= next_ag_poll {
+            let ag_config = &settings.lock().unwrap().antigravity;
+            next_ag_poll = now + Duration::from_secs(u64::from(ag_config.poll_interval_secs.max(1)));
+            if started && ag_config.enabled {
+                pending.ag_poll = true;
+                queue.mark_dirty(DirtyKey::Source(()), now);
+            }
+        }
         if now >= periodic {
             periodic = now + WATCH_HEALTH_INTERVAL;
             if started {
@@ -679,6 +739,7 @@ fn scan_loop(
                 }
                 if !config.antigravity.enabled {
                     ag_watcher.take();
+                    sync_shared.lock().unwrap().ag_context = None;
                 }
                 if !token.is_cancelled() && config.antigravity.enabled {
                     let result = ag.as_ref().map_err(Clone::clone).and_then(|ag| {
@@ -689,8 +750,8 @@ fn scan_loop(
                                 ui,
                             );
                         }
-                        if changes.ag.pending() && !cancelled() {
-                            sync_antigravity_once(
+                        if (changes.ag_poll || changes.ag.pending()) && !cancelled() {
+                            let summary = sync_antigravity_once(
                                 ag,
                                 &live,
                                 &mut scanners,
@@ -698,6 +759,10 @@ fn scan_loop(
                                 rebuild,
                                 changes.ag.scope(&cancelled),
                             )?;
+                            let at = now_ms();
+                            let context = summary.statusline_context.filter(|c| fresh_context(c.observed_at_ms, at))
+                                .or_else(|| tokenpulse_provider_antigravity::latest_context(ag).ok().flatten());
+                            if !cancelled() { sync_shared.lock().unwrap().ag_context = context; }
                         }
                         Ok(())
                     });
@@ -793,7 +858,7 @@ fn scan_loop(
                 }
             }
         }
-        let deadline = queue.next_deadline().unwrap_or(periodic).min(periodic);
+        let deadline = queue.next_deadline().unwrap_or(periodic).min(periodic).min(next_ag_poll);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Work::Watch(event)) => {
                 match event {
@@ -2265,6 +2330,7 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         identity_path: paths.config_path.with_file_name("device-identity.json"),
         publish_paused: state.publish_paused,
         recovery_notice: state.recovery_notice.clone(),
+        ag_context: None,
         device_id: state.device_id.clone(),
         device_name: if state.config.folder_sync.device_name.trim().is_empty() {
             default_device_name()

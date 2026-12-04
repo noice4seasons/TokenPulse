@@ -129,6 +129,16 @@ fn children(file: &File) -> io::Result<Vec<(std::ffi::OsString, bool)>> {
     }
 }
 
+pub(crate) fn open_statusline(path: &Path) -> io::Result<(File, i64)> {
+    let path = normalize(path)?;
+    let file = open_local(&path, false)?;
+    let info = describe(&file, path, String::new())?;
+    if info.size > 65536 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized statusLine"));
+    }
+    Ok((file, info.mtime_ms))
+}
+
 pub(crate) fn open_log(root: &Path, path: &Path) -> io::Result<(File, DiscoveredTranscript)> {
     let root = normalize(root)?;
     let path = normalize(path)?;
@@ -209,8 +219,8 @@ fn unsafe_path() -> io::Error {
 fn admissible_name(name: &std::ffi::OsStr) -> bool {
     let s = name.to_string_lossy();
     let lower = s.to_ascii_lowercase();
-    if lower == "auth.json"
-        || lower == "state.vscdb"
+    if matches!(lower.as_str(), "auth.json" | "oauth_creds.json" | "credentials.json" | "cookies" | "login data")
+        || lower.starts_with("state.vscdb")
         || (lower.starts_with("hub_") && lower.ends_with(".json"))
     {
         return false;
@@ -227,9 +237,7 @@ fn admissible_name(name: &std::ffi::OsStr) -> bool {
         let short_alias = stem
             .rsplit_once('~')
             .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
-        if (short_alias
-            && s.rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jso")))
+        if short_alias
             || s.ends_with([' ', '.'])
             || s.contains([':', '\0', '/', '\\'])
             || matches!(

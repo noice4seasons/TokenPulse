@@ -24,36 +24,42 @@ pub struct ThemePalette {
     pub warn: Rgba,
     pub danger: Rgba,
     pub track: Rgba,
+    pub cached: Rgba,
+    pub active: Rgba,
 }
 #[allow(non_upper_case_globals)]
 impl ThemePalette {
     pub const ObsidianSlate: Self = Self {
-        bg_overlay: rgba(17, 22, 31, 0.90),
+        bg_overlay: rgba(26, 26, 29, 0.96),
         border_strong: rgba(255, 255, 255, 0.15),
         border_subtle: rgba(255, 255, 255, 0.08),
-        text_primary: rgba(241, 245, 249, 1.),
-        text_secondary: rgba(148, 163, 184, 1.),
-        text_muted: rgba(100, 116, 139, 1.),
-        accent_codex: rgba(129, 140, 248, 1.),
-        accent_ag: rgba(251, 146, 60, 1.),
-        ok: rgba(52, 211, 153, 1.),
-        warn: rgba(251, 191, 36, 1.),
-        danger: rgba(251, 113, 133, 1.),
-        track: rgba(148, 163, 184, 0.16),
+        text_primary: rgba(244, 244, 245, 1.),
+        text_secondary: rgba(161, 161, 170, 1.),
+        text_muted: rgba(113, 113, 122, 1.),
+        accent_codex: rgba(212, 212, 216, 1.),
+        accent_ag: rgba(110, 178, 87, 1.),
+        ok: rgba(110, 178, 87, 1.),
+        warn: rgba(234, 179, 8, 1.),
+        danger: rgba(239, 68, 68, 1.),
+        track: rgba(255, 255, 255, 0.10),
+        cached: rgba(228, 228, 231, 1.),
+        active: rgba(138, 138, 148, 1.),
     };
     pub const PorcelainFrost: Self = Self {
-        bg_overlay: rgba(255, 255, 255, 0.92),
-        border_strong: rgba(15, 23, 42, 0.16),
-        border_subtle: rgba(15, 23, 42, 0.08),
-        text_primary: rgba(15, 23, 42, 1.),
-        text_secondary: rgba(71, 85, 105, 1.),
-        text_muted: rgba(148, 163, 184, 1.),
-        accent_codex: rgba(79, 70, 229, 1.),
-        accent_ag: rgba(234, 88, 12, 1.),
-        ok: rgba(5, 150, 105, 1.),
+        bg_overlay: rgba(255, 255, 255, 0.96),
+        border_strong: rgba(17, 24, 39, 0.16),
+        border_subtle: rgba(17, 24, 39, 0.09),
+        text_primary: rgba(24, 24, 27, 1.),
+        text_secondary: rgba(107, 114, 128, 1.),
+        text_muted: rgba(156, 163, 175, 1.),
+        accent_codex: rgba(63, 63, 70, 1.),
+        accent_ag: rgba(91, 154, 70, 1.),
+        ok: rgba(91, 154, 70, 1.),
         warn: rgba(217, 119, 6, 1.),
-        danger: rgba(225, 29, 72, 1.),
-        track: rgba(15, 23, 42, 0.08),
+        danger: rgba(220, 38, 38, 1.),
+        track: rgba(236, 238, 241, 1.),
+        cached: rgba(82, 82, 82, 1.),
+        active: rgba(161, 161, 170, 1.),
     };
     pub const fn for_theme(theme: Theme) -> Self {
         match theme {
@@ -157,11 +163,11 @@ mod tests {
     fn palette_and_scale() {
         assert_eq!(
             ThemePalette::for_theme(Theme::Dark).warn,
-            rgba(251, 191, 36, 1.)
+            rgba(234, 179, 8, 1.)
         );
         assert_eq!(
             ThemePalette::for_theme(Theme::Light).border_strong,
-            rgba(15, 23, 42, 0.16)
+            rgba(17, 24, 39, 0.16)
         );
         assert_eq!(OverlayGeometry::dip_to_px(46, 144), 69);
     }

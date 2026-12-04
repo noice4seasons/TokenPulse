@@ -149,7 +149,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             extra: BTreeMap::new(),
-            theme: Theme::Dark,
+            theme: Theme::Light,
             language: Language::ZhCn,
             display_placement: DisplayPlacement::Taskbar,
             taskbar_position: TaskbarPosition::Right,
@@ -190,4 +190,10 @@ impl AppConfig {
         self.cooldown_minutes = self.cooldown_minutes.clamp(1, 1440);
         self
     }
+}
+
+#[cfg(test)]
+#[test]
+fn default_theme_is_light() {
+    assert_eq!(AppConfig::default().theme, Theme::Light);
 }

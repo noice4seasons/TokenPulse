@@ -32,6 +32,8 @@ fn err(e: impl Display) -> String {
 
 #[derive(Default, Debug, Serialize)]
 pub struct SyncSummary {
+    #[serde(skip)]
+    pub statusline_context: Option<tokenpulse_provider_antigravity::AntigravityContextSnapshot>,
     pub discovered_files: usize,
     pub scanned_files: usize,
     pub checkpoint_writes: usize,
@@ -310,6 +312,55 @@ pub fn sync_codex_once(
     Ok(summary)
 }
 
+fn commit_statusline(
+    store: &StoreHandle,
+    mut snapshot: tokenpulse_provider_antigravity::statusline::StatusLineSnapshot,
+    now: i64,
+) -> Result<(), String> {
+    use tokenpulse_provider_antigravity::statusline;
+    if snapshot.quotas.is_empty() && snapshot.credit.is_none() {
+        return Ok(());
+    }
+    // Hash only projected metadata. Arrival time must not turn an idle poll
+    // into a new observation or refresh its age.
+    for q in &mut snapshot.quotas {
+        q.ingested_at_ms = 0;
+    }
+    if let Some(c) = &mut snapshot.credit {
+        c.ingested_at_ms = 0;
+    }
+    let revision = digest(&serde_json::to_vec(&(&snapshot.quotas, &snapshot.credit)).map_err(err)?);
+    let old = store.source_state(statusline::SCOPE).map_err(err)?;
+    if old.as_ref().is_some_and(|s| s.version_token == revision) { return Ok(()) }
+    for q in &mut snapshot.quotas {
+        q.ingested_at_ms = if q.event_time_trusted {
+            now
+        } else {
+            q.event_time_ms.unwrap_or(now)
+        };
+    }
+    if let Some(c) = &mut snapshot.credit {
+        c.ingested_at_ms = now;
+    }
+    let expected = old.as_ref().map(SourceState::expected_version).unwrap_or_default();
+    let batch = CommitBatch {
+        expected,
+        source: SourceState {
+            source_id: statusline::SCOPE.into(), provider: ProviderId::Antigravity,
+            current_path_hash: digest(statusline::SCOPE.as_bytes()),
+            volume_serial: String::new(), file_index: String::new(), creation_time_100ns: None,
+            generation: 0, committed_offset: 0, version_token: revision,
+            checkpoint_json: "{}".into(), resume_state_json: "{}".into(),
+            sealed_before_ms: None, updated_at_ms: now,
+        },
+        mode: CommitMode::Tail, entries: vec![], identity_links: vec![], identity_seeds: vec![],
+        quotas: snapshot.quotas,
+        credits: snapshot.credit.into_iter().collect(),
+    };
+    store.commit(batch).map_err(err)?;
+    Ok(())
+}
+
 pub fn sync_antigravity_once(
     roots: &AntigravityRoots,
     store: &StoreHandle,
@@ -319,6 +370,13 @@ pub fn sync_antigravity_once(
     scope: ScanScope<'_>,
 ) -> Result<SyncSummary, String> {
     let start = Instant::now();
+    let mut statusline_context = None;
+    if !(scope.cancelled)() {
+        if let Ok(mut snapshot) = tokenpulse_provider_antigravity::statusline::read(now_ms) {
+            statusline_context = snapshot.context.take();
+            commit_statusline(store, snapshot, now_ms)?;
+        }
+    }
     let files = scope
         .files(
             || {
@@ -331,6 +389,7 @@ pub fn sync_antigravity_once(
         )
         .map_err(err)?;
     let mut summary = SyncSummary {
+        statusline_context,
         discovered_files: files.len(),
         ..Default::default()
     };
@@ -643,6 +702,27 @@ mod tests {
         json!({"type":"event_msg","payload":{"type":"token_count","info":{
             "total_token_usage":{"input_tokens":n},"last_token_usage":{"input_tokens":last}
         }}})
+    }
+
+    #[test]
+    fn statusline_only_commit_survives_idle_polls() {
+        use tokenpulse_provider_antigravity::statusline::{read_path, SCOPE};
+        let dir = std::env::temp_dir().join(format!("tokenpulse-statusline-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let path = fixture.0.join("quota.json");
+        fs::write(&path, br#"{"timestamp_ms":1000,"plan_tier":"Pro","quota":{"gemini_5h":{"remaining_fraction":0.75}}}"#).unwrap();
+        let store = StoreHandle::open(fixture.0.join("usage.db")).unwrap();
+        for now in [1000, 2000] {
+            commit_statusline(&store, read_path(&path, now).unwrap(), now).unwrap();
+            let state = store.source_state(SCOPE).unwrap().unwrap();
+            assert_eq!(state.updated_at_ms, 1000);
+            let quotas = store.query_merged_quotas(Some(ProviderId::Antigravity), "local", now).unwrap();
+            assert_eq!(quotas.len(), 1);
+            assert_eq!(quotas[0].observation.used_pct, Some(25.));
+            let credit = store.query_merged_credit(ProviderId::Antigravity, now).unwrap().unwrap();
+            assert_eq!(credit.plan_type.as_deref(), Some("Pro"));
+        }
     }
 
     #[test]

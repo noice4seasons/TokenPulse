@@ -32,7 +32,21 @@ pub enum QuotaSourceKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum QuotaWindowState {
+    ContextUsage {
+        used_tokens: u64,
+        capacity_tokens: u64,
+        cached_tokens: u64,
+        active_tokens: u64,
+        estimated: bool,
+        model_label: Option<String>,
+    },
+    TokenWindow {
+        total_tokens: u64,
+        request_count: u64,
+        window_label: String,
+    },
     Active {
         used_pct: f64,
         remaining_pct: f64,

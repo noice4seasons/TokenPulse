@@ -507,7 +507,7 @@ mod tests {
         ] {
             assert_eq!(saved.pointer(pointer), input.pointer(pointer), "{pointer}");
         }
-        assert_eq!(saved["config"]["theme"], "Dark");
+        assert_eq!(saved["config"]["theme"], "Light");
         assert_eq!(saved["config"]["antigravity"]["poll_interval_secs"], 90);
         assert!(load_state(&dir.config()).recovery_notice.is_none());
     }

@@ -222,9 +222,12 @@ struct Frame {
     opacity: u32,
     hide_five_hour: bool,
     bars: [Quota; 2],
+    context: Option<(u64, u64, u64, u64, bool)>,
+    ag_rows: Vec<(String, Quota, Option<String>)>,
     today: String,
     latest: String,
     total: String,
+    ag_label: String,
     ag: String,
 }
 impl Frame {
@@ -236,8 +239,8 @@ impl Frame {
         match self.mode {
             OverlayMode::CompactCapsule => (244, 46, 236, 44, 22.),
             OverlayMode::ExpandedCard => {
-                let h = if self.hide_five_hour { 204 } else { 238 };
-                (332, h, 328, h, 14.)
+                let h = self.footer_top_dip() + 32;
+                (332, h, 328, h, 12.)
             }
         }
     }
@@ -245,12 +248,20 @@ impl Frame {
         let (w, h, _, _, _) = self.layout_dip();
         (w, h)
     }
-    fn footer_top_dip(&self) -> i32 {
-        if self.hide_five_hour {
-            172
-        } else {
-            206
+    fn footer_action(&self, x: i32, y: i32, dpi: u32) -> Option<usize> {
+        let px = |dip| OverlayGeometry::dip_to_px(dip, dpi);
+        let (width, height) = self.size_dip();
+        if self.mode != OverlayMode::ExpandedCard || !(0..px(width)).contains(&x)
+            || !(px(self.footer_top_dip())..px(height)).contains(&y) {
+            return None;
         }
+        Some(if x < px(width / 2) { OVERLAY_ACTION_OPEN_DETAIL } else { OVERLAY_ACTION_MODE_TOGGLED })
+    }
+    fn footer_top_dip(&self) -> i32 {
+        65 + if self.hide_five_hour { 38 } else { 76 }
+            + if self.context.is_some() { 62 } else { 0 }
+            + self.ag_rows.len() as i32 * 38 + 64
+            + if self.ag_rows.is_empty() { 24 } else { 0 }
     }
 }
 
@@ -271,7 +282,7 @@ impl Default for Model {
             placement: DisplayPlacement::Floating,
             taskbar_position: TaskbarPosition::Right,
             mode: OverlayMode::CompactCapsule,
-            theme: Theme::Dark,
+            theme: Theme::Light,
             lang: Language::ZhCn,
             opacity: 90,
             snapshot: None,
@@ -284,41 +295,29 @@ impl Model {
         let snapshot = self.snapshot.as_ref();
         let taskbar = self.placement == DisplayPlacement::Taskbar;
         let compact = !taskbar && self.mode == OverlayMode::CompactCapsule;
-        let has_five_hour = snapshot.is_some_and(|dto| {
-            dto.codex
-                .iter()
-                .any(|bar| bar.period_kind == QuotaPeriodKind::FiveHour)
-        });
-        let has_weekly = snapshot.is_some_and(|dto| {
-            dto.codex
-                .iter()
-                .any(|bar| bar.period_kind == QuotaPeriodKind::Weekly)
-        });
-        let hide_five_hour =
-            is_pro_plan(snapshot.and_then(|dto| dto.codex_plan_type.as_deref()))
-                || (!has_five_hour && has_weekly);
+        let valid = |bar: &tokenpulse_core_domain::dto::QuotaBarDto| matches!(bar.state,
+            QuotaWindowState::Active { remaining_pct, resets_in_ms, .. }
+                if (0.0..=100.).contains(&remaining_pct) && resets_in_ms.is_none_or(|ms|
+                    snapshot.is_some_and(|dto| dto.updated_at_ms.saturating_add(ms) > now)));
+        let fallback = (taskbar || compact) && snapshot.is_some_and(|dto|
+            !dto.codex.iter().any(valid) && dto.antigravity.iter().any(valid));
+        let source = snapshot.map(|dto| if fallback { &dto.antigravity } else { &dto.codex });
+        let has = |kind| source.is_some_and(|rows| rows.iter().any(|bar| bar.period_kind == kind
+            && (!fallback || valid(bar))));
+        let hide_five_hour = (!fallback && is_pro_plan(snapshot.and_then(|dto| dto.codex_plan_type.as_deref())))
+            || (!has(QuotaPeriodKind::FiveHour) && has(QuotaPeriodKind::Weekly));
 
         let show_clock = !taskbar && !compact;
         let mut wake = None;
-        let bars = [QuotaPeriodKind::FiveHour, QuotaPeriodKind::Weekly].map(|kind| {
-            if hide_five_hour && kind == QuotaPeriodKind::FiveHour {
-                return Quota::Missing;
-            }
-            let Some((dto, bar)) = snapshot.and_then(|dto| {
-                dto.codex
-                    .iter()
-                    .find(|bar| bar.period_kind == kind)
-                    .map(|bar| (dto, bar))
-            }) else {
-                return Quota::Missing;
-            };
+        let mut quota = |bar: &tokenpulse_core_domain::dto::QuotaBarDto, updated: i64| {
+            let kind = bar.period_kind;
             match bar.state {
                 QuotaWindowState::Active {
                     remaining_pct,
                     resets_in_ms,
                     ..
                 } if (0.0..=100.0).contains(&remaining_pct) => {
-                    let reset_at = resets_in_ms.map(|ms| dto.updated_at_ms.saturating_add(ms));
+                    let reset_at = resets_in_ms.map(|ms| updated.saturating_add(ms));
                     let remaining = reset_at.map(|end| end.saturating_sub(now));
                     if remaining.is_some_and(|ms| ms <= 0) {
                         return Quota::Expired;
@@ -348,12 +347,50 @@ impl Model {
                 QuotaWindowState::PlanRestricted { .. } => Quota::Restricted,
                 _ => Quota::Missing,
             }
+        };
+        let updated = snapshot.map_or(now, |dto| dto.updated_at_ms);
+        let bars = [QuotaPeriodKind::FiveHour, QuotaPeriodKind::Weekly].map(|kind| {
+            if hide_five_hour && kind == QuotaPeriodKind::FiveHour { return Quota::Missing; }
+            source.and_then(|rows| rows.iter().find(|bar| bar.period_kind == kind
+                && (!fallback || valid(bar)))).map_or(Quota::Missing, |bar| quota(bar, updated))
         });
+        let mut context = None;
+        let mut ag_rows = Vec::new();
+        if let Some(dto) = snapshot.filter(|_| !compact && !taskbar) {
+            for bar in &dto.antigravity {
+                match &bar.state {
+                    QuotaWindowState::ContextUsage { used_tokens, capacity_tokens, cached_tokens, active_tokens, estimated, .. } if *capacity_tokens > 0 =>
+                        context = Some((*used_tokens, *capacity_tokens, *cached_tokens, *active_tokens, *estimated)),
+                    QuotaWindowState::ContextUsage { .. } => {}
+                    QuotaWindowState::TokenWindow { window_label, total_tokens, .. } =>
+                        ag_rows.push((format!("Antigravity · {window_label}"), Quota::Missing, Some(count(Some(*total_tokens))))),
+                    _ => {
+                        let period = match bar.period_kind { QuotaPeriodKind::Weekly => "7d", QuotaPeriodKind::FiveHour => "5h", _ => "" };
+                        ag_rows.push((format!("AG · {} {period}", bar.target_label), quota(bar, updated), None));
+                    }
+                }
+            }
+        }
         let mut today = count(snapshot.and_then(|dto| dto.today_tokens));
         if today != "—" && snapshot.is_some_and(|dto| dto.today_coverage == Coverage::Partial) {
             today.insert(0, '≥');
         }
         let show_ag = taskbar || !compact;
+        let ag_metric = snapshot.filter(|_| show_ag).and_then(|dto| {
+            dto.antigravity.iter().find_map(|bar| match &bar.state {
+                QuotaWindowState::ContextUsage { used_tokens, capacity_tokens, estimated, .. }
+                    if *capacity_tokens > 0 => Some(("Context".to_owned(),
+                        format!("{}{:.0}%", if *estimated { "~" } else { "" },
+                            *used_tokens as f64 * 100.0 / *capacity_tokens as f64))),
+                QuotaWindowState::TokenWindow { window_label, total_tokens, .. } =>
+                    Some((window_label.clone(), count(Some(*total_tokens)))),
+                QuotaWindowState::Active { remaining_pct, .. } =>
+                    Some((bar.target_label.clone(), format!("{remaining_pct:.0}%"))),
+                _ => None,
+            })
+        });
+        let (ag_label, ag) = ag_metric.unwrap_or_else(|| (String::new(),
+            if show_ag { count(self.ag) } else { String::new() }));
         (
             Frame {
                 placement: self.placement,
@@ -363,6 +400,8 @@ impl Model {
                 opacity: self.opacity,
                 hide_five_hour,
                 bars,
+                context,
+                ag_rows,
                 today,
                 latest: ratio(snapshot.and_then(|dto| dto.latest_turn_cache_hit_ratio)),
                 total: if compact || taskbar {
@@ -370,11 +409,8 @@ impl Model {
                 } else {
                     ratio(snapshot.and_then(|dto| dto.cache_hit_ratio))
                 },
-                ag: if show_ag {
-                    count(self.ag)
-                } else {
-                    String::new()
-                },
+                ag_label,
+                ag,
             },
             wake,
         )
@@ -407,79 +443,6 @@ fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
         bottom,
     }
 }
-struct Pulse {
-    surface: IDCompositionSurface,
-    effect: IDCompositionEffectGroup,
-    side: u32,
-}
-impl Pulse {
-    unsafe fn new(
-        composition: &IDCompositionDesktopDevice,
-        parent: &IDCompositionVisual2,
-        device: &ID2D1Device,
-        dpi: u32,
-        x_dip: f32,
-        y_dip: f32,
-    ) -> Result<Self> {
-        let visual = composition.CreateVisual()?;
-        let effect = composition.CreateEffectGroup()?;
-        let scale = dpi as f32 / 96.;
-        let side = (16. * scale).ceil() as u32;
-        let surface = composition.CreateSurfaceFactory(device)?.CreateSurface(
-            side,
-            side,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_ALPHA_MODE_PREMULTIPLIED,
-        )?;
-        visual.SetOffsetX2(x_dip * scale)?;
-        visual.SetOffsetY2(y_dip * scale)?;
-        visual.SetContent(&surface)?;
-        visual.SetEffect(&effect)?;
-        parent.AddVisual(&visual, true, None)?;
-        Ok(Self {
-            surface,
-            effect,
-            side,
-        })
-    }
-    unsafe fn paint(&self, device: &IDCompositionDesktopDevice, color: Rgba) -> Result<()> {
-        let mut origin = POINT::default();
-        let ctx: ID2D1DeviceContext = self.surface.BeginDraw(None, &mut origin)?;
-        let draw = (|| -> Result<()> {
-            let rt: ID2D1RenderTarget = ctx.cast()?;
-            rt.SetDpi(96., 96.);
-            rt.Clear(Some(&D2D1_COLOR_F::default()));
-            let brush = solid_brush(&rt)?;
-            brush.SetColor(&D2D1_COLOR_F {
-                r: color[0],
-                g: color[1],
-                b: color[2],
-                a: 1.,
-            });
-            let radius = self.side as f32 / 2.;
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: origin.x as f32 + radius,
-                        y: origin.y as f32 + radius,
-                    },
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                &brush,
-            );
-            Ok(())
-        })();
-        let end = self.surface.EndDraw();
-        draw?;
-        end?;
-        let pulse = device.CreateAnimation()?;
-        pulse.AddCubic(0., 0., 1., 0., 0.)?;
-        pulse.AddCubic(0.32, 0.32, -0.5, 0., 0.)?;
-        pulse.End(0.96, 0.)?;
-        self.effect.SetOpacity(&pulse)
-    }
-}
 struct Renderer {
     context: ID2D1DeviceContext,
     chain: IDXGISwapChain1,
@@ -487,7 +450,6 @@ struct Renderer {
     _target: IDCompositionTarget,
     effect: IDCompositionEffectGroup,
     opacity: Cell<Option<f32>>,
-    pulse: Option<Pulse>,
     brush: ID2D1SolidColorBrush,
     formats_left: Vec<IDWriteTextFormat>,
     formats_right: Vec<IDWriteTextFormat>,
@@ -499,7 +461,6 @@ impl Renderer {
         width: u32,
         height: u32,
         dpi: u32,
-        pulse_pos_dip: Option<(f32, f32)>,
     ) -> Result<Self> {
         let dxgi: IDXGIDevice = device.cast()?;
         let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
@@ -585,17 +546,6 @@ impl Renderer {
             }
         }
         let brush = solid_brush(&context.cast()?)?;
-        let pulse = match pulse_pos_dip {
-            Some((x, y)) => Some(Pulse::new(
-                &composition,
-                &visual,
-                &context.GetDevice()?,
-                dpi,
-                x,
-                y,
-            )?),
-            None => None,
-        };
         Ok(Self {
             context,
             chain,
@@ -603,7 +553,6 @@ impl Renderer {
             _target: target,
             effect,
             opacity: Cell::new(None),
-            pulse,
             brush,
             formats_left,
             formats_right,
@@ -723,6 +672,13 @@ impl Canvas<'_> {
                     y: cy - phase.cos() * radius,
                 }
             };
+            if steps > 0 {
+                for index in [0, steps] {
+                    self.rt.FillEllipse(&D2D1_ELLIPSE {
+                        point: point(index), radiusX: stroke / 2., radiusY: stroke / 2.,
+                    }, self.brush);
+                }
+            }
             for index in 0..steps {
                 self.rt
                     .DrawLine(point(index), point(index + 1), self.brush, stroke, None);
@@ -773,11 +729,7 @@ impl Renderer {
             top + sh as f32 - 0.5,
         );
         panel.round(area, radius, palette.bg_overlay);
-        panel.ink(if frame.placement == DisplayPlacement::Taskbar {
-            palette.border_subtle
-        } else {
-            palette.border_strong
-        });
+        panel.ink(palette.border_subtle);
         panel.rt.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: area,
@@ -794,15 +746,14 @@ impl Renderer {
         } else {
             &frame.bars[..]
         };
-        let (status, color) = if active_bars.contains(&Quota::Expired) {
+        let quotas = || active_bars.iter().chain(frame.ag_rows.iter().filter(|(_,_,v)| v.is_none()).map(|(_,q,_)| q));
+        let (status, color) = if quotas().any(|q| *q == Quota::Expired) {
             (local("待新活动", "Expired"), palette.warn)
-        } else if active_bars
-            .iter()
+        } else if quotas()
             .any(|q| matches!(q, Quota::Active { remaining_pct, .. } if *remaining_pct <= 10.))
         {
             (local("低额度", "Low quota"), palette.danger)
-        } else if active_bars
-            .iter()
+        } else if quotas()
             .any(|q| matches!(q, Quota::Active { .. }))
         {
             (local("正常", "Active"), palette.ok)
@@ -813,9 +764,9 @@ impl Renderer {
         if frame.placement == DisplayPlacement::Taskbar {
             let cy = height as f32 / 2.;
             if frame.hide_five_hour {
-                panel.ring_at(20., cy, 10.5, 2.8, &frame.bars[1], palette.accent_codex, &palette);
+                panel.ring_at(20., cy, 10.5, 2.8, &frame.bars[1], palette.ok, &palette);
             } else {
-                panel.ring_at(20., cy, 11.0, 2.6, &frame.bars[0], palette.accent_codex, &palette);
+                panel.ring_at(20., cy, 11.0, 2.6, &frame.bars[0], palette.ok, &palette);
                 panel.ring_at(20., cy, 6.2, 2.4, &frame.bars[1], palette.accent_ag, &palette);
             }
             let headline = if frame.hide_five_hour {
@@ -827,7 +778,8 @@ impl Renderer {
                 format!("5h {} · 7d {}", frame.bars[0].percent(), frame.bars[1].percent())
             };
             let subline = if !frame.ag.is_empty() && frame.ag != "—" && frame.ag != "0" {
-                format!("{} {} · AG {}", local("今日", "Today"), frame.today, frame.ag)
+                format!("{} {} · AG {}", local("今日", "Today"), frame.today,
+                    format!("{} {}", frame.ag_label, frame.ag).trim())
             } else {
                 format!(
                     "{} {} · {} {}",
@@ -841,20 +793,17 @@ impl Renderer {
             panel.text(&headline, rect(38., 2., text_right, 20.), 1, palette.text_primary);
             panel.text(&subline, rect(38., 19., text_right, 36.), 0, palette.text_secondary);
             let dot_x = (width - 14) as f32;
-            let mut halo = color;
-            halo[3] = 0.2;
-            panel.round(rect(dot_x - 4., cy - 6., dot_x + 8., cy + 6.), 6., halo);
             panel.round(rect(dot_x - 1., cy - 3., dot_x + 5., cy + 3.), 3., color);
         } else if frame.mode == OverlayMode::CompactCapsule {
             if frame.hide_five_hour {
-                panel.ring_at(29., 23., 11.0, 3.0, &frame.bars[1], palette.accent_codex, &palette);
+                panel.ring_at(29., 23., 11.0, 3.0, &frame.bars[1], palette.ok, &palette);
                 let headline = match frame.bars[1].short_duration(frame.lang) {
                     Some(dur) => format!("7d {} · {dur}", frame.bars[1].percent()),
                     None => format!("7d {} {}", local("剩余", "Left"), frame.bars[1].percent()),
                 };
                 panel.text(&headline, rect(51., 2., 212., 24.), 2, palette.text_primary);
             } else {
-                panel.ring_at(29., 23., 11.5, 3.0, &frame.bars[0], palette.accent_codex, &palette);
+                panel.ring_at(29., 23., 11.5, 3.0, &frame.bars[0], palette.ok, &palette);
                 panel.ring_at(29., 23., 6.5, 2.8, &frame.bars[1], palette.accent_ag, &palette);
                 panel.text(
                     &format!(
@@ -880,9 +829,6 @@ impl Renderer {
                 0,
                 palette.text_secondary,
             );
-            let mut halo = color;
-            halo[3] = 0.18;
-            panel.round(rect(216., 16., 230., 30.), 7., halo);
             panel.round(rect(220., 20., 226., 26.), 3., color);
         } else {
             panel.text(
@@ -891,41 +837,51 @@ impl Renderer {
                 3,
                 palette.text_primary,
             );
-            panel.round(rect(236., 12., 314., 33.), 10., palette.track);
+            let mut tint = color;
+            tint[3] = 0.12;
+            panel.round(rect(236., 12., 314., 33.), 10., tint);
             panel.text_right(status, rect(236., 12., 306., 33.), 0, color);
 
-            let visible_rows: &[(&str, &Quota)] = if frame.hide_five_hour {
-                &[("Codex 7d", &frame.bars[1])]
-            } else {
-                &[("Codex 5h", &frame.bars[0]), ("Codex 7d", &frame.bars[1])]
-            };
-            for (index, (label, quota)) in visible_rows.iter().enumerate() {
-                let y = 43. + index as f32 * 35.;
-                panel.text(label, rect(16., y, 92., y + 18.), 1, palette.text_primary);
-                panel.text_right(
-                    &quota.caption(frame.lang),
-                    rect(94., y, 314., y + 18.),
-                    0,
-                    if **quota == Quota::Expired {
-                        palette.warn
-                    } else {
-                        palette.text_secondary
-                    },
-                );
-                panel.round(rect(16., y + 21., 314., y + 27.), 3., palette.track);
-                if let Quota::Active { remaining_pct, .. } = quota {
-                    if *remaining_pct > 0. {
-                        let fill_w = (298. * (*remaining_pct as f32 / 100.)).max(4.);
-                        panel.round(
-                            rect(16., y + 21., 16. + fill_w, y + 27.),
-                            3.,
-                            quota.tone(palette.accent_codex, &palette),
-                        );
+            let mut y = 42.;
+            if let Some((used, cap, cached, active, estimated)) = frame.context {
+                panel.text("Context Window", rect(16., y, 314., y+17.), 0, palette.text_secondary);
+                let pct = used.min(cap) as f64 * 100. / cap as f64;
+                let used_text = if chinese { format!("已用 {pct:.0}%") } else { format!("{pct:.0}% used") };
+                panel.text(&used_text, rect(16., y+18., 132., y+38.), 1, palette.text_primary);
+                let summary = format!("{}{} / {}", if estimated { "≈" } else { "" }, count(Some(used)), count(Some(cap)));
+                panel.text_right(&summary, rect(132., y+18., 314., y+38.), 1, palette.text_secondary);
+                panel.round(rect(16., y+40., 314., y+45.), 2.5, palette.track);
+                let cached = cached.min(used.min(cap));
+                let active = active.min(used.min(cap)-cached);
+                let scale = 298. / cap as f32;
+                for (start, len, ink) in [(0, cached, palette.cached), (cached, active, palette.active)] {
+                    if len > 0 {
+                        panel.round(rect(16.+start as f32*scale, y+40., 16.+(start+len) as f32*scale, y+45.), 2.5, ink);
                     }
                 }
+                panel.round(rect(16., y+54., 314., y+55.), 0., palette.border_subtle);
+                y += 62.;
             }
-
-            let y_base = if frame.hide_five_hour { 83. } else { 117. };
+            panel.text(local("用量", "Usage"), rect(16., y, 314., y+19.), 0, palette.text_secondary);
+            y += 23.;
+            let codex = ["Codex 5h", "Codex 7d"].into_iter().zip(&frame.bars)
+                .skip(usize::from(frame.hide_five_hour)).map(|(label,q)| (label,q,None));
+            for (label,q,tokens) in codex.chain(frame.ag_rows.iter().map(|(label,q,v)| (label.as_str(),q,v.as_deref()))) {
+                panel.text(label, rect(16., y, 224., y+19.), 1, palette.text_primary);
+                if let Some(tokens) = tokens {
+                    panel.text(local("窗口消耗", "Window usage"), rect(16., y+17., 218., y+35.), 0, palette.text_secondary);
+                    panel.text_right(tokens, rect(224., y, 314., y+34.), 1, palette.text_primary);
+                } else {
+                    let caption = q.short_duration(frame.lang).map(|dur| if chinese { format!("{dur}后重置") } else { format!("Resets in {dur}") })
+                        .unwrap_or_else(|| if matches!(q,Quota::Active { .. }) { String::new() } else { q.caption(frame.lang) });
+                    panel.text(&caption, rect(16., y+17., 220., y+35.), 0, palette.text_secondary);
+                    let value = if chinese { format!("剩余 {}", q.percent()) } else { format!("{} left", q.percent()) };
+                    panel.text_right(&value, rect(222., y, 286., y+34.), 0, palette.text_secondary);
+                    panel.ring_at(305., y+17., 7.9, 2.2, q, palette.ok, &palette);
+                }
+                y += 38.;
+            }
+            let y_base = y;
             panel.text(
                 local("今日总 Token", "Today's tokens"),
                 rect(16., y_base, 155., y_base + 28.),
@@ -950,8 +906,9 @@ impl Renderer {
                 1,
                 palette.text_secondary,
             );
+            if frame.ag_rows.is_empty() {
             panel.text(
-                &format!("Antigravity · {}", local("今日 Token", "Today's tokens")),
+                &format!("Antigravity · {}", if frame.ag_label.is_empty() { local("今日 Token", "Today's tokens") } else { &frame.ag_label }),
                 rect(16., y_base + 58., 220., y_base + 81.),
                 1,
                 palette.accent_ag,
@@ -963,6 +920,7 @@ impl Renderer {
                 palette.accent_ag,
             );
 
+            }
             let footer_y = frame.footer_top_dip() as f32;
             panel.round(rect(16., footer_y, 314., footer_y + 1.), 0., palette.border_subtle);
             panel.text(
@@ -979,9 +937,6 @@ impl Renderer {
             );
         }
         panel.rt.EndDraw(None, None)?;
-        if let Some(pulse) = &self.pulse {
-            pulse.paint(&self.composition, color)?;
-        }
         self.chain.Present(1, DXGI_PRESENT(0)).ok()?;
         self.composition.Commit()
     }
@@ -1128,7 +1083,7 @@ fn compute_taskbar_x(
 #[derive(Default)]
 struct Graphics {
     renderer: Option<Renderer>,
-    surface: (i32, i32, u32, bool),
+    surface: (i32, i32, u32),
     last: Option<Frame>,
 }
 struct Shared {
@@ -1428,9 +1383,7 @@ impl Shared {
         let (width, height) = frame.size_dip();
         let px_w = self.px(width);
         let px_h = self.px(height);
-        let has_pulse = frame.placement != DisplayPlacement::Taskbar
-            && frame.mode == OverlayMode::CompactCapsule;
-        let surface = (px_w, px_h, self.effective_dpi(), has_pulse);
+        let surface = (px_w, px_h, self.effective_dpi());
         let mut graphics = self
             .graphics
             .try_borrow_mut()
@@ -1446,7 +1399,6 @@ impl Shared {
             graphics.surface = surface;
         }
         if dirty(graphics.last.as_ref(), &frame) {
-            let pulse_pos = has_pulse.then_some((215., 15.));
             for attempt in 0..2 {
                 let result = (|| unsafe {
                     if graphics.renderer.is_none() {
@@ -1458,7 +1410,6 @@ impl Shared {
                             surface.0 as u32,
                             surface.1 as u32,
                             surface.2,
-                            pulse_pos,
                         )?);
                     }
                     graphics
@@ -1664,24 +1615,16 @@ impl Shared {
                     if self.moved.get() {
                         self.snap()?;
                     } else {
-                        let (placement, mode, footer_top) = {
-                            let model = self.model.borrow();
-                            let (frame, _) = model.frame(now_ms());
-                            (model.placement, model.mode, frame.footer_top_dip())
-                        };
-                        if placement == DisplayPlacement::Taskbar {
+                        let (frame, _) = self.model.borrow().frame(now_ms());
+                        let x = lp.0 as i16 as i32;
+                        let y = (lp.0 >> 16) as i16 as i32;
+                        if frame.placement == DisplayPlacement::Taskbar {
                             self.post_action(OVERLAY_ACTION_OPEN_DETAIL);
-                        } else if mode == OverlayMode::ExpandedCard {
-                            let click_x = (lp.0 as i16) as i32;
-                            let click_y = ((lp.0 >> 16) as i16) as i32;
-                            if click_y >= self.px(footer_top) {
-                                if click_x < self.px(166) {
-                                    self.post_action(OVERLAY_ACTION_OPEN_DETAIL);
-                                } else {
-                                    self.mode(OverlayMode::CompactCapsule)?;
-                                    self.post_action(OVERLAY_ACTION_MODE_TOGGLED);
-                                }
+                        } else if let Some(action) = frame.footer_action(x, y, self.effective_dpi()) {
+                            if action == OVERLAY_ACTION_MODE_TOGGLED {
+                                self.mode(OverlayMode::CompactCapsule)?;
                             }
+                            self.post_action(action);
                         }
                     }
                 }
@@ -2064,6 +2007,7 @@ mod tests {
                     source_device_name: None,
                 }],
                 codex_plan_type: None,
+                antigravity_plan_type: None,
                 antigravity: vec![],
                 today_tokens: Some(0),
                 today_coverage: Coverage::Complete,
@@ -2107,13 +2051,37 @@ mod tests {
         let (frame, delay) = model.frame(100);
         assert!(frame.hide_five_hour);
         assert_eq!(frame.bars[0], Quota::Missing);
-        assert_eq!(frame.size_dip(), (332, 204));
+        assert_eq!(frame.size_dip(), (332, frame.footer_top_dip() + 32));
         assert_eq!(delay, Some(HOUR_MS as u32));
         assert!(frame.bars[1].caption(Language::ZhCn).starts_with("92% · 6天11时后"));
         assert!(frame.bars[1].caption(Language::EnUs).starts_with("92% · 6d 11h"));
         assert!(is_pro_plan(Some("pro")));
         assert!(is_pro_plan(Some("prolite")));
         assert!(!is_pro_plan(Some("plus")));
+    }
+    #[test]
+    fn context_and_usage_rows_move_footer_hit_area() {
+        let mut frame = model().frame(100).0;
+        let top = frame.footer_top_dip();
+        frame.context = Some((30, 100, 10, 20, true));
+        frame.ag_rows.push(("Gemini".into(), frame.bars[0].clone(), None));
+        assert_eq!(frame.footer_top_dip(), top + 62 + 38 - 24);
+        let y = OverlayGeometry::dip_to_px(frame.footer_top_dip(), 144);
+        assert_eq!(frame.footer_action(20, y - 1, 144), None);
+        assert_eq!(frame.footer_action(248, y, 144), Some(OVERLAY_ACTION_OPEN_DETAIL));
+        assert_eq!(frame.footer_action(249, y, 144), Some(OVERLAY_ACTION_MODE_TOGGLED));
+        assert_eq!(frame.size_dip(), (332, frame.footer_top_dip() + 32));
+    }
+    #[test]
+    fn small_rings_fall_back_to_live_antigravity_quota() {
+        let mut model = model();
+        let snapshot = model.snapshot.as_mut().unwrap();
+        snapshot.antigravity = std::mem::take(&mut snapshot.codex);
+        model.mode = OverlayMode::CompactCapsule;
+        for placement in [DisplayPlacement::Floating, DisplayPlacement::Taskbar] {
+            model.placement = placement;
+            assert_eq!(model.frame(100).0.bars[0].percent(), "75%");
+        }
     }
     #[test]
     fn invisible_fields_and_formatting() {

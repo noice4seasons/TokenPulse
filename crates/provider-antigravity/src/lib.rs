@@ -5,6 +5,9 @@ pub mod checkpoint;
 pub mod models;
 pub mod paths;
 pub mod scanner;
+pub mod statusline;
+pub use scanner::latest_context;
+pub use statusline::AntigravityContextSnapshot;
 
 pub use checkpoint::{
     verify_full_prefix, verify_o1, DualTrackCheckpoint, FileIdentity, Verification, VerifyOutcome,
@@ -70,6 +73,32 @@ mod tests {
         }
     }
     use VerificationMode::{Full, Tail};
+
+    #[test]
+    fn latest_context_uses_newest_file_and_last_completed_request() {
+        let fixture = Fixture::new(ROW.as_bytes());
+        let path = fixture.roots.brain_dir.join("new/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let claude = ROW.replace("gemini-4-neon-high", "claude-opus-5-5-high");
+        let pending = ROW.replace("DONE", "PENDING");
+        fs::write(&path, format!("{ROW}\n{claude}\n{pending}\n{}", "x".repeat(20000))).unwrap();
+        OpenOptions::new().write(true).open(&fixture.path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        let c = latest_context(&fixture.roots).unwrap().unwrap();
+        assert!(c.estimated);
+        assert_eq!(c.capacity_tokens, 200_000);
+        assert_eq!((c.cached_tokens, c.active_tokens, c.used_tokens), (16087, 8553, 24640));
+        assert_eq!(c.model_label.as_deref(), Some("Claude Opus 5.5 (High)"));
+        for (raw, expected) in [
+            ("gemini-3.8-flash", 512_000),
+            ("gemini-4-neon-high", 1_000_000),
+            ("other", 512_000),
+        ] {
+            fs::write(&path, ROW.replace("gemini-4-neon-high", raw)).unwrap();
+            assert_eq!(latest_context(&fixture.roots).unwrap().unwrap().capacity_tokens, expected);
+        }
+        fs::write(&path, pending).unwrap();
+        assert!(latest_context(&fixture.roots).unwrap().is_none());
+    }
 
     #[test]
     fn disjoint_counts_pricing_and_identity() {
