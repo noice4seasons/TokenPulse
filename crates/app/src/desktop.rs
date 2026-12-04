@@ -864,17 +864,14 @@ fn scan_loop(
             }
             Ok(Work::Reprice) => {
                 if let Some(cat) = tokenpulse_core_domain::pricing::active_catalog() {
-                    let applied = store.applied_pricing_hash().ok().flatten();
-                    if applied.as_deref() != Some(cat.content_hash.as_str()) {
-                        if let Ok(updated) = store.reprice_entries(Some(cat)) {
-                            if updated > 0 {
-                                force_sync = true;
-                                started = true;
-                                queue.reconcile_all(Instant::now());
-                            }
-                            if let Some((token, flag)) = gate.begin() {
-                                let _ = reads.send(Read::Snapshot(token, flag));
-                            }
+                    if let Ok(Some(updated)) = store.reprice_entries_if_needed(cat) {
+                        if updated > 0 {
+                            force_sync = true;
+                            started = true;
+                            queue.reconcile_all(Instant::now());
+                        }
+                        if let Some((token, flag)) = gate.begin() {
+                            let _ = reads.send(Read::Snapshot(token, flag));
                         }
                     }
                 }

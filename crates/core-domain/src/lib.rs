@@ -375,6 +375,132 @@ mod tests {
     }
 
     #[test]
+    fn hydrogen_variants_use_the_same_rates_with_and_without_a_catalog() {
+        let catalog = PricingCatalog {
+            rules: vec![DynamicPriceRule {
+                rule_id: "openrouter:google/gemini-4-hydrogen:a083ae64".into(),
+                catalog_id: "google/gemini-4-hydrogen".into(),
+                model: "gemini-4-hydrogen".into(),
+                rates: PriceRatesPico {
+                    input: 1_500_000,
+                    output: 7_500_000,
+                    cache_write: Some(83_333),
+                    cache_read: Some(75_000),
+                },
+                overrides: vec![],
+            }],
+            ..PricingCatalog::default()
+        };
+        let mut tokens = vector(500_000, 300_000, 200_000, 20_000);
+        tokens.reasoning_output_tokens = 8_000;
+        for suffix in [
+            "",
+            "-tiered",
+            "-tiered-low",
+            "-tiered-medium",
+            "-tiered-high",
+            "-tiered-xhigh",
+            "-tiered-minimal",
+            "-thinking",
+            "-thinking-tiered",
+            "-low-thinking-tiered",
+            "-20261204-thinking-high-tiered",
+            "-tiered-2026-12-04-minimal",
+            "-thinking-high-2026-12-04",
+            "-medium-tiered-20261204",
+        ] {
+            let raw = format!(" GOOGLE/GEMINI-4-HYDROGEN{suffix} ");
+            for (source, rule_id) in [
+                (None, "gemini-4-hydrogen-v1"),
+                (Some(&catalog), catalog.rules[0].rule_id.as_str()),
+            ] {
+                let estimate =
+                    estimate_usage_cost_with_catalog(&raw, 0, &tokens, false, source).unwrap();
+                assert_eq!(estimate.cost_micro_usd, 939_167, "{raw}");
+                assert_eq!(estimate.cache_savings_micro_usd, 427_500, "{raw}");
+                assert_eq!(
+                    estimate.precision,
+                    PricingPrecision::Exact {
+                        rule_id: rule_id.into()
+                    }
+                );
+            }
+        }
+        for source in [None, Some(&catalog)] {
+            let cost = estimate_usage_cost_with_catalog(
+                "gemini-4-hydrogen-tiered-high",
+                0,
+                &vector(0, 0, 1_000_000, 0),
+                false,
+                source,
+            )
+            .unwrap();
+            assert_eq!(cost.cost_micro_usd, 83_333);
+            for raw in [
+                "gemini-4-hydrogen-preview-high",
+                "other/gemini-4-hydrogen-low",
+            ] {
+                assert_eq!(
+                    estimate_usage_cost_with_catalog(raw, 0, &tokens, true, source),
+                    Err(unpriced(UnpricedReason::UnknownModel))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_prefers_the_most_specific_snapshot_and_variant() {
+        let variants = [
+            "gemini-4-hydrogen",
+            "gemini-4-hydrogen-tiered",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-tiered-high-2026-12-04",
+        ];
+        let catalog = PricingCatalog {
+            rules: variants
+                .iter()
+                .enumerate()
+                .map(|(i, &model)| DynamicPriceRule {
+                    rule_id: model.into(),
+                    catalog_id: format!("google/{model}"),
+                    model: model.into(),
+                    rates: PriceRatesPico {
+                        input: (i as u64 + 1) * 1_000_000,
+                        output: 0,
+                        cache_read: None,
+                        cache_write: None,
+                    },
+                    overrides: vec![],
+                })
+                .collect(),
+            ..PricingCatalog::default()
+        };
+        for (raw, expected) in [
+            (variants[3], 3),
+            ("gemini-4-hydrogen-tiered-high-2026-12-04-thinking", 3),
+            ("google/gemini-4-hydrogen-tiered-high-20261205", 2),
+            ("gemini-4-hydrogen-tiered-xhigh", 1),
+            ("gemini-4-hydrogen-high", 0),
+        ] {
+            assert_eq!(catalog.resolve(raw).unwrap().model, variants[expected]);
+            let cost =
+                estimate_usage_cost_with_catalog(raw, 0, &vector(1, 0, 0, 0), true, Some(&catalog))
+                    .unwrap();
+            assert_eq!(cost.cost_micro_usd, expected as i64 + 1);
+        }
+        for (raw, expected) in [
+            (
+                "openai/gpt-5.1-codex-max-thinking-20261204-xhigh",
+                "gpt-5.1-codex",
+            ),
+            ("gpt-5.1-codex-mini-minimal-tiered", "gpt-5.1-codex-mini"),
+            ("gpt-5.6-tiered-low", "gpt-5.6-sol"),
+        ] {
+            assert_eq!(resolve_rule(raw, 0).unwrap().model, expected);
+        }
+    }
+
+    #[test]
     fn dynamic_catalog_parses_decimals_matches_models_and_tiers() {
         assert_eq!(parse_usd_per_token_pico("0"), Some(0));
         assert_eq!(parse_usd_per_token_pico("0.000003"), Some(3_000_000));
@@ -462,6 +588,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opus.cost_micro_usd, 5_000);
+
+        let mut with_effort = catalog.clone();
+        with_effort.rules.push(DynamicPriceRule {
+            model: "claude-opus-5.5-high".into(),
+            catalog_id: "anthropic/claude-opus-5.5-high".into(),
+            rule_id: "opus-high".into(),
+            ..catalog.resolve("claude-opus-5.5").unwrap().clone()
+        });
+        assert_eq!(
+            with_effort.resolve("anthropic/claude-opus-5-5-high-thinking").unwrap().rule_id,
+            "opus-high"
+        );
 
         // Tier boundary check (below vs at threshold + missing evidence)
         let below = vector(271_999, 0, 0, 100);

@@ -451,6 +451,99 @@ mod tests {
     }
 
     #[test]
+    fn legacy_catalog_hash_reprices_hydrogen_detail_and_all_three_buckets_once() {
+        use tokenpulse_core_domain::pricing::{DynamicPriceRule, PriceRatesPico, PricingCatalog};
+
+        let s = StoreHandle::open_in_memory().unwrap();
+        let mut retained = entry("legacy", DAY_MS);
+        retained.cost_micro_usd = None;
+        retained.cache_savings_micro_usd = None;
+        retained.price_rule_id = None;
+        retained.pricing_precision = PricingPrecision::Unpriced {
+            reason: UnpricedReason::UnknownModel,
+        };
+        retained.provider = ProviderId::Antigravity;
+        retained.raw_model = "gemini-4-hydrogen-tiered-high".into();
+        retained.display_model = retained.raw_model.clone();
+        retained.tokens = TokenVector {
+            input_tokens: 1_200,
+            non_cached_input_tokens: 1_000,
+            cache_read_tokens: 200,
+            cache_creation_tokens: 1_000,
+            output_tokens: 100,
+            reasoning_output_tokens: 20,
+        };
+        let mut b = batch(&s, "antigravity-source", vec![retained]);
+        b.source.provider = ProviderId::Antigravity;
+        committed(&s, b);
+        let rule_id = "openrouter:google/gemini-4-hydrogen:a083ae64";
+        let mut catalog = PricingCatalog {
+            content_hash: "same-cache".into(),
+            rules: vec![DynamicPriceRule {
+                rule_id: rule_id.into(),
+                catalog_id: "google/gemini-4-hydrogen".into(),
+                model: "gemini-4-hydrogen".into(),
+                rates: PriceRatesPico {
+                    input: 1_500_000,
+                    output: 7_500_000,
+                    cache_write: Some(83_333),
+                    cache_read: Some(75_000),
+                },
+                overrides: vec![],
+            }],
+            ..PricingCatalog::default()
+        };
+        s.queued(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO schema_meta VALUES('pricing_catalog_hash','same-cache')",
+                [],
+            )?;
+            let unpriced: i64 = db.query_row(
+                "SELECT COUNT(*) FROM usage_entry WHERE price_rule_id IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(unpriced, 1);
+            Ok(())
+        })
+        .unwrap();
+
+        let apply = |catalog: &PricingCatalog| {
+            s.reprice_entries_if_needed(Arc::new(catalog.clone()))
+                .unwrap()
+        };
+        assert_eq!(apply(&catalog), Some(1));
+        assert_eq!(
+            s.applied_pricing_hash().unwrap(),
+            Some(catalog.repricing_key())
+        );
+        s.read(move |db| {
+            let detail: (String, i64, i64) = db.query_row(
+                "SELECT price_rule_id,cost_micro_usd,cache_savings_micro_usd FROM usage_entry",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(detail, (rule_id.to_owned(), 2_348, 285));
+            let mut stmt = db.prepare(
+                "SELECT bucket_kind FROM usage_bucket WHERE request_count=1 AND priced_request_count=1
+                 AND unpriced_request_count=0 AND cost_micro_usd=2348 AND cache_savings_micro_usd=285
+                 ORDER BY bucket_kind",
+            )?;
+            let kinds = stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(kinds, ["day", "hour", "month"]);
+            Ok(())
+        }).unwrap();
+        catalog.fetched_at_ms += 1;
+        assert_eq!(apply(&catalog), None);
+        catalog.content_hash = "new-cache".into();
+        assert_eq!(apply(&catalog), Some(0));
+        assert_eq!(apply(&catalog), None);
+        assert_eq!(s.reprice_entries(None).unwrap(), 1);
+        assert_eq!(s.applied_pricing_hash().unwrap(), None);
+        assert_eq!(apply(&catalog), Some(1));
+    }
+
+    #[test]
     fn reprice_entries_preserves_compacted_buckets_and_is_idempotent() {
         use std::sync::Arc;
         use tokenpulse_core_domain::pricing::{DynamicPriceRule, PriceRatesPico, PricingCatalog};
@@ -511,7 +604,7 @@ mod tests {
         });
 
         assert_eq!(s.reprice_entries(Some(catalog.clone())).unwrap(), 1);
-        assert_eq!(s.applied_pricing_hash().unwrap().as_deref(), Some("hash-v1"));
+        assert_eq!(s.applied_pricing_hash().unwrap(), Some(catalog.repricing_key()));
         let after = s.query_exact_range(0, 30 * DAY_MS, None).unwrap().aggregate;
         assert_eq!(after.metrics.request_count, 2);
         assert_eq!(after.metrics.total_tokens, 3_500);

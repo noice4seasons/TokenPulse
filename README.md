@@ -2,7 +2,7 @@
 
 > **Ultra-lightweight, offline-first Windows 11 native AI Token & Quota monitor for OpenAI Codex and Google Antigravity.**
 >
-> 面向 Windows 11 x64 的极致轻量、默认离线的 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.6 MB**），现已发布 **`v1.3.0`**。
+> 面向 Windows 11 x64 的极致轻量、默认离线的 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.6 MB**），现已发布 **`v1.3.1`**。
 
 ---
 

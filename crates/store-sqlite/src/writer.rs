@@ -360,18 +360,26 @@ impl StoreHandle {
         })
     }
     pub fn applied_pricing_hash(&self) -> Result<Option<String>> {
-        self.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT value FROM schema_meta WHERE key='pricing_catalog_hash'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?)
+        self.read(|db| applied_pricing_hash(db))
+    }
+    pub fn reprice_entries_if_needed(&self, catalog: Arc<PricingCatalog>) -> Result<Option<usize>> {
+        self.queued(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if applied_pricing_hash(&tx)?.as_deref() == Some(catalog.repricing_key().as_str()) {
+                return Ok(None);
+            }
+            let updated = reprice_entries_tx(&tx, Some(&catalog))?;
+            tx.commit()?;
+            Ok(Some(updated))
         })
     }
     pub fn reprice_entries(&self, catalog: Option<Arc<PricingCatalog>>) -> Result<usize> {
-        self.queued(move |db| reprice_entries_tx(db, catalog.as_deref()))
+        self.queued(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = reprice_entries_tx(&tx, catalog.as_deref())?;
+            tx.commit()?;
+            Ok(updated)
+        })
     }
 }
 fn load_source(db: &Connection, id: &str) -> Result<Option<SourceState>> {
@@ -794,8 +802,20 @@ fn adjust_source(db: &Connection, source_id: &str, e: &UsageEntry, add: bool) ->
     Ok(())
 }
 
-fn reprice_entries_tx(db: &mut Connection, catalog: Option<&PricingCatalog>) -> Result<usize> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+fn applied_pricing_hash(db: &Connection) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='pricing_catalog_hash'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn reprice_entries_tx(
+    tx: &rusqlite::Transaction<'_>,
+    catalog: Option<&PricingCatalog>,
+) -> Result<usize> {
     let rows: Vec<(String, String, UsageEntry)> = {
         let mut stmt = tx.prepare(
             "SELECT source_id,request_id,identity_key,identity_origin,timestamp_ms,provider,raw_model,display_model,input_tokens,non_cached_input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,reasoning_output_tokens,cost_micro_usd,cache_savings_micro_usd,price_rule_id,pricing_precision_json,single_request_evidence FROM usage_entry",
@@ -845,7 +865,7 @@ fn reprice_entries_tx(db: &mut Connection, catalog: Option<&PricingCatalog>) -> 
         {
             continue;
         }
-        adjust_source(&tx, &source_id, &old, false)?;
+        adjust_source(tx, &source_id, &old, false)?;
         tx.execute(
             "UPDATE usage_entry SET cost_micro_usd=?1, cache_savings_micro_usd=?2, price_rule_id=?3, pricing_precision_json=?4 WHERE source_id=?5 AND request_id=?6",
             params![
@@ -857,15 +877,16 @@ fn reprice_entries_tx(db: &mut Connection, catalog: Option<&PricingCatalog>) -> 
                 request_id,
             ],
         )?;
-        adjust_source(&tx, &source_id, &next, true)?;
+        adjust_source(tx, &source_id, &next, true)?;
         updated += 1;
     }
     if let Some(cat) = catalog {
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta VALUES('pricing_catalog_hash', ?)",
-            [&cat.content_hash],
+            [cat.repricing_key()],
         )?;
+    } else {
+        tx.execute("DELETE FROM schema_meta WHERE key='pricing_catalog_hash'", [])?;
     }
-    tx.commit()?;
     Ok(updated)
 }

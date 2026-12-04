@@ -146,7 +146,7 @@ pub struct PriceRule {
     pub effective_from_ms: i64,
     pub effective_until_ms: Option<i64>,
     pub long_context_tiered: bool,
-    // Thousandths of a micro-dollar per token: input, output, write, read.
+    // Pico-USD per token: input, output, cache write, cache read.
     rates: [u32; 4],
 }
 const fn rule(
@@ -168,39 +168,43 @@ const fn rule(
 }
 #[rustfmt::skip]
 pub static RULES:&[PriceRule]=&[
-    rule("gpt-6-astra-standard-2026-09-03-v1", "gpt-6-astra", ASTRA_START, None, true, [10000, 50000, 12500, 1000]),
-    rule("gpt-5.6-sol-v1", "gpt-5.6-sol", i64::MIN, None, true, [5000, 30000, 6250, 500]),
-    rule("gpt-5.6-terra-launch-v1", "gpt-5.6-terra", i64::MIN, Some(PRICE_CUT), true, [2500, 15000, 3125, 250]),
-    rule("gpt-5.6-terra-2026-07-30-v1", "gpt-5.6-terra", PRICE_CUT, None, true, [2000, 12000, 2500, 200]),
-    rule("gpt-5.6-luna-launch-v1", "gpt-5.6-luna", i64::MIN, Some(PRICE_CUT), true, [1000, 6000, 1250, 100]),
-    rule("gpt-5.6-luna-2026-07-30-v1", "gpt-5.6-luna", PRICE_CUT, None, true, [200, 1200, 250, 20]),
-    rule("gpt-5.4-mini-v1", "gpt-5.4-mini", i64::MIN, None, false, [750, 4500, 750, 75]),
-    rule("gpt-5.4-nano-v1", "gpt-5.4-nano", i64::MIN, None, false, [200, 1250, 200, 20]),
-    rule("gpt-5.4-v1", "gpt-5.4", i64::MIN, None, false, [2500, 15000, 2500, 250]),
-    rule("gpt-5.3-codex-v1", "gpt-5.3-codex", i64::MIN, None, false, [1750, 14000, 1750, 175]),
-    rule("gpt-5.2-codex-v1", "gpt-5.2-codex", i64::MIN, None, false, [1750, 14000, 1750, 175]),
-    rule("gpt-5.1-codex-mini-v1", "gpt-5.1-codex-mini", i64::MIN, None, false, [250, 2000, 250, 25]),
-    rule("gpt-5.1-codex-v1", "gpt-5.1-codex", i64::MIN, None, false, [1250, 10000, 1250, 125]),
-    rule("gpt-5-codex-v1", "gpt-5-codex", i64::MIN, None, false, [1250, 10000, 1250, 125]),
-    rule("codex-mini-latest-v1", "codex-mini-latest", i64::MIN, None, false, [1500, 6000, 1500, 375]),
-    rule("gpt-4o-v1", "gpt-4o", i64::MIN, None, false, [2500, 10000, 0, 1250]),
-    rule("gpt-4-v1", "gpt-4", i64::MIN, None, false, [2000, 8000, 0, 500]),
-    rule("claude-fable-5-v1", "claude-fable-5", i64::MIN, None, false, [10000, 50000, 12500, 1000]),
-    rule("claude-opus-5-v1", "claude-opus-5", i64::MIN, None, false, [5000, 25000, 6250, 500]),
-    rule("claude-opus-4-v1", "claude-opus-4", i64::MIN, None, false, [15000, 75000, 18750, 1500]),
-    rule("claude-sonnet-4-v1", "claude-sonnet-4", i64::MIN, None, false, [3000, 15000, 3750, 300]),
-    rule("claude-haiku-4-v1", "claude-haiku-4", i64::MIN, None, false, [1000, 5000, 1250, 100]),
-    rule("claude-haiku-v1", "claude-haiku", i64::MIN, None, false, [800, 4000, 1000, 80]),
-    rule("claude-sonnet-5-promo-v1", "claude-sonnet-5", i64::MIN, Some(SONNET_START), false, [2000, 10000, 2500, 200]),
-    rule("claude-sonnet-5-standard-v1", "claude-sonnet-5", SONNET_START, None, false, [3000, 15000, 3750, 300]),
+    rule("gpt-6-astra-standard-2026-09-03-v1", "gpt-6-astra", ASTRA_START, None, true, [10_000_000, 50_000_000, 12_500_000, 1_000_000]),
+    rule("gpt-5.6-sol-v1", "gpt-5.6-sol", i64::MIN, None, true, [5_000_000, 30_000_000, 6_250_000, 500_000]),
+    rule("gpt-5.6-terra-launch-v1", "gpt-5.6-terra", i64::MIN, Some(PRICE_CUT), true, [2_500_000, 15_000_000, 3_125_000, 250_000]),
+    rule("gpt-5.6-terra-2026-07-30-v1", "gpt-5.6-terra", PRICE_CUT, None, true, [2_000_000, 12_000_000, 2_500_000, 200_000]),
+    rule("gpt-5.6-luna-launch-v1", "gpt-5.6-luna", i64::MIN, Some(PRICE_CUT), true, [1_000_000, 6_000_000, 1_250_000, 100_000]),
+    rule("gpt-5.6-luna-2026-07-30-v1", "gpt-5.6-luna", PRICE_CUT, None, true, [200_000, 1_200_000, 250_000, 20_000]),
+    rule("gpt-5.4-mini-v1", "gpt-5.4-mini", i64::MIN, None, false, [750_000, 4_500_000, 750_000, 75_000]),
+    rule("gpt-5.4-nano-v1", "gpt-5.4-nano", i64::MIN, None, false, [200_000, 1_250_000, 200_000, 20_000]),
+    rule("gpt-5.4-v1", "gpt-5.4", i64::MIN, None, false, [2_500_000, 15_000_000, 2_500_000, 250_000]),
+    rule("gpt-5.3-codex-v1", "gpt-5.3-codex", i64::MIN, None, false, [1_750_000, 14_000_000, 1_750_000, 175_000]),
+    rule("gpt-5.2-codex-v1", "gpt-5.2-codex", i64::MIN, None, false, [1_750_000, 14_000_000, 1_750_000, 175_000]),
+    rule("gpt-5.1-codex-mini-v1", "gpt-5.1-codex-mini", i64::MIN, None, false, [250_000, 2_000_000, 250_000, 25_000]),
+    rule("gpt-5.1-codex-v1", "gpt-5.1-codex", i64::MIN, None, false, [1_250_000, 10_000_000, 1_250_000, 125_000]),
+    rule("gpt-5-codex-v1", "gpt-5-codex", i64::MIN, None, false, [1_250_000, 10_000_000, 1_250_000, 125_000]),
+    rule("codex-mini-latest-v1", "codex-mini-latest", i64::MIN, None, false, [1_500_000, 6_000_000, 1_500_000, 375_000]),
+    rule("gpt-4o-v1", "gpt-4o", i64::MIN, None, false, [2_500_000, 10_000_000, 0, 1_250_000]),
+    rule("gpt-4-v1", "gpt-4", i64::MIN, None, false, [2_000_000, 8_000_000, 0, 500_000]),
+    rule("claude-fable-5-v1", "claude-fable-5", i64::MIN, None, false, [10_000_000, 50_000_000, 12_500_000, 1_000_000]),
+    rule("claude-opus-5-v1", "claude-opus-5", i64::MIN, None, false, [5_000_000, 25_000_000, 6_250_000, 500_000]),
+    rule("claude-opus-4-v1", "claude-opus-4", i64::MIN, None, false, [15_000_000, 75_000_000, 18_750_000, 1_500_000]),
+    rule("claude-sonnet-4-v1", "claude-sonnet-4", i64::MIN, None, false, [3_000_000, 15_000_000, 3_750_000, 300_000]),
+    rule("claude-haiku-4-v1", "claude-haiku-4", i64::MIN, None, false, [1_000_000, 5_000_000, 1_250_000, 100_000]),
+    rule("claude-haiku-v1", "claude-haiku", i64::MIN, None, false, [800_000, 4_000_000, 1_000_000, 80_000]),
+    rule("claude-sonnet-5-promo-v1", "claude-sonnet-5", i64::MIN, Some(SONNET_START), false, [2_000_000, 10_000_000, 2_500_000, 200_000]),
+    rule("claude-sonnet-5-standard-v1", "claude-sonnet-5", SONNET_START, None, false, [3_000_000, 15_000_000, 3_750_000, 300_000]),
+    rule("gemini-4-hydrogen-v1", "gemini-4-hydrogen", i64::MIN, None, false, [1_500_000, 7_500_000, 83_333, 75_000]),
 ];
 
-/// Accept exact names and explicitly recognized dated snapshots.
-fn base_name(model: &str) -> &str {
-    if let Some((base, suffix)) = model.rsplit_once('-') {
-        if suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_digit()) {
-            return base;
-        }
+/// Remove one recognized suffix so a more specific rule can win at each step.
+fn strip_model_suffix(model: &str) -> Option<&str> {
+    let (base, suffix) = model.rsplit_once('-')?;
+    if matches!(
+        suffix,
+        "tiered" | "thinking" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    ) || (suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Some(base);
     }
     let bytes = model.as_bytes();
     if let Some(n) = bytes.len().checked_sub(11) {
@@ -211,15 +215,45 @@ fn base_name(model: &str) -> &str {
                 c.is_ascii_digit()
             }
         }) {
-            return &model[..n];
+            return Some(&model[..n]);
         }
     }
-    model
+    None
 }
-pub fn resolve_rule(raw: &str, timestamp_ms: i64) -> Option<&'static PriceRule> {
+
+fn match_model<T>(raw: &str, mut lookup: impl FnMut(Option<&str>, &str) -> Option<T>) -> Option<T> {
     let lower = raw.trim().to_ascii_lowercase();
-    let model = match base_name(&lower) {
-        "gpt-5.6" => "gpt-5.6-sol",
+    let (vendor, mut model) = match lower.split_once('/') {
+        Some((vendor, model)) => (Some(vendor), model),
+        None => (None, lower.as_str()),
+    };
+    let dotted = hyphen_to_dot_minor(model);
+    while !model.is_empty() {
+        if let Some(found) = lookup(vendor, model) {
+            return Some(found);
+        }
+        if let Some(dotted) = &dotted {
+            // Replacing a hyphen with a dot preserves every suffix boundary.
+            if let Some(found) = lookup(vendor, &dotted[..model.len()]) {
+                return Some(found);
+            }
+        }
+        if model == "gpt-5.6" {
+            if let Some(found) = lookup(vendor, "gpt-5.6-sol") {
+                return Some(found);
+            }
+        }
+        model = strip_model_suffix(model)?;
+    }
+    None
+}
+
+fn static_rule(vendor: Option<&str>, model: &str, timestamp_ms: i64) -> Option<&'static PriceRule> {
+    if vendor.is_some() && vendor != preferred_vendor(model) {
+        return None;
+    }
+    // These historical built-in mappings do not identify a remote catalog entry.
+    let model = match model {
         "gpt-5.1-codex-max" => "gpt-5.1-codex",
         "claude-opus-4-5" | "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8" => {
             "claude-opus-5"
@@ -233,6 +267,13 @@ pub fn resolve_rule(raw: &str, timestamp_ms: i64) -> Option<&'static PriceRule> 
             && r.effective_until_ms.map_or(true, |end| timestamp_ms < end)
     })
 }
+
+pub fn resolve_rule(raw: &str, timestamp_ms: i64) -> Option<&'static PriceRule> {
+    match_model(raw, |vendor, model| {
+        static_rule(vendor, model, timestamp_ms)
+    })
+}
+
 fn unpriced(reason: UnpricedReason) -> PricingPrecision {
     PricingPrecision::Unpriced { reason }
 }
@@ -247,45 +288,40 @@ fn validate_tokens(t: &TokenVector) -> Result<(), PricingPrecision> {
     Ok(())
 }
 
-fn strip_effort_suffix(model: &str) -> &str {
-    for suffix in ["-xhigh", "-high", "-medium", "-low", "-minimal"] {
-        if let Some(stripped) = model.strip_suffix(suffix) {
-            if !stripped.is_empty() {
-                return stripped;
-            }
-        }
-    }
-    model
-}
-
 fn hyphen_to_dot_minor(model: &str) -> Option<String> {
-    let (prefix, minor) = model.rsplit_once('-')?;
+    let mut version = model;
+    while let Some(base) = strip_model_suffix(version) {
+        version = base;
+    }
+    let suffix = &model[version.len()..];
+    let (prefix, minor) = version.rsplit_once('-')?;
     let (head, major) = prefix.rsplit_once('-')?;
     if !head.is_empty()
         && !major.is_empty()
         && major.len() <= 2
+        && !minor.is_empty()
         && minor.len() <= 2
         && major.bytes().all(|b| b.is_ascii_digit())
         && minor.bytes().all(|b| b.is_ascii_digit())
     {
-        Some(format!("{head}-{major}.{minor}"))
+        Some(format!("{head}-{major}.{minor}{suffix}"))
     } else {
         None
     }
 }
 
-fn preferred_vendor_prefix(bare: &str) -> Option<&'static str> {
+fn preferred_vendor(bare: &str) -> Option<&'static str> {
     if bare.starts_with("gpt-")
         || bare.starts_with("codex-")
         || bare.starts_with("o1")
         || bare.starts_with("o3")
         || bare.starts_with("o4")
     {
-        Some("openai/")
+        Some("openai")
     } else if bare.starts_with("gemini-") {
-        Some("google/")
+        Some("google")
     } else if bare.starts_with("claude-") {
-        Some("anthropic/")
+        Some("anthropic")
     } else {
         None
     }
@@ -293,8 +329,8 @@ fn preferred_vendor_prefix(bare: &str) -> Option<&'static str> {
 
 impl PricingCatalog {
     fn find_unique_bare(&self, bare: &str) -> Option<&DynamicPriceRule> {
-        if let Some(prefix) = preferred_vendor_prefix(bare) {
-            let expected = format!("{prefix}{bare}");
+        if let Some(vendor) = preferred_vendor(bare) {
+            let expected = format!("{vendor}/{bare}");
             if let Some(found) = self.rules.iter().find(|r| r.catalog_id == expected) {
                 return Some(found);
             }
@@ -308,40 +344,25 @@ impl PricingCatalog {
         }
     }
 
+    fn lookup(&self, vendor: Option<&str>, model: &str) -> Option<&DynamicPriceRule> {
+        if let Some(vendor) = vendor {
+            let id = format!("{vendor}/{model}");
+            return self.rules.iter().find(|r| r.catalog_id == id);
+        }
+        self.rules
+            .iter()
+            .find(|r| r.catalog_id == model)
+            .or_else(|| self.find_unique_bare(model))
+    }
+
     pub fn resolve(&self, raw: &str) -> Option<&DynamicPriceRule> {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            return None;
-        }
-        if let Some(exact) = self.rules.iter().find(|r| r.catalog_id == lower) {
-            return Some(exact);
-        }
-        if let Some(bare) = self.find_unique_bare(&lower) {
-            return Some(bare);
-        }
-        let dated = base_name(&lower);
-        if dated != lower {
-            if let Some(found) = self.find_unique_bare(dated) {
-                return Some(found);
-            }
-        }
-        let effort = strip_effort_suffix(dated);
-        if effort != dated {
-            if let Some(found) = self.find_unique_bare(effort) {
-                return Some(found);
-            }
-            if let Some(dotted) = hyphen_to_dot_minor(effort) {
-                if let Some(found) = self.find_unique_bare(&dotted) {
-                    return Some(found);
-                }
-            }
-        }
-        if let Some(dotted) = hyphen_to_dot_minor(dated) {
-            if let Some(found) = self.find_unique_bare(&dotted) {
-                return Some(found);
-            }
-        }
-        None
+        match_model(raw, |vendor, model| self.lookup(vendor, model))
+    }
+
+    /// Bump the version when local matching or built-in pricing changes.
+    pub fn repricing_key(&self) -> String {
+        const PRICING_VERSION: u32 = 2;
+        format!("v{PRICING_VERSION}:{}", self.content_hash)
     }
 }
 
@@ -367,7 +388,7 @@ fn estimate_static_rule(
         + read * u128::from(t.cache_read_tokens);
     let cost = prompt * input_factor + output * u128::from(t.output_tokens) * output_factor;
     let savings = input.saturating_sub(read) * u128::from(t.cache_read_tokens) * input_factor;
-    let round = |n: u128| i64::try_from((n + 1000) / 2000).map_err(|_| invalid());
+    let round = |n: u128| i64::try_from((n + 1_000_000) / 2_000_000).map_err(|_| invalid());
     Ok(UsageCostEstimate {
         cost_micro_usd: round(cost)?,
         cache_savings_micro_usd: round(savings)?,
@@ -459,14 +480,22 @@ pub fn estimate_usage_cost_with_catalog(
     single_request_evidence: bool,
     catalog: Option<&PricingCatalog>,
 ) -> Result<UsageCostEstimate, PricingPrecision> {
-    let static_rule = resolve_rule(model, timestamp_ms);
-    if let Some(rule) = static_rule.filter(|r| r.effective_until_ms.is_some()) {
-        return estimate_static_rule(rule, t, single_request_evidence);
+    let mut fallback = None;
+    let estimate = match_model(model, |vendor, candidate| {
+        if let Some(rule) = static_rule(vendor, candidate, timestamp_ms) {
+            if catalog.is_none() || rule.effective_until_ms.is_some() {
+                return Some(estimate_static_rule(rule, t, single_request_evidence));
+            }
+            fallback.get_or_insert(rule);
+        }
+        catalog?
+            .lookup(vendor, candidate)
+            .map(|rule| estimate_dynamic_rule(rule, t, single_request_evidence))
+    });
+    if let Some(estimate) = estimate {
+        return estimate;
     }
-    if let Some(rule) = catalog.and_then(|c| c.resolve(model)) {
-        return estimate_dynamic_rule(rule, t, single_request_evidence);
-    }
-    let rule = static_rule.ok_or_else(|| unpriced(UnpricedReason::UnknownModel))?;
+    let rule = fallback.ok_or_else(|| unpriced(UnpricedReason::UnknownModel))?;
     estimate_static_rule(rule, t, single_request_evidence)
 }
 
