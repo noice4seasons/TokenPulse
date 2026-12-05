@@ -842,7 +842,7 @@ fn scan_loop(
             let mut shared = sync_shared.lock().unwrap();
             let changed = match change {
                 Change::Clear => { shared.desktop_key = None; shared.desktop_readable=false; true }
-                Change::Failed => std::mem::take(&mut shared.desktop_readable),
+                Change::CachedOnly | Change::Failed => std::mem::take(&mut shared.desktop_readable),
                 Change::Unavailable => {
                     quota_result = Some((QuotaStatus::Unavailable, false));
                     std::mem::take(&mut shared.desktop_readable)

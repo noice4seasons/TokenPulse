@@ -446,6 +446,7 @@ unsafe fn open_quota(
 
 pub enum Change {
     None,
+    CachedOnly,
     Clear,
     Failed,
     Unavailable,
@@ -511,12 +512,24 @@ impl Monitor {
             self.handled.push_back((id.clone(), t));
         }
     }
-    pub fn clear(&mut self) -> Change {
+    fn detach_window(&mut self) {
         self.owner = None;
         self.startup = false;
         self.pending.clear();
         self.attempts = 0;
         self.retry = None;
+    }
+    fn window_closed(&mut self) -> Change {
+        self.detach_window();
+        // Keep the last observation until a new window/scope is seen or collection stops.
+        if self.observed {
+            Change::CachedOnly
+        } else {
+            Change::None
+        }
+    }
+    pub fn clear(&mut self) -> Change {
+        self.detach_window();
         if std::mem::take(&mut self.observed) {
             Change::Clear
         } else {
@@ -525,6 +538,16 @@ impl Monitor {
     }
     pub fn tick(&mut self, at: i64) -> Change {
         unsafe { self.sample(at) }
+    }
+    unsafe fn unverified_window(&mut self, h: HWND) -> Change {
+        // The owner may disappear while UI Automation is reading its document.
+        if self.owner.as_ref().is_some_and(|(old, id, ..)| {
+            *old == h && (!IsWindow(h).as_bool() || pid(h) != *id)
+        }) {
+            self.window_closed()
+        } else {
+            self.clear()
+        }
     }
     fn unavailable(&mut self, chat: Option<&String>, ready: Option<i64>) -> Change {
         self.attempts += 1;
@@ -543,7 +566,7 @@ impl Monitor {
             fg
         } else if let Some((h, id, ..)) = &self.owner {
             if !IsWindow(*h).as_bool() || pid(*h) != *id {
-                return self.clear();
+                return self.window_closed();
             }
             *h
         } else {
@@ -578,7 +601,7 @@ impl Monitor {
                 .ok()
                 .and_then(|root| document(&a, &root))
         }) else {
-            return self.clear();
+            return self.unverified_window(h);
         };
         let same = self.owner.as_ref().is_some_and(|(old, id, d, r)| {
             *old == h
@@ -633,7 +656,7 @@ impl Monitor {
                         r == route && a.CompareElements(&d, &doc).is_ok_and(|b| b.as_bool())
                     })
                 {
-                    return self.clear();
+                    return self.unverified_window(h);
                 }
                 self.startup = false;
                 self.observed = true;
@@ -743,6 +766,21 @@ mod tests {
         assert!(m.retry.is_none() && m.attempts == 0 && m.observed);
         assert_eq!(m.next_entry(None), Some(Entry::Usage));
         assert_eq!(m.next_entry(Some(3)), Some(Entry::Usage));
+    }
+    #[test]
+    fn closing_window_retains_snapshot_until_scope_changes_or_collection_stops() {
+        let mut m = Monitor::default();
+        assert!(matches!(m.window_closed(), Change::None));
+        m.observed = true;
+        m.reply("old chat".to_owned(), 1);
+        m.request_usage();
+        assert!(matches!(m.window_closed(), Change::CachedOnly));
+        assert!(m.observed);
+        assert!(m.pending.is_empty());
+        assert_eq!(m.next_entry(None), None);
+        // New windows and explicit disable both invalidate the detached observation.
+        assert!(matches!(m.clear(), Change::Clear));
+        assert!(matches!(m.window_closed(), Change::None));
     }
     #[test]
     fn unavailable_is_terminal_only_after_the_last_retry() {
