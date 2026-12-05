@@ -25,13 +25,6 @@ pub enum Language {
     EnUs,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum DisplayPlacement {
-    #[default]
-    Taskbar,
-    DesktopWidget,
-    Floating,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TaskbarPosition {
     Left,
     #[default]
@@ -133,11 +126,8 @@ pub struct AppConfig {
     pub extra: BTreeMap<String, Value>,
     pub theme: Theme,
     pub language: Language,
-    pub display_placement: DisplayPlacement,
     pub taskbar_position: TaskbarPosition,
     pub overlay_opacity_pct: u32,
-    pub always_on_top: bool,
-    pub click_through: bool,
     pub start_on_login: bool,
     pub auto_update: bool,
     pub refresh_pricing_on_startup: bool,
@@ -153,11 +143,8 @@ impl Default for AppConfig {
             extra: BTreeMap::new(),
             theme: Theme::Light,
             language: Language::ZhCn,
-            display_placement: DisplayPlacement::Taskbar,
             taskbar_position: TaskbarPosition::Right,
             overlay_opacity_pct: 90,
-            always_on_top: true,
-            click_through: false,
             start_on_login: false,
             auto_update: false,
             refresh_pricing_on_startup: false,

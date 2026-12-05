@@ -1,4 +1,4 @@
-use crate::{localized, DisplayPlacement, Language, TaskbarPosition};
+use crate::{localized, Language, TaskbarPosition};
 use std::{mem::size_of, ptr::null_mut};
 use tokenpulse_core_domain::{
     models::ProviderId,
@@ -24,10 +24,7 @@ pub enum TrayIconState {
 pub enum TrayCommand {
     OpenDetail,
     ToggleOverlay,
-    SetPlacement(DisplayPlacement),
     SetTaskbarPosition(TaskbarPosition),
-    ToggleOverlayMode,
-    ToggleClickThrough,
     RefreshNow,
     TogglePause,
     ToggleTheme,
@@ -39,9 +36,7 @@ pub enum TrayCommand {
 #[derive(Clone, Copy, Default)]
 pub struct TrayMenuState {
     pub overlay_visible: bool,
-    pub placement: DisplayPlacement,
     pub taskbar_position: TaskbarPosition,
-    pub click_through: bool,
     pub paused: bool,
     pub autostart: bool,
 }
@@ -354,7 +349,6 @@ impl TrayHost {
         }
     }
     pub fn popup(&self, point: POINT, flags: TrayMenuState) -> Result<Option<TrayCommand>> {
-        use DisplayPlacement::*;
         use TrayCommand::*;
         enum Item {
             Sep,
@@ -366,47 +360,22 @@ impl TrayHost {
                 Item::Cmd(OpenDetail, "打开详情面板", "Open detail dashboard", false),
                 Item::Cmd(
                     ToggleOverlay,
-                    "显示状态栏 / 组件",
-                    "Show status widget",
+                    "显示任务栏状态栏",
+                    "Show taskbar widget",
                     flags.overlay_visible,
                 ),
                 Item::Sep,
                 Item::Cmd(
                     SetTaskbarPosition(TaskbarPosition::Left),
-                    "任务栏模式 · 左侧",
-                    "Taskbar dock · Left",
-                    flags.placement == Taskbar && flags.taskbar_position == TaskbarPosition::Left,
+                    "任务栏位置 · 左侧",
+                    "Taskbar position · Left",
+                    flags.taskbar_position == TaskbarPosition::Left,
                 ),
                 Item::Cmd(
                     SetTaskbarPosition(TaskbarPosition::Right),
-                    "任务栏模式 · 右侧",
-                    "Taskbar dock · Right",
-                    flags.placement == Taskbar && flags.taskbar_position == TaskbarPosition::Right,
-                ),
-                Item::Cmd(
-                    SetPlacement(DesktopWidget),
-                    "桌面组件模式（贴底不挡窗口）",
-                    "Desktop widget (pinned to desktop)",
-                    flags.placement == DesktopWidget,
-                ),
-                Item::Cmd(
-                    SetPlacement(Floating),
-                    "悬浮窗模式（自由置顶）",
-                    "Floating overlay (on top)",
-                    flags.placement == Floating,
-                ),
-                Item::Sep,
-                Item::Cmd(
-                    ToggleOverlayMode,
-                    "切换紧凑 / 展开卡片",
-                    "Switch compact / expanded",
-                    false,
-                ),
-                Item::Cmd(
-                    ToggleClickThrough,
-                    "悬浮窗点击穿透",
-                    "Overlay click-through",
-                    flags.click_through,
+                    "任务栏位置 · 右侧",
+                    "Taskbar position · Right",
+                    flags.taskbar_position == TaskbarPosition::Right,
                 ),
                 Item::Sep,
                 Item::Cmd(RefreshNow, "立即刷新", "Refresh now", false),
@@ -524,8 +493,7 @@ mod tests {
                 Error::new(E_FAIL, "Shell_TrayWnd is unavailable on the test desktop")
             })?;
         }
-        let owner =
-            crate::OverlayWindow::create(crate::OverlayMode::CompactCapsule, Some((40, 40)))?;
+        let owner = crate::OverlayWindow::create()?;
         let mut tray = TrayHost::new(owner.hwnd(), 123, TrayIconState::Healthy, Language::EnUs)?;
         for state in [
             TrayIconState::LowQuota,

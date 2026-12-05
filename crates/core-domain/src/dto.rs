@@ -95,11 +95,21 @@ pub struct QuotaBarDto {
     #[serde(default)]
     pub source_device_name: Option<String>,
 }
+fn default_true() -> bool {
+    true
+}
+fn default_coverage() -> Coverage {
+    Coverage::Unknown
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlaySnapshotDto {
     #[serde(with = "version")]
     pub protocol_version: u32,
+    #[serde(default = "default_true")]
+    pub codex_enabled: bool,
+    #[serde(default = "default_true")]
+    pub antigravity_enabled: bool,
     pub codex: Vec<QuotaBarDto>,
     #[serde(default)]
     pub codex_plan_type: Option<String>,
@@ -108,6 +118,16 @@ pub struct OverlaySnapshotDto {
     pub antigravity: Vec<QuotaBarDto>,
     pub today_tokens: Option<u64>,
     pub today_coverage: Coverage,
+    #[serde(default)]
+    pub codex_today_tokens: Option<u64>,
+    #[serde(default = "default_coverage")]
+    pub codex_today_coverage: Coverage,
+    #[serde(default)]
+    pub antigravity_today_tokens: Option<u64>,
+    #[serde(default = "default_coverage")]
+    pub antigravity_today_coverage: Coverage,
+    #[serde(default)]
+    pub today_models: Vec<ModelUsageDto>,
     pub cache_hit_ratio: Option<f64>,
     pub latest_turn_cache_hit_ratio: Option<f64>,
     pub privacy_badge: PrivacyBadge,
@@ -295,5 +315,33 @@ impl UsageQueryResponse {
             end = row.to_ms;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_snapshot_deserializes_legacy_payload_with_defaults() {
+        let json = r#"{
+            "protocol_version": 1,
+            "codex": [],
+            "antigravity": [],
+            "today_tokens": 1234,
+            "today_coverage": "Complete",
+            "cache_hit_ratio": null,
+            "latest_turn_cache_hit_ratio": null,
+            "privacy_badge": "LocalOnly",
+            "updated_at_ms": 1000
+        }"#;
+        let dto: OverlaySnapshotDto = serde_json::from_str(json).expect("legacy json should parse");
+        assert!(dto.codex_enabled);
+        assert!(dto.antigravity_enabled);
+        assert_eq!(dto.codex_today_tokens, None);
+        assert_eq!(dto.codex_today_coverage, Coverage::Unknown);
+        assert_eq!(dto.antigravity_today_tokens, None);
+        assert_eq!(dto.antigravity_today_coverage, Coverage::Unknown);
+        assert!(dto.today_models.is_empty());
     }
 }

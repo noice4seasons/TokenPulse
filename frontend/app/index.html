@@ -22,8 +22,8 @@
       <div class="win-right">
         <div class="ctrl-group" role="group" aria-label="Provider">
           <button class="seg-btn" data-filter="all" data-i18n="filterAll"></button>
-          <button class="seg-btn" data-filter="codex"><i class="provider-dot dot-codex"></i>Codex</button>
           <button class="seg-btn" data-filter="antigravity"><i class="provider-dot dot-ag"></i>Antigravity</button>
+          <button class="seg-btn" data-filter="codex"><i class="provider-dot dot-codex"></i>Codex</button>
         </div>
         <div class="ctrl-group" role="group" aria-label="Range">
           <button class="seg-btn" data-range="today" data-i18n="rangeToday"></button>
@@ -47,29 +47,32 @@
       </section>
       <!-- KPI Row -->
       <section class="kpi-grid">
-        <article class="card">
+        <article class="card kpi-card kpi-hero">
           <div class="card-head">
             <span class="card-label" data-i18n="kpiTotal"></span>
+            <span id="kpi-platform-shares" class="kpi-shares tnum"></span>
           </div>
           <div id="kpi-total-val" class="kpi-value tnum">—</div>
           <div id="kpi-stack-bar" class="stack-bar"></div>
-          <div class="chart-legend"><span class="legend-item"><i class="legend-swatch sw-cache"></i><span data-i18n="seriesCache"></span></span><span class="legend-item"><i class="legend-swatch sw-input"></i><span data-i18n="seriesInput"></span></span><span class="legend-item"><i class="legend-swatch sw-output"></i><span data-i18n="seriesOutput"></span></span><span class="legend-item"><i class="legend-swatch sw-reason"></i><span data-i18n="seriesReason"></span></span></div>
-          <div id="kpi-total-sub" class="kpi-sub tnum">—</div>
+          <div id="kpi-total-sub" class="kpi-foot kpi-breakdown tnum">—</div>
         </article>
 
-        <article class="card">
+        <article class="card kpi-card">
           <div class="card-head">
             <span class="card-label" data-i18n="kpiCache"></span>
             <span class="badge badge-neutral" data-i18n="cumulative"></span>
           </div>
           <div id="kpi-cache-val" class="kpi-value tnum">—</div>
-          <div class="dual-cache-row">
+          <div class="progress-track">
+            <div id="kpi-cache-bar" class="progress-fill cache-fill"></div>
+          </div>
+          <div class="kpi-foot">
             <span class="muted-label" data-i18n="latestTurn"></span>
             <span id="kpi-latest-turn-val" class="mono bold-val">—</span>
           </div>
         </article>
 
-        <article class="card">
+        <article class="card kpi-card">
           <div class="card-head">
             <span class="card-label" data-i18n="kpiCost"></span>
           </div>
@@ -77,30 +80,35 @@
           <div class="progress-track">
             <div id="kpi-priced-bar" class="progress-fill priced-fill"></div>
           </div>
-          <div class="kpi-sub">
+          <div class="kpi-foot">
             <span data-i18n="pricedCoverage"></span>
-            <span id="kpi-priced-ratio" class="mono">—</span>
+            <span id="kpi-priced-ratio" class="mono bold-val">—</span>
           </div>
         </article>
 
-        <article class="card">
+        <article class="card kpi-card">
           <div class="card-head">
             <span class="card-label" data-i18n="kpiReqs"></span>
             <span id="kpi-coverage-badge" class="badge badge-neutral">—</span>
           </div>
           <div id="kpi-reqs-val" class="kpi-value tnum">—</div>
+          <div class="kpi-divider"></div>
+          <div class="kpi-foot">
+            <span class="muted-label" data-i18n="avgPerReq"></span>
+            <span id="kpi-avg-req-val" class="mono bold-val">—</span>
+          </div>
         </article>
       </section>
 
-      <!-- Middle Row: Trend + 5-Tier Heatmap | Quotas & Credits -->
+      <!-- Middle Row: Trend + 5-Tier Heatmap | Platform Quotas -->
       <section class="mid-grid">
-        <article class="card">
+        <article class="card trend-card">
           <div class="card-head trend-head">
             <span class="card-label card-label-strong" data-i18n="trendTitle"></span>
             <div id="trend-legend" class="chart-legend">
               <div class="legend-group">
-                <span class="legend-item" data-legend-provider="codex"><i class="provider-dot dot-codex"></i>Codex</span>
                 <span class="legend-item" data-legend-provider="antigravity"><i class="provider-dot dot-ag"></i>Antigravity</span>
+                <span class="legend-item" data-legend-provider="codex"><i class="provider-dot dot-codex"></i>Codex</span>
               </div>
               <div class="legend-group tier-legend">
                 <span class="legend-item"><i class="legend-swatch sw-cache"></i><span data-i18n="seriesCache"></span></span>
@@ -132,9 +140,9 @@
           </div>
         </article>
 
-        <article class="card">
-          <div class="card-head">
-            <span class="card-label card-label-strong" data-i18n="quotasTitle"></span>
+        <article class="card quota-card">
+          <div class="card-head quota-card-head">
+            <span class="card-label" data-i18n="quotasTitle"></span>
             <span id="updated-at" class="mono muted-xs"></span>
           </div>
           <div id="detail-quota-stack" class="quota-stack"></div>
@@ -233,14 +241,6 @@
           </div>
         </div>
         <div class="setting-row">
-          <span data-i18n="placementLabel"></span>
-          <div class="ctrl-group">
-            <button class="seg-btn" data-cfg-placement="Taskbar" data-i18n="placeTaskbar"></button>
-            <button class="seg-btn" data-cfg-placement="DesktopWidget" data-i18n="placeDesktop"></button>
-            <button class="seg-btn" data-cfg-placement="Floating" data-i18n="placeFloating"></button>
-          </div>
-        </div>
-        <div class="setting-row">
           <span data-i18n="taskbarPosLabel"></span>
           <div class="ctrl-group">
             <button class="seg-btn" data-cfg-taskbar-pos="Left" data-i18n="taskbarLeft"></button>
@@ -255,20 +255,12 @@
           </div>
         </div>
         <label class="setting-toggle">
-          <span data-i18n="cfgCodexEnabled"></span>
-          <input id="cfg-codex-enabled" type="checkbox">
-        </label>
-        <label class="setting-toggle">
           <span data-i18n="cfgAgEnabled"></span>
           <input id="cfg-ag-enabled" type="checkbox">
         </label>
         <label class="setting-toggle">
-          <span data-i18n="cfgAlwaysOnTop"></span>
-          <input id="cfg-topmost" type="checkbox">
-        </label>
-        <label class="setting-toggle">
-          <span data-i18n="cfgClickThrough"></span>
-          <input id="cfg-clickthrough" type="checkbox">
+          <span data-i18n="cfgCodexEnabled"></span>
+          <input id="cfg-codex-enabled" type="checkbox">
         </label>
         <label class="setting-toggle">
           <span data-i18n="cfgStartOnLogin"></span>
@@ -326,7 +318,7 @@
           <input id="cfg-auto-update" type="checkbox">
         </label>
         <div class="setting-row">
-          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.3.0</span>
+          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.5.0</span>
           <div class="update-actions">
             <button id="btn-check-update" class="action-btn action-btn-sm" data-i18n="btnCheckUpdate"></button>
             <button id="btn-open-repo" class="action-btn action-btn-sm" data-i18n="btnOpenRepo"></button>

@@ -8,9 +8,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokenpulse_core_domain::config::{AppConfig, DisplayPlacement};
+use tokenpulse_core_domain::config::AppConfig;
 
-const CURRENT_CONFIG_SCHEMA: u32 = 2;
+const CURRENT_CONFIG_SCHEMA: u32 = 3;
 
 fn generate_device_id() -> String {
     let mut parts = [0u64; 2];
@@ -84,8 +84,6 @@ pub struct PersistedState {
     pub config_write_blocked: bool,
     pub config: AppConfig,
     pub overlay_visible: bool,
-    pub overlay_compact: bool,
-    pub overlay_pos: Option<(i32, i32)>,
     pub taskbar_offset_x: Option<i32>,
     pub config_schema_version: u32,
     pub device_id: String,
@@ -102,8 +100,6 @@ impl Default for PersistedState {
             publish_paused: false,
             config: AppConfig::default(),
             overlay_visible: true,
-            overlay_compact: true,
-            overlay_pos: None,
             taskbar_offset_x: None,
             config_schema_version: CURRENT_CONFIG_SCHEMA,
             device_id: String::new(),
@@ -174,11 +170,13 @@ fn decode_object(mut top: Object, problems: &mut Vec<String>) -> PersistedState 
         problems,
         "",
         overlay_visible,
-        overlay_compact,
-        overlay_pos,
         taskbar_offset_x,
         config_schema_version
     );
+    // Drop retired floating/desktop-widget state keys cleanly on load.
+    for retired in ["overlay_compact", "overlay_pos"] {
+        top.remove(retired);
+    }
     let mut config = read_block(&mut top, "config", problems, "");
     let cfg = &mut state.config;
     read_fields!(
@@ -188,17 +186,19 @@ fn decode_object(mut top: Object, problems: &mut Vec<String>) -> PersistedState 
         "config.",
         theme,
         language,
-        display_placement,
         taskbar_position,
         overlay_opacity_pct,
-        always_on_top,
-        click_through,
         start_on_login,
         auto_update,
         refresh_pricing_on_startup,
         low_quota_threshold_pct,
         cooldown_minutes
     );
+    // Drop retired floating/desktop-widget config keys so they do not linger in `extra`
+    // or trip strict IPC validation when the WebView saves preferences.
+    for retired in ["display_placement", "always_on_top", "click_through"] {
+        config.remove(retired);
+    }
     macro_rules! section {
         ($key:ident, $($field:ident),+) => {{
             let mut block = read_block(&mut config, stringify!($key), problems, "config.");
@@ -279,9 +279,10 @@ pub fn load_state(path: &Path) -> PersistedState {
             state
         }
     };
-    if state.config_schema_version < CURRENT_CONFIG_SCHEMA {
+    if state.config_schema_version < 2 {
         state.config.antigravity.enabled = true;
-        state.config.display_placement = DisplayPlacement::Taskbar;
+    }
+    if state.config_schema_version < CURRENT_CONFIG_SCHEMA {
         state.config_schema_version = CURRENT_CONFIG_SCHEMA;
         dirty = true;
     }
@@ -511,6 +512,38 @@ mod tests {
         assert_eq!(saved["config"]["theme"], "Light");
         assert_eq!(saved["config"]["antigravity"]["poll_interval_secs"], 90);
         assert!(load_state(&dir.config()).recovery_notice.is_none());
+    }
+
+    #[test]
+    fn retired_floating_and_desktop_widget_keys_are_dropped_cleanly() {
+        let dir = Dir::new();
+        let input = json!({
+            "config_schema_version": 2,
+            "overlay_visible": true,
+            "overlay_compact": false,
+            "overlay_pos": [120, 240],
+            "config": {
+                "display_placement": "Floating",
+                "always_on_top": true,
+                "click_through": true,
+                "taskbar_position": "Left",
+                "antigravity": { "enabled": false, "poll_interval_secs": 90 }
+            }
+        });
+        fs::write(dir.config(), serde_json::to_vec(&input).unwrap()).unwrap();
+        let state = load_state(&dir.config());
+        assert!(state.recovery_notice.is_none());
+        assert!(dir.backups().is_empty());
+        assert!(!state.config.antigravity.enabled, "v2 user choice should be preserved");
+        assert!(state.extra.is_empty());
+        assert!(state.config.extra.is_empty());
+        let saved: Value = serde_json::from_slice(&fs::read(dir.config()).unwrap()).unwrap();
+        assert_eq!(saved["config_schema_version"], 3);
+        assert!(saved.get("overlay_compact").is_none());
+        assert!(saved.get("overlay_pos").is_none());
+        assert!(saved["config"].get("display_placement").is_none());
+        assert!(saved["config"].get("always_on_top").is_none());
+        assert!(saved["config"].get("click_through").is_none());
     }
 
     #[test]

@@ -36,13 +36,13 @@ TokenPulse (Windows 11 x64 Portable)
 
 Quick Start:
 1. Double-click tokenpulse.exe (no admin privileges required).
-2. A TokenPulse pulse-ring icon appears in the Windows system tray, along with the Direct2D compact floating overlay.
-3. Click the tray icon or right-click -> "Open Detail Dashboard" to view full trends, 5-tier heatmap, model breakdown, and settings.
+2. A TokenPulse pulse-ring icon appears in the Windows system tray, along with the Direct2D taskbar status bar (Antigravity left, Codex right).
+3. Hover the taskbar bar to preview today's model usage and quotas, single-click to pin/unpin the popover card, or double-click (or click the tray icon) to open the Detail Dashboard.
    Closing the detail window immediately destroys its dedicated WebView2 browser process.
 
 Antigravity desktop quota display
 TokenPulse reads Gemini weekly and five-hour balances through the official desktop UI.
-It opens View Usage at startup and the context ring after a completed visible conversation turn.
+It opens View Usage at startup and refreshes local snapshots on demand.
 Only local snapshots are retained. The native English UI is supported. No CLI setup is required.
 For a manual Gemini reading click Refresh, switch to the Antigravity desktop window and pause typing briefly.
 

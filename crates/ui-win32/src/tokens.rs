@@ -20,6 +20,10 @@ pub struct ThemePalette {
     pub text_muted: Rgba,
     pub accent_codex: Rgba,
     pub accent_ag: Rgba,
+    pub ring_gpt_primary: Rgba,
+    pub ring_gpt_secondary: Rgba,
+    pub ring_ag_primary: Rgba,
+    pub ring_ag_secondary: Rgba,
     pub ok: Rgba,
     pub warn: Rgba,
     pub danger: Rgba,
@@ -38,6 +42,10 @@ impl ThemePalette {
         text_muted: rgba(113, 113, 122, 1.),
         accent_codex: rgba(212, 212, 216, 1.),
         accent_ag: rgba(110, 178, 87, 1.),
+        ring_gpt_primary: rgba(56, 189, 248, 1.),
+        ring_gpt_secondary: rgba(2, 132, 199, 1.),
+        ring_ag_primary: rgba(110, 178, 87, 1.),
+        ring_ag_secondary: rgba(74, 143, 59, 1.),
         ok: rgba(110, 178, 87, 1.),
         warn: rgba(234, 179, 8, 1.),
         danger: rgba(239, 68, 68, 1.),
@@ -54,6 +62,10 @@ impl ThemePalette {
         text_muted: rgba(156, 163, 175, 1.),
         accent_codex: rgba(63, 63, 70, 1.),
         accent_ag: rgba(91, 154, 70, 1.),
+        ring_gpt_primary: rgba(2, 132, 199, 1.),
+        ring_gpt_secondary: rgba(56, 189, 248, 1.),
+        ring_ag_primary: rgba(91, 154, 70, 1.),
+        ring_ag_secondary: rgba(142, 197, 122, 1.),
         ok: rgba(91, 154, 70, 1.),
         warn: rgba(217, 119, 6, 1.),
         danger: rgba(220, 38, 38, 1.),
@@ -68,38 +80,10 @@ impl ThemePalette {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayMode {
-    CompactCapsule,
-    ExpandedCard,
-}
-impl OverlayMode {
-    pub const fn size_dip(self) -> (i32, i32) {
-        match self {
-            Self::CompactCapsule => (244, 46),
-            Self::ExpandedCard => (332, 236),
-        }
-    }
-    pub const fn surface_dip(self) -> (i32, i32) {
-        match self {
-            Self::CompactCapsule => (236, 44),
-            Self::ExpandedCard => (328, 236),
-        }
-    }
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::CompactCapsule => Self::ExpandedCard,
-            Self::ExpandedCard => Self::CompactCapsule,
-        }
-    }
-}
 pub struct OverlayGeometry;
 impl OverlayGeometry {
     pub fn dip_to_px(dip: i32, dpi: u32) -> i32 {
         (f64::from(dip) * f64::from(dpi) / 96.).round() as i32
-    }
-    pub fn snap_to_work_area(rect: RECT, work_area: RECT, snap_distance_px: i32) -> RECT {
-        snap_to_work_area(rect, work_area, snap_distance_px)
     }
     pub fn clamp_to_visible_monitors(
         x: i32,
@@ -109,27 +93,6 @@ impl OverlayGeometry {
         work_areas: &[RECT],
     ) -> (i32, i32) {
         clamp_to_visible_monitors(x, y, w, h, work_areas)
-    }
-}
-pub fn snap_to_work_area(rect: RECT, work_area: RECT, snap_distance_px: i32) -> RECT {
-    let delta = |start: i32, end: i32, low: i32, high: i32| {
-        [
-            i64::from(low) - i64::from(start),
-            i64::from(high) - i64::from(end),
-        ]
-        .into_iter()
-        .min_by_key(|d| d.abs())
-        .filter(|d| d.abs() <= i64::from(snap_distance_px))
-        .unwrap_or(0)
-    };
-    let dx = delta(rect.left, rect.right, work_area.left, work_area.right);
-    let dy = delta(rect.top, rect.bottom, work_area.top, work_area.bottom);
-    let shift = |v: i32, d: i64| (i64::from(v) + d).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
-    RECT {
-        left: shift(rect.left, dx),
-        right: shift(rect.right, dx),
-        top: shift(rect.top, dy),
-        bottom: shift(rect.bottom, dy),
     }
 }
 pub fn clamp_to_visible_monitors(
@@ -185,23 +148,12 @@ mod tests {
             right: 2020,
             bottom: 1080,
         };
-        let near = RECT {
-            left: -1917,
-            top: 2,
-            right: -1673,
-            bottom: 48,
-        };
-        let snapped = snap_to_work_area(near, left, 8);
         assert_eq!(
-            (snapped.left, snapped.right, snapped.top),
-            (-1920, -1676, 2)
-        );
-        assert_eq!(
-            clamp_to_visible_monitors(-1800, 0, 244, 46, &[left, right]),
+            clamp_to_visible_monitors(-1800, 0, 298, 38, &[left, right]),
             (-1800, 0)
         );
         assert_eq!(
-            clamp_to_visible_monitors(40, 0, 244, 46, &[left, right]),
+            clamp_to_visible_monitors(40, 0, 298, 38, &[left, right]),
             (100, 0)
         );
         assert_eq!(

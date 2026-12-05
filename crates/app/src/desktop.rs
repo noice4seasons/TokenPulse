@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokenpulse_core_domain::{
-    config::{AppConfig, DisplayPlacement, Language, Theme},
+    config::{AppConfig, Language, Theme},
     dto::{
         Coverage, CreditCardDto, DashboardSnapshotDto, OverlaySnapshotDto, PrivacyBadge,
         ProviderCardDto, QuotaBarDto, PROTOCOL_VERSION,
@@ -44,10 +44,9 @@ use tokenpulse_store_sqlite::{
 };
 use tokenpulse_ui_detail_web::{DetailHostError, DetailWindowHost, DeviceAction, HostCommand};
 use tokenpulse_ui_win32::{
-    self as native, format_reset_duration, is_pro_plan, OverlayMode, OverlayWindow,
-    PowerSessionEvent, TrayCommand, TrayHost, TrayIconState, TrayMenuState,
-    OVERLAY_ACTION_CONTEXT_MENU, OVERLAY_ACTION_MODE_TOGGLED, OVERLAY_ACTION_MOVED,
-    OVERLAY_ACTION_OPEN_DETAIL, TRAY_MESSAGE,
+    self as native, format_reset_duration, is_pro_plan, OverlayWindow, PowerSessionEvent,
+    TrayCommand, TrayHost, TrayIconState, TrayMenuState, OVERLAY_ACTION_CONTEXT_MENU,
+    OVERLAY_ACTION_MOVED, OVERLAY_ACTION_OPEN_DETAIL, TRAY_MESSAGE,
 };
 use windows::{
     core::{w, Error, HSTRING},
@@ -109,7 +108,6 @@ struct SyncShared {
     identity_path: PathBuf,
     publish_paused: bool,
     recovery_notice: Option<String>,
-    ag_context: Option<tokenpulse_provider_antigravity::AntigravityContextSnapshot>,
     ag_cache_key: Option<String>,
     ag_cache_readable: bool,
     desktop_key: Option<String>,
@@ -199,25 +197,9 @@ fn effective(q: &QuotaObservation) -> i64 {
         .unwrap_or(q.ingested_at_ms)
 }
 
-// A context window represents a live session. Stop displaying it after 30 idle minutes.
-fn fresh_context(observed: i64, now: i64) -> bool {
-    (0..=30 * 60_000).contains(&now.saturating_sub(observed))
-}
-
 fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: DeviceScope)
     -> AppResult<(Vec<QuotaBarDto>, ProviderAvailability, Option<CreditObservation>)> {
     let mut bars = Vec::new();
-    if let Some(c) = sync.ag_context.as_ref().filter(|c|
-        !matches!(scope, DeviceScope::Remote(_)) && fresh_context(c.observed_at_ms, now)) {
-        bars.push(QuotaBarDto {
-            target_label: "Context Window".into(), period_kind: QuotaPeriodKind::Unknown(None),
-            observed_at_ms: Some(c.observed_at_ms), account_confirmed: false, source_device_name: None,
-            state: QuotaWindowState::ContextUsage {
-                used_tokens: c.used_tokens, capacity_tokens: c.capacity_tokens, cached_tokens: c.cached_tokens,
-                active_tokens: c.active_tokens, estimated: c.estimated, model_label: c.model_label.clone(),
-            },
-        });
-    }
     let (mut rows, mut credit) = match (&scope, &sync.ag_cache_key) {
         (DeviceScope::Remote(id), _) => store.remote_quota_snapshot(ProviderId::Antigravity, id, now).map_err(err)?,
         (_, Some(key)) => store.local_quota_snapshot(ProviderId::Antigravity,
@@ -258,8 +240,13 @@ fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: Dev
 
 fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<Frame> {
     let (lo, hi) = utc_bounds(now, 1);
-    let today = store
+    let today_range = store
         .query_merged_exact_range(lo, hi, None, DeviceScope::All)
+        .map_err(err)?;
+    let today = today_range.aggregate;
+    let today_models = today_range.models;
+    let codex_today = store
+        .query_merged_exact_range(lo, hi, Some(ProviderId::Codex), DeviceScope::All)
         .map_err(err)?
         .aggregate;
     let ag = store
@@ -279,6 +266,8 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
     let (antigravity, _, ag_credit) = antigravity_bars(store, sync, now, DeviceScope::All)?;
     let overlay = OverlaySnapshotDto {
         protocol_version: PROTOCOL_VERSION,
+        codex_enabled: true,
+        antigravity_enabled: true,
         codex: resolved_quotas
             .iter()
             .map(|rq| QuotaBarDto {
@@ -299,6 +288,13 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
         antigravity_plan_type: ag_credit.and_then(|c| c.plan_type),
         today_tokens: (today.coverage != Coverage::Unknown).then_some(metrics.total_tokens),
         today_coverage: today.coverage,
+        codex_today_tokens: (codex_today.coverage != Coverage::Unknown)
+            .then_some(codex_today.metrics.total_tokens),
+        codex_today_coverage: codex_today.coverage,
+        antigravity_today_tokens: (ag.coverage != Coverage::Unknown)
+            .then_some(ag.metrics.total_tokens),
+        antigravity_today_coverage: ag.coverage,
+        today_models,
         cache_hit_ratio: (prompt > 0).then(|| metrics.cache_read_tokens as f64 / prompt as f64),
         latest_turn_cache_hit_ratio: store
             .query_merged_latest_turn_cache_ratio(None, DeviceScope::All, now)
@@ -594,13 +590,6 @@ fn read_loop(
             sync.ag_cache_key.clone_from(&cache.key);
             sync.ag_cache_readable = running && cache.readable && cache.observed_at_ms.is_some_and(|at|
                 (0..=i64::from(poll_secs) * 1_000).contains(&now.saturating_sub(at)));
-            if let Some(context) = cache.context.as_ref().filter(|c| fresh_context(c.observed_at_ms, now)) {
-                sync.ag_context = Some(context.clone());
-                sync_shared.lock().unwrap().ag_context = sync.ag_context.clone();
-            } else if sync.ag_context.as_ref().is_some_and(|c| !c.estimated) {
-                sync.ag_context = None;
-                sync_shared.lock().unwrap().ag_context = None;
-            }
         }
         match job {
             Read::Stop => break,
@@ -850,7 +839,6 @@ fn scan_loop(
                 }
                 if !config.antigravity.enabled {
                     ag_watcher.take();
-                    sync_shared.lock().unwrap().ag_context = None;
                 }
                 if !token.is_cancelled() && config.antigravity.enabled {
                     let result = ag.as_ref().map_err(Clone::clone).and_then(|ag| {
@@ -873,12 +861,6 @@ fn scan_loop(
                             for (id,at) in ag_scan.finished_replies {
                                 completion(format!("ag:{id}"),at);
                                 if desktop_capture && at >= started_at { desktop_monitor.reply(id,at); next_desktop=Instant::now(); }
-                            }
-                            let has_live_context = sync_shared.lock().unwrap().ag_context.as_ref()
-                                .is_some_and(|c| !c.estimated && fresh_context(c.observed_at_ms, now_ms()));
-                            if !has_live_context && !cancelled() {
-                                let context = tokenpulse_provider_antigravity::latest_context(ag).ok().flatten();
-                                if !cancelled() { sync_shared.lock().unwrap().ag_context = context; }
                             }
                         }
                         Ok(())
@@ -1404,43 +1386,27 @@ struct Desktop {
     workers: Workers,
 }
 impl Desktop {
-    fn mode(&self) -> OverlayMode {
-        if self.state.overlay_compact {
-            OverlayMode::CompactCapsule
-        } else {
-            OverlayMode::ExpandedCard
-        }
-    }
     fn setup_overlay(&mut self) -> AppResult<()> {
         if !self.state.overlay_visible {
             if let Some(o) = &self.overlay {
-                if self.state.config.display_placement == DisplayPlacement::Taskbar {
-                    self.state.taskbar_offset_x = o.taskbar_offset_x();
-                } else {
-                    self.state.overlay_pos = Some(o.position().map_err(err)?);
-                }
+                self.state.taskbar_offset_x = o.taskbar_offset_x();
             }
             self.overlay.take();
             return Ok(());
         }
-        let mode = self.mode();
         let fresh = self.overlay.is_none();
         if fresh {
-            let created = OverlayWindow::create(mode, self.state.overlay_pos).map_err(err)?;
+            let created = OverlayWindow::create().map_err(err)?;
             created.set_action_host(self.hwnd, WM_OVERLAY_ACTION);
             self.overlay = Some(created);
         }
         let o = self.overlay.as_ref().unwrap();
         let config = &self.state.config;
-        o.set_mode(mode).map_err(err)?;
         o.set_theme(config.theme).map_err(err)?;
         o.set_language(config.language).map_err(err)?;
-        o.set_topmost(config.always_on_top).map_err(err)?;
-        o.set_click_through(config.click_through).map_err(err)?;
         o.set_opacity(config.overlay_opacity_pct).map_err(err)?;
         o.set_taskbar_anchor(config.taskbar_position, self.state.taskbar_offset_x)
             .map_err(err)?;
-        o.set_placement(config.display_placement).map_err(err)?;
         self.paint_overlay()?;
         if fresh {
             o.show().map_err(err)?;
@@ -1450,16 +1416,27 @@ impl Desktop {
     fn paint_overlay(&self) -> AppResult<()> {
         if let (Some(o), Some(f)) = (&self.overlay, &self.frame) {
             let mut dto = f.overlay.clone();
-            if !self.state.config.codex.enabled {
+            dto.codex_enabled = self.state.config.codex.enabled;
+            dto.antigravity_enabled = self.state.config.antigravity.enabled;
+            if !dto.codex_enabled {
                 dto.codex.clear();
+                dto.codex_plan_type = None;
+                dto.codex_today_tokens = None;
+                dto.codex_today_coverage = Coverage::Unknown;
             }
-            let ag = if self.state.config.antigravity.enabled {
+            let ag = if dto.antigravity_enabled {
                 f.ag_today_tokens
             } else {
                 dto.antigravity.clear();
                 dto.antigravity_plan_type = None;
+                dto.antigravity_today_tokens = None;
+                dto.antigravity_today_coverage = Coverage::Unknown;
                 None
             };
+            dto.today_models.retain(|m| match m.provider {
+                ProviderId::Codex => dto.codex_enabled,
+                ProviderId::Antigravity => dto.antigravity_enabled,
+            });
             o.update_snapshot_with_offline_tokens(dto, ag)
                 .map_err(err)?;
         }
@@ -1568,11 +1545,7 @@ impl Desktop {
             return Ok(());
         }
         if let Some(o) = &self.overlay {
-            if self.state.config.display_placement == DisplayPlacement::Taskbar {
-                self.state.taskbar_offset_x = o.taskbar_offset_x();
-            } else {
-                self.state.overlay_pos = Some(o.position().map_err(err)?);
-            }
+            self.state.taskbar_offset_x = o.taskbar_offset_x();
         }
         save_state(&self.paths.config_path, &self.state)
     }
@@ -1819,9 +1792,9 @@ impl Desktop {
             Err(DetailHostError::AlreadyClosed) => {}
             Err(DetailHostError::RuntimeMissing(_)) => {
                 let text = if self.state.config.language == Language::ZhCn {
-                    "详情面板需要 Microsoft Edge WebView2 Runtime。请从微软官方网站安装运行时，然后重新打开详情。托盘和悬浮窗仍可使用。"
+                    "详情面板需要 Microsoft Edge WebView2 Runtime。请从微软官方网站安装运行时，然后重新打开详情。托盘和任务栏状态栏仍可使用。"
                 } else {
-                    "Install the Microsoft Edge WebView2 Runtime from Microsoft's official website, then reopen Details. The tray and overlay remain available."
+                    "Install the Microsoft Edge WebView2 Runtime from Microsoft's official website, then reopen Details. The tray and taskbar widget remain available."
                 };
                 unsafe {
                     MessageBoxW(
@@ -1869,22 +1842,10 @@ impl Desktop {
                 return Ok(true);
             }
             TrayCommand::ToggleOverlay => next.overlay_visible = !next.overlay_visible,
-            TrayCommand::SetPlacement(placement) => {
-                next.config.display_placement = placement;
-                next.overlay_visible = true;
-                if placement == DisplayPlacement::DesktopWidget {
-                    next.overlay_compact = false;
-                }
-            }
             TrayCommand::SetTaskbarPosition(position) => {
-                next.config.display_placement = DisplayPlacement::Taskbar;
                 next.config.taskbar_position = position;
                 next.taskbar_offset_x = None;
                 next.overlay_visible = true;
-            }
-            TrayCommand::ToggleOverlayMode => next.overlay_compact = !next.overlay_compact,
-            TrayCommand::ToggleClickThrough => {
-                next.config.click_through = !next.config.click_through
             }
             TrayCommand::ToggleAutostart => {
                 next.config.start_on_login = !next.config.start_on_login
@@ -1912,9 +1873,7 @@ impl Desktop {
     fn menu_flags(&self) -> TrayMenuState {
         TrayMenuState {
             overlay_visible: self.state.overlay_visible,
-            placement: self.state.config.display_placement,
             taskbar_position: self.state.config.taskbar_position,
-            click_through: self.state.config.click_through,
             paused: self.paused,
             autostart: self.state.config.start_on_login,
         }
@@ -1967,10 +1926,6 @@ impl Desktop {
                     return self.command(cmd);
                 }
             }
-            OVERLAY_ACTION_MODE_TOGGLED => {
-                self.state.overlay_compact = !self.state.overlay_compact;
-                self.persist()?;
-            }
             OVERLAY_ACTION_MOVED => {
                 self.persist()?;
             }
@@ -2015,19 +1970,11 @@ impl Desktop {
                 config.folder_sync.sync_dir.clone_from(&self.state.config.folder_sync.sync_dir);
                 config.folder_sync.webdav_connection.clone_from(&self.state.config.folder_sync.webdav_connection);
                 let mut next = self.state.clone();
-                let placement_changed =
-                    config.display_placement != next.config.display_placement;
                 let taskbar_position_changed =
                     config.taskbar_position != next.config.taskbar_position;
                 next.config = config;
                 if taskbar_position_changed {
                     next.taskbar_offset_x = None;
-                }
-                if placement_changed {
-                    next.overlay_visible = true;
-                    if next.config.display_placement == DisplayPlacement::DesktopWidget {
-                        next.overlay_compact = false;
-                    }
                 }
                 self.apply(next)?;
             }
@@ -2554,7 +2501,6 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         identity_path: paths.config_path.with_file_name("device-identity.json"),
         publish_paused: state.publish_paused,
         recovery_notice: state.recovery_notice.clone(),
-        ag_context: None,
         ag_cache_key: None,
         ag_cache_readable: false,
         desktop_key: None,

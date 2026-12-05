@@ -14,9 +14,10 @@
       exportCsv: '导出 CSV',
       btnSettings: '设置',
       kpiTotal: '总 Token 消耗',
-      kpiCache: '双维缓存命中率',
+      kpiCache: '缓存命中率',
       kpiCost: 'API 等效估算',
-      kpiReqs: '有效执行与覆盖度',
+      kpiReqs: '有效执行',
+      avgPerReq: '均次消耗',
       latestTurn: '最近一轮',
       cumulative: '累计均值',
       pricedCoverage: '已定价覆盖率',
@@ -29,11 +30,10 @@
       heatmapTitle: '近 30 天活跃热力图',
       less: '低',
       more: '高',
-      seriesReason: '推理',
       seriesCache: '缓存读取',
       seriesInput: '普通输入',
       seriesOutput: '输出',
-      quotasTitle: '平台额度与 Credits 状态',
+      quotasTitle: '平台额度',
       awaitingReset: '已到预计重置时间，等待新活动',
       planRestrictedPrefix: '当前套餐无权限：',
       noData: '暂无数据',
@@ -59,18 +59,12 @@
       themeDark: '石墨黑',
       themeLight: '瓷白',
       langLabel: '显示语言',
-      placementLabel: '展示形态',
-      placeTaskbar: '任务栏',
-      placeDesktop: '桌面组件',
-      placeFloating: '悬浮窗',
       taskbarPosLabel: '任务栏位置',
       taskbarLeft: '左侧',
       taskbarRight: '右侧',
       opacityLabel: '不透明度',
       cfgCodexEnabled: '监控 Codex',
       cfgAgEnabled: '监控 Antigravity',
-      cfgAlwaysOnTop: '悬浮窗始终置顶',
-      cfgClickThrough: '悬浮窗点击穿透',
       cfgStartOnLogin: 'Windows 开机自启动',
       cfgLowThreshold: '低额度告警阈值',
       remaining: '剩余',
@@ -167,9 +161,10 @@
       exportCsv: 'Export CSV',
       btnSettings: 'Settings',
       kpiTotal: 'Total Tokens',
-      kpiCache: 'Dual Cache Hit Rate',
+      kpiCache: 'Cache Hit Rate',
       kpiCost: 'API-Equivalent Est.',
-      kpiReqs: 'Requests & Coverage',
+      kpiReqs: 'Requests',
+      avgPerReq: 'Avg / req',
       latestTurn: 'Latest Turn',
       cumulative: 'Cumulative',
       pricedCoverage: 'Priced coverage',
@@ -182,11 +177,10 @@
       heatmapTitle: '30-Day Activity Heatmap',
       less: 'Less',
       more: 'More',
-      seriesReason: 'Reasoning',
       seriesCache: 'Cache Read',
       seriesInput: 'Uncached In',
       seriesOutput: 'Output',
-      quotasTitle: 'Quotas & Credits Status',
+      quotasTitle: 'Usage & Quotas',
       awaitingReset: 'Reset time reached — awaiting new activity',
       planRestrictedPrefix: 'Plan restricted: ',
       noData: 'No Data',
@@ -212,18 +206,12 @@
       themeDark: 'Graphite',
       themeLight: 'Porcelain',
       langLabel: 'Language',
-      placementLabel: 'Display Mode',
-      placeTaskbar: 'Taskbar',
-      placeDesktop: 'Desktop',
-      placeFloating: 'Floating',
       taskbarPosLabel: 'Taskbar Position',
       taskbarLeft: 'Left',
       taskbarRight: 'Right',
       opacityLabel: 'Opacity',
       cfgCodexEnabled: 'Track Codex',
       cfgAgEnabled: 'Track Antigravity',
-      cfgAlwaysOnTop: 'Always on top (floating)',
-      cfgClickThrough: 'Click-through (floating)',
       cfgStartOnLogin: 'Start on Windows login',
       cfgLowThreshold: 'Low-quota alert threshold',
       remaining: 'left',
@@ -312,7 +300,7 @@
     },
   };
 
-  const providers = ['codex', 'antigravity'];
+  const providers = ['antigravity', 'codex'];
   const providerNames = { codex: 'Codex', antigravity: 'Antigravity' };
   const tiers = ['cache', 'input', 'output'];
   const tierLabels = ['seriesCache', 'seriesInput', 'seriesOutput'];
@@ -329,11 +317,8 @@
     config: {
       theme: 'Light',
       language: 'ZhCn',
-      display_placement: 'Taskbar',
       taskbar_position: 'Right',
       overlay_opacity_pct: 90,
-      always_on_top: true,
-      click_through: false,
       start_on_login: false,
       auto_update: false,
       refresh_pricing_on_startup: false,
@@ -351,7 +336,7 @@
     },
     updateStatus: {
       state: 'idle',
-      current_version: '1.3.0',
+      current_version: '1.5.0',
       latest_tag: null,
       error: null,
     },
@@ -516,11 +501,11 @@
     }, 3000);
   }
 
-  function quotaColor(usedPct) {
+  function quotaColor(usedPct, provider = 'antigravity') {
     const rem = 100 - usedPct;
     if (rem <= 10) return 'var(--danger)';
     if (rem <= 25) return 'var(--warn)';
-    return 'var(--ok)';
+    return provider === 'codex' ? 'var(--accent-codex)' : 'var(--accent-ag)';
   }
 
   function formatCreditState(state) {
@@ -546,9 +531,16 @@
   function renderTokenBar(metrics, models) {
     const bar = document.getElementById('kpi-stack-bar');
     const summary = document.getElementById('kpi-total-sub');
+    const shareBox = document.getElementById('kpi-platform-shares');
     bar.replaceChildren();
+    summary.replaceChildren();
+    shareBox.replaceChildren();
     const values = tierValues(metrics);
-    summary.textContent = values.map((v, i) => `${t(tierLabels[i])} ${fmtTokens(v)}`).join(' · ');
+    values.forEach((v, i) => {
+      const item = el('span', 'kpi-break-item');
+      item.append(el('i', `legend-swatch sw-${tiers[i]}`), el('span', '', t(tierLabels[i])), el('strong', '', fmtTokens(v)));
+      summary.appendChild(item);
+    });
     if (!metrics.total_tokens) return;
 
     let groups = [{ provider: uiState.provider, values, total: metrics.total_tokens }];
@@ -564,8 +556,12 @@
         groups = providers.map(provider => ({
           provider, values: tierValues(byProvider[provider]), total: byProvider[provider].total_tokens,
         })).filter(g => g.total > 0);
-        const shares = groups.map(g => `${providerNames[g.provider]} ${fmtPct(g.total / metrics.total_tokens)}`).join(' · ');
-        summary.appendChild(el('span', 'platform-shares', shares));
+        for (const g of groups) {
+          const item = el('span', 'kpi-share-item');
+          const dot = g.provider === 'codex' ? 'dot-codex' : 'dot-ag';
+          item.append(el('i', `provider-dot ${dot}`), el('span', '', `${providerNames[g.provider]} ${fmtPct(g.total / metrics.total_tokens)}`));
+          shareBox.appendChild(item);
+        }
       }
     }
     for (const g of groups) {
@@ -688,9 +684,9 @@
     const host = document.getElementById('trend-chart');
     host.replaceChildren();
     const recent = list.slice(-7);
-    const W = 540;
-    const H = 184;
-    const pad = { top: 14, right: 12, bottom: 26, left: 48 };
+    const W = Math.max(460, Math.round(host.clientWidth || 680));
+    const H = 180;
+    const pad = { top: 12, right: 10, bottom: 24, left: 46 };
     const plotW = W - pad.left - pad.right;
     const plotH = H - pad.top - pad.bottom;
     const dailyMax = recent.map(d => {
@@ -757,45 +753,14 @@
     host.appendChild(svg);
   }
 
-  function quotaRing(percent) {
+  function quotaRing(percent, provider = 'antigravity') {
     const svg = svgEl('svg', { width: 20, height: 20, viewBox: '0 0 20 20', 'aria-hidden': true });
-    const circle = { cx: 10, cy: 10, r: 8, fill: 'none', 'stroke-width': 2.2 };
+    const circle = { cx: 10, cy: 10, r: 7.8, fill: 'none', 'stroke-width': 2.1 };
     svg.append(svgEl('circle', { ...circle, stroke: 'var(--track)' }));
     if (percent > 0) svg.append(svgEl('circle', { ...circle, pathLength: 100,
-      stroke: quotaColor(100 - percent), 'stroke-dasharray': `${percent} 100`,
+      stroke: quotaColor(100 - percent, provider), 'stroke-dasharray': `${percent} 100`,
       'stroke-linecap': 'round', transform: 'rotate(-90 10 10)' }));
     return svg;
-  }
-
-  function renderContext(c, en) {
-    const block = el('section', 'quota-section');
-    const cap = c.capacity_tokens;
-    const used = Math.min(cap, c.used_tokens);
-    const model = c.model_label || '';
-    const summary = el('div', 'ov-row');
-    const pct = cap ? Math.round(100 * used / cap) : 0;
-    summary.append(el('strong', '', en ? `${pct}% used` : `已用 ${pct}%`),
-      el('span', 'context-total', `${fmtTokens(used)}${en ? ' of ' : ' / '}${fmtTokens(cap)} tokens${c.estimated ? (en ? ' (est.)' : ' (估算)') : ''}`));
-    summary.title = model;
-    const track = el('div', 'stack-bar');
-    block.append(el('h3', '', 'Context Window'), summary, track);
-    const cached = Math.min(used, c.cached_tokens);
-    for (const [label, value, color] of [
-      [en ? 'Cache and instructions' : '缓存与指令', cached, '--cached'],
-      [en ? 'Conversation and output' : '对话与输出', Math.min(used - cached, c.active_tokens), '--active'],
-      [en ? 'Available' : '剩余可用', cap - used, '--track'],
-    ]) {
-      const part = el('span');
-      part.style.width = `${cap ? 100 * value / cap : 0}%`;
-      part.style.background = `var(${color})`;
-      track.append(part);
-      const row = el('div', 'context-legend');
-      const dot = el('i', 'legend-swatch');
-      dot.style.background = part.style.background;
-      row.append(dot, el('span', '', label), el('span', 'mono', fmtTokens(value)));
-      block.append(row);
-    }
-    return block;
   }
 
   function quotaGroups(p) {
@@ -844,31 +809,40 @@
   }
 
   let quotaTimer;
-  function renderQuotas(providers = []) {
+  function renderQuotas(providerList = [], snap = uiState.snapshot) {
     clearTimeout(quotaTimer);
     const now = Date.now();
     let nextTick = Infinity;
     const stack = document.getElementById('detail-quota-stack');
     const en = uiState.config.language === 'EnUs';
     stack.replaceChildren();
-    const context = providers?.find(p => p.provider === 'antigravity')?.quotas?.find(q => q.state?.ContextUsage);
-    if (context) stack.append(renderContext(context.state.ContextUsage, en));
-    const usage = el('section', 'quota-section');
-    usage.append(el('h3', '', en ? 'Usage' : '用量'));
-    for (const p of providers || []) {
+    const ordered = (providerList || []).slice().sort((a, b) =>
+      (a.provider === 'antigravity' ? 0 : 1) - (b.provider === 'antigravity' ? 0 : 1));
+    for (const p of ordered) {
       const codex = p.provider === 'codex';
       const groups = quotaGroups(p);
       if (!groups.size && !p.credits) continue;
-      usage.append(el('h4', '', codex ? 'Codex' : 'Antigravity'));
+      const section = el('section', 'quota-section');
       let offline = false;
-      for (const [group, rows] of groups) {
-        if (group) usage.append(el('h4', '', group));
+      const entries = [...groups.entries()];
+      if (codex) {
+        const plan = p.credits?.plan_type ? String(p.credits.plan_type).trim() : '';
+        const planTag = plan ? ` · ${plan[0].toUpperCase()}${plan.slice(1)}` : '';
+        section.append(el('h4', '', `Codex${planTag}`));
+      } else if (entries.every(([name]) => !name)) {
+        section.append(el('h4', '', 'Antigravity'));
+      }
+      for (const [group, rawRows] of entries) {
+        if (group) section.append(el('h4', '', group));
+        const rows = codex
+          ? rawRows.slice().sort((a, b) => (a.period_kind === 'Weekly' ? 0 : 1) - (b.period_kind === 'Weekly' ? 0 : 1))
+          : rawRows;
         for (const q of rows) {
           const st = q.state;
           const win = st?.TokenWindow;
           const row = el('div', 'usage-row');
-          const left = el('div');
-          const right = el('div', 'usage-value mono');
+          const left = el('div', 'usage-row-left');
+          const right = el('div', 'usage-value tnum');
           let title = periodLabel(q);
           let meta = '';
           if (win) {
@@ -879,39 +853,47 @@
             right.append(el('small', '', win.request_count + (en ? ' requests' : ' 次请求')));
             meta = en ? 'Window total' : '窗口累计';
           } else if (!codex) {
-            const { value, pct, detail, nextTick: tick } = antigravityQuota(q, uiState.snapshot?.updated_at_ms, now, p.availability === 'CachedOnly');
+            const { value, pct, detail, nextTick: tick } = antigravityQuota(q, snap?.updated_at_ms, now, p.availability === 'CachedOnly');
             nextTick = Math.min(nextTick, tick);
-            right.textContent = value;
-            if (pct != null) right.append(quotaRing(pct));
+            const valNode = el('span', '', value);
+            if (pct != null && pct <= 25) valNode.style.color = quotaColor(100 - pct, p.provider);
+            right.append(valNode);
+            if (pct != null) right.append(quotaRing(pct, p.provider));
             meta = detail;
           } else {
             const active = st?.Active;
             const pct = active ? Math.max(0, Math.min(100, active.remaining_pct)) : null;
-            if (active) {
-              right.textContent = en ? `${Math.round(pct)}% left` : `剩余 ${Math.round(pct)}%`;
-              meta = fmtResetTarget(active.resets_in_ms, uiState.snapshot?.updated_at_ms);
-            } else {
-              right.textContent = st?.AwaitingNewActivity ? t('awaitingReset') :
-                st?.PlanRestricted ? (en ? 'Plan restricted' : '套餐受限') : t('noData');
-              meta = st?.PlanRestricted?.reason || '';
-            }
-            right.append(quotaRing(pct));
+            const valText = active
+              ? (en ? `${Math.round(pct)}% left` : `剩余 ${Math.round(pct)}%`)
+              : st?.AwaitingNewActivity ? t('awaitingReset')
+                : st?.PlanRestricted ? (en ? 'Plan restricted' : '套餐受限') : t('noData');
+            const valNode = el('span', '', valText);
+            if (pct != null && pct <= 25) valNode.style.color = quotaColor(100 - pct, p.provider);
+            right.append(valNode, quotaRing(pct, p.provider));
+            meta = active
+              ? fmtResetTarget(active.resets_in_ms, snap?.updated_at_ms)
+              : (st?.PlanRestricted?.reason || '');
           }
           meta = [meta, q.source_device_name].filter(Boolean).join(' · ');
-          left.append(el('div', '', title), el('small', '', meta));
+          left.append(el('div', 'usage-row-title', title));
+          if (meta) left.append(el('small', '', meta));
           row.title = fmtTime(q.observed_at_ms);
           row.append(left, right);
-          usage.append(row);
+          section.append(row);
         }
       }
-      if (p.credits) usage.append(el('small', '', [t('creditsLabel'), p.credits.plan_type,
-        p.credits.service_tier, formatCreditState(p.credits.state)].filter(Boolean).join(' · ')));
-      if (offline) usage.append(el('p', 'bridge-note', en
+      if (p.credits) {
+        const creditText = [t('creditsLabel'), p.credits.plan_type,
+          p.credits.service_tier, formatCreditState(p.credits.state)].filter(Boolean).join(' · ');
+        if (creditText) section.append(el('div', 'quota-credits-line', creditText));
+      }
+      if (offline) section.append(el('p', 'bridge-note', en
         ? 'Local Gemini balance: click Refresh, then switch to Antigravity and pause typing.'
         : '本机 Gemini 余额：点「刷新」，再切到 Antigravity 并暂停输入几秒。'));
+      stack.append(section);
     }
-    stack.append(usage.children.length > 1 ? usage : el('div', 'empty-state', t('noData')));
-    if (Number.isFinite(nextTick)) quotaTimer = setTimeout(() => renderQuotas(uiState.snapshot?.providers), nextTick);
+    if (!stack.children.length) stack.append(el('div', 'empty-state', t('noData')));
+    if (Number.isFinite(nextTick)) quotaTimer = setTimeout(() => renderQuotas(uiState.snapshot?.providers, uiState.snapshot), nextTick);
   }
 
   function postFilter() {
@@ -1232,21 +1214,19 @@
 
   function render() {
     document.documentElement.setAttribute('data-theme', uiState.config.theme === 'Light' ? 'light' : 'dark');
+    document.documentElement.setAttribute('data-provider', uiState.provider);
     document.querySelectorAll('[data-i18n]').forEach(n => { n.textContent = t(n.getAttribute('data-i18n')); });
 
     document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b.getAttribute('data-filter') === uiState.provider));
     document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('active', b.getAttribute('data-range') === uiState.range));
     document.querySelectorAll('[data-cfg-theme]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-theme') === uiState.config.theme));
     document.querySelectorAll('[data-cfg-lang]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-lang') === uiState.config.language));
-    document.querySelectorAll('[data-cfg-placement]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-placement') === (uiState.config.display_placement || 'Taskbar')));
     document.querySelectorAll('[data-cfg-taskbar-pos]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-taskbar-pos') === (uiState.config.taskbar_position || 'Right')));
 
     document.getElementById('cfg-opacity').value = String(uiState.config.overlay_opacity_pct);
     document.getElementById('cfg-opacity-val').textContent = `${uiState.config.overlay_opacity_pct}%`;
     document.getElementById('cfg-codex-enabled').checked = Boolean(uiState.config.codex?.enabled);
     document.getElementById('cfg-ag-enabled').checked = Boolean(uiState.config.antigravity?.enabled);
-    document.getElementById('cfg-topmost').checked = Boolean(uiState.config.always_on_top);
-    document.getElementById('cfg-clickthrough').checked = Boolean(uiState.config.click_through);
     document.getElementById('cfg-autostart').checked = Boolean(uiState.config.start_on_login);
     document.getElementById('cfg-threshold').value = String(uiState.config.low_quota_threshold_pct);
     document.getElementById('cfg-threshold-val').textContent = `${uiState.config.low_quota_threshold_pct}%`;
@@ -1281,6 +1261,7 @@
     renderTokenBar(m, snap.model_distribution);
 
     document.getElementById('kpi-cache-val').textContent = fmtPct(cacheRatio);
+    document.getElementById('kpi-cache-bar').style.width = `${cacheRatio != null ? Math.round(cacheRatio * 100) : 0}%`;
     const latestNode = document.getElementById('kpi-latest-turn-val');
     latestNode.textContent = fmtPct(snap.latest_turn_cache_hit_ratio);
     latestNode.style.color = snap.latest_turn_cache_hit_ratio == null
@@ -1294,7 +1275,9 @@
     document.getElementById('kpi-priced-ratio').textContent = pricedRatio != null ? fmtPct(pricedRatio) : '—';
     document.getElementById('kpi-priced-bar').style.width = `${pricedRatio != null ? Math.round(pricedRatio * 100) : 0}%`;
 
-    document.getElementById('kpi-reqs-val').textContent = Number(m.request_count || 0).toLocaleString();
+    const reqCount = Number(m.request_count || 0);
+    document.getElementById('kpi-reqs-val').textContent = reqCount.toLocaleString();
+    document.getElementById('kpi-avg-req-val').textContent = reqCount > 0 ? fmtTokens(Math.round((m.total_tokens || 0) / reqCount)) : '—';
     const covBadge = document.getElementById('kpi-coverage-badge');
     if (rangeAgg.coverage === 'Complete') {
       covBadge.className = 'badge badge-ok';
@@ -1309,14 +1292,14 @@
 
     document.getElementById('updated-at').textContent = `${t('updatedPrefix')}${fmtTime(snap.updated_at_ms)}`;
     renderHeatmapAndTrend(snap.daily_heatmap);
-    renderQuotas(snap.providers);
+    renderQuotas(snap.providers, snap);
     renderDevices(snap);
     renderModels(snap.model_distribution);
   }
 
   function renderUpdateStatus() {
     const st = uiState.updateStatus || {};
-    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.3.0';
+    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.5.0';
     const verNode = document.getElementById('app-version-label');
     if (verNode) verNode.textContent = `TokenPulse ${curVer}`;
 
@@ -1459,12 +1442,6 @@
         pushConfigUpdate();
       });
     });
-    document.querySelectorAll('[data-cfg-placement]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        uiState.config.display_placement = btn.getAttribute('data-cfg-placement');
-        pushConfigUpdate();
-      });
-    });
     document.querySelectorAll('[data-cfg-taskbar-pos]').forEach(btn => {
       btn.addEventListener('click', () => {
         uiState.config.taskbar_position = btn.getAttribute('data-cfg-taskbar-pos');
@@ -1481,14 +1458,6 @@
     });
     document.getElementById('cfg-opacity').addEventListener('input', e => {
       uiState.config.overlay_opacity_pct = Number(e.target.value);
-      pushConfigUpdate();
-    });
-    document.getElementById('cfg-topmost').addEventListener('change', e => {
-      uiState.config.always_on_top = e.target.checked;
-      pushConfigUpdate();
-    });
-    document.getElementById('cfg-clickthrough').addEventListener('change', e => {
-      uiState.config.click_through = e.target.checked;
       pushConfigUpdate();
     });
     document.getElementById('cfg-autostart').addEventListener('change', e => {
@@ -1534,6 +1503,15 @@
         }
       });
     }
+
+    let resizeRaf = 0;
+    window.addEventListener('resize', () => {
+      if (resizeRaf || !uiState.snapshot) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        renderHeatmapAndTrend(uiState.snapshot?.daily_heatmap);
+      });
+    });
 
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.addEventListener('message', event => {

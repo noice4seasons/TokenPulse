@@ -1,6 +1,10 @@
 use crate::{
-    clamp_to_visible_monitors, localized, snap_to_work_area, DisplayPlacement, Language,
-    OverlayGeometry, OverlayMode, OverlaySnapshotDto, Rgba, TaskbarPosition, Theme, ThemePalette,
+    clamp_to_visible_monitors, localized,
+    popover::{
+        build_popover_frame, cursor_in_hover_zone, PopoverAction, PopoverStateMachine,
+        PopoverWindow, WM_POPOVER_HOVER_ENTER, WM_POPOVER_HOVER_LEAVE,
+    },
+    Language, OverlayGeometry, OverlaySnapshotDto, Rgba, TaskbarPosition, Theme, ThemePalette,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -27,22 +31,23 @@ use windows::{
             Dxgi::{Common::*, *},
             Gdi::*,
         },
-        System::{LibraryLoader::GetModuleHandleW, Registry::*, Time::*},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
-            WindowsAndMessaging::*,
+            Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*,
+            Shell::*, WindowsAndMessaging::*,
         },
     },
 };
 
 pub const OVERLAY_ACTION_OPEN_DETAIL: usize = 1;
 pub const OVERLAY_ACTION_CONTEXT_MENU: usize = 2;
-pub const OVERLAY_ACTION_MODE_TOGGLED: usize = 3;
 pub const OVERLAY_ACTION_MOVED: usize = 4;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
-const EPOCH_DIFF_MS: i64 = 11_644_473_600_000;
+const TASKBAR_SLOT_WIDTH: i32 = 130;
+const TASKBAR_DIVIDER_ZONE: i32 = 16;
+const TASKBAR_PAD_X: i32 = 10;
 
 pub fn is_pro_plan(plan_type: Option<&str>) -> bool {
     plan_type.is_some_and(|raw| {
@@ -52,13 +57,13 @@ pub fn is_pro_plan(plan_type: Option<&str>) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ResetBucket {
+pub(crate) enum ResetBucket {
     DaysHours(i64, i64),
     HoursMins(i64, i64),
     Mins(i64),
 }
 impl ResetBucket {
-    fn from_remaining_ms(remaining_ms: i64) -> (Self, i64) {
+    pub(crate) fn from_remaining_ms(remaining_ms: i64) -> (Self, i64) {
         if remaining_ms > DAY_MS {
             let total_hours = 1 + (remaining_ms - 1) / HOUR_MS;
             let wake = 1 + (remaining_ms - 1) % HOUR_MS;
@@ -98,96 +103,30 @@ pub fn format_reset_duration(remaining_ms: i64, lang: Language) -> String {
     ResetBucket::from_remaining_ms(remaining_ms).0.format(lang)
 }
 
-fn unix_ms_to_local_systemtime(unix_ms: i64) -> Option<SYSTEMTIME> {
-    let ticks = unix_ms.checked_add(EPOCH_DIFF_MS)?.checked_mul(10_000)?;
-    if ticks < 0 {
-        return None;
-    }
-    let ft = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    unsafe {
-        FileTimeToSystemTime(&ft, &mut utc).ok()?;
-        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
-    }
-    Some(local)
-}
-
-pub fn format_local_reset_clock(reset_at_ms: i64, now_ms: i64) -> Option<String> {
-    let target = unix_ms_to_local_systemtime(reset_at_ms)?;
-    let current = unix_ms_to_local_systemtime(now_ms)?;
-    if target.wYear == current.wYear
-        && target.wMonth == current.wMonth
-        && target.wDay == current.wDay
-    {
-        Some(format!("{:02}:{:02}", target.wHour, target.wMinute))
-    } else {
-        Some(format!(
-            "{:02}/{:02} {:02}:{:02}",
-            target.wMonth, target.wDay, target.wHour, target.wMinute
-        ))
-    }
-}
-
 #[derive(Clone, PartialEq, Debug)]
-enum Quota {
+pub(crate) enum Quota {
     Active {
         remaining_pct: f64,
         bucket: Option<ResetBucket>,
-        clock: Option<String>,
     },
     Expired,
     Restricted,
     Missing,
 }
 impl Quota {
-    fn percent(&self) -> String {
+    pub(crate) fn percent(&self) -> String {
         match self {
             Self::Active { remaining_pct, .. } => format!("{remaining_pct:.0}%"),
             _ => "—".into(),
         }
     }
-    fn short_duration(&self, lang: Language) -> Option<String> {
+    pub(crate) fn short_duration(&self, lang: Language) -> Option<String> {
         match self {
             Self::Active { bucket, .. } => bucket.map(|b| b.format(lang)),
             _ => None,
         }
     }
-    fn caption(&self, lang: Language) -> String {
-        match self {
-            Self::Active {
-                bucket: Some(b),
-                clock: Some(clock),
-                ..
-            } => {
-                let dur = b.format(lang);
-                match lang {
-                    Language::ZhCn => format!("{} · {}后 ({clock})", self.percent(), dur),
-                    Language::EnUs => format!("{} · {} ({clock})", self.percent(), dur),
-                }
-            }
-            Self::Active {
-                bucket: Some(b),
-                clock: None,
-                ..
-            } => {
-                let dur = b.format(lang);
-                match lang {
-                    Language::ZhCn => format!("{} · {}后", self.percent(), dur),
-                    Language::EnUs => format!("{} · {}", self.percent(), dur),
-                }
-            }
-            Self::Expired => {
-                localized(lang, "已过期 · 待新活动", "Expired · awaiting activity").into()
-            }
-            Self::Restricted => localized(lang, "套餐限制", "Plan restricted").into(),
-            _ => self.percent(),
-        }
-    }
-    fn tone(&self, default_ink: Rgba, palette: &ThemePalette) -> Rgba {
+    pub(crate) fn tone(&self, default_ink: Rgba, palette: &ThemePalette) -> Rgba {
         match self {
             Self::Active { remaining_pct, .. } if *remaining_pct <= 10. => palette.danger,
             Self::Active { remaining_pct, .. } if *remaining_pct <= 25. => palette.warn,
@@ -196,13 +135,8 @@ impl Quota {
         }
     }
 }
-fn ratio(value: Option<f64>) -> String {
-    value
-        .filter(|n| (0.0..=1.0).contains(n))
-        .map(|n| format!("{:.0}%", n * 100.))
-        .unwrap_or_else(|| "—".into())
-}
-fn count(value: Option<u64>) -> String {
+
+pub(crate) fn count(value: Option<u64>) -> String {
     value
         .map(|n| match n {
             1_000_000_000.. => format!("{:.1}B", n as f64 / 1e9),
@@ -213,63 +147,198 @@ fn count(value: Option<u64>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+pub(crate) fn format_today(tokens: Option<u64>, coverage: Coverage) -> String {
+    let mut text = count(tokens);
+    if text != "—" && coverage == Coverage::Partial {
+        text.insert(0, '≥');
+    }
+    text
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskbarProvider {
+    Gpt,
+    Antigravity,
+}
+impl TaskbarProvider {
+    fn ring_colors(self, palette: &ThemePalette) -> (Rgba, Rgba) {
+        match self {
+            Self::Gpt => (palette.ring_gpt_primary, palette.ring_gpt_secondary),
+            Self::Antigravity => (palette.ring_ag_primary, palette.ring_ag_secondary),
+        }
+    }
+    fn brand_color(self, palette: &ThemePalette) -> Rgba {
+        self.ring_colors(palette).0
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct TaskbarSlot {
+    provider: TaskbarProvider,
+    hide_five_hour: bool,
+    five_hour: Quota,
+    weekly: Quota,
+    today: String,
+}
+impl TaskbarSlot {
+    fn primary_quota(&self) -> &Quota {
+        if self.hide_five_hour {
+            &self.weekly
+        } else if matches!(self.five_hour, Quota::Active { .. }) {
+            &self.five_hour
+        } else if matches!(self.weekly, Quota::Active { .. }) {
+            &self.weekly
+        } else if !matches!(self.five_hour, Quota::Missing) {
+            &self.five_hour
+        } else {
+            &self.weekly
+        }
+    }
+    fn headline(&self, lang: Language) -> String {
+        let q = self.primary_quota();
+        match q {
+            Quota::Active { .. } => match q.short_duration(lang) {
+                Some(dur) => format!("{} · {dur}", q.percent()),
+                None => q.percent(),
+            },
+            Quota::Expired => localized(lang, "待新活动", "Expired").into(),
+            Quota::Restricted => localized(lang, "受限", "Limited").into(),
+            Quota::Missing => "—".into(),
+        }
+    }
+    fn headline_color(&self, palette: &ThemePalette) -> Rgba {
+        let q = self.primary_quota();
+        match q {
+            Quota::Active { .. } => q.tone(palette.text_primary, palette),
+            Quota::Expired => palette.warn,
+            Quota::Restricted | Quota::Missing => palette.text_muted,
+        }
+    }
+    fn subline(&self, lang: Language) -> String {
+        format!("{} {}", localized(lang, "今日", "Today"), self.today)
+    }
+}
+
+fn select_antigravity_taskbar_group<'a>(
+    bars: &'a [tokenpulse_core_domain::dto::QuotaBarDto],
+    updated: i64,
+    now: i64,
+) -> (
+    Option<&'a tokenpulse_core_domain::dto::QuotaBarDto>,
+    Option<&'a tokenpulse_core_domain::dto::QuotaBarDto>,
+) {
+    struct Group<'a> {
+        label_lower: String,
+        device: Option<&'a str>,
+        five_hour: Option<&'a tokenpulse_core_domain::dto::QuotaBarDto>,
+        weekly: Option<&'a tokenpulse_core_domain::dto::QuotaBarDto>,
+    }
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    for bar in bars {
+        if !matches!(
+            bar.period_kind,
+            QuotaPeriodKind::FiveHour | QuotaPeriodKind::Weekly
+        ) {
+            continue;
+        }
+        if !matches!(
+            bar.state,
+            QuotaWindowState::Active { .. }
+                | QuotaWindowState::AwaitingNewActivity { .. }
+                | QuotaWindowState::PlanRestricted { .. }
+        ) {
+            continue;
+        }
+        let label_lower = bar.target_label.trim().to_ascii_lowercase();
+        let device = bar.source_device_name.as_deref();
+        let group = if let Some(existing) = groups
+            .iter_mut()
+            .find(|g| g.label_lower == label_lower && g.device == device)
+        {
+            existing
+        } else {
+            groups.push(Group {
+                label_lower,
+                device,
+                five_hour: None,
+                weekly: None,
+            });
+            groups.last_mut().unwrap()
+        };
+        match bar.period_kind {
+            QuotaPeriodKind::FiveHour if group.five_hour.is_none() => group.five_hour = Some(bar),
+            QuotaPeriodKind::Weekly if group.weekly.is_none() => group.weekly = Some(bar),
+            _ => {}
+        }
+    }
+    if groups.is_empty() {
+        return (None, None);
+    }
+    let live_remaining = |bar: &tokenpulse_core_domain::dto::QuotaBarDto| match bar.state {
+        QuotaWindowState::Active {
+            remaining_pct,
+            resets_in_ms,
+            ..
+        } if (0.0..=100.0).contains(&remaining_pct)
+            && resets_in_ms.is_none_or(|ms| updated.saturating_add(ms) > now) =>
+        {
+            Some(remaining_pct)
+        }
+        _ => None,
+    };
+    let group_min_remaining = |g: &Group<'a>| {
+        [g.five_hour, g.weekly]
+            .into_iter()
+            .flatten()
+            .filter_map(live_remaining)
+            .reduce(f64::min)
+    };
+    if let Some(gemini) = groups
+        .iter()
+        .find(|g| g.label_lower == "gemini models" && group_min_remaining(g).is_some())
+        .or_else(|| groups.iter().find(|g| g.label_lower == "gemini models"))
+    {
+        return (gemini.five_hour, gemini.weekly);
+    }
+    if groups.len() == 1 {
+        return (groups[0].five_hour, groups[0].weekly);
+    }
+    let chosen = groups
+        .iter()
+        .min_by(|a, b| match (group_min_remaining(a), group_min_remaining(b)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+        .unwrap();
+    (chosen.five_hour, chosen.weekly)
+}
+
 #[derive(Clone, PartialEq, Debug)]
 struct Frame {
-    placement: DisplayPlacement,
-    mode: OverlayMode,
     theme: Theme,
     lang: Language,
     opacity: u32,
-    hide_five_hour: bool,
-    bars: [Quota; 2],
-    context: Option<(u64, u64, u64, u64, bool)>,
-    ag_rows: Vec<(String, Quota, Option<String>)>,
-    today: String,
-    latest: String,
-    total: String,
-    ag_label: String,
-    ag: String,
+    taskbar_slots: Vec<TaskbarSlot>,
 }
 impl Frame {
     fn layout_dip(&self) -> (i32, i32, i32, i32, f32) {
-        if self.placement == DisplayPlacement::Taskbar {
-            let w = if self.hide_five_hour { 198 } else { 218 };
-            return (w, 38, w - 2, 36, 8.);
-        }
-        match self.mode {
-            OverlayMode::CompactCapsule => (244, 46, 236, 44, 22.),
-            OverlayMode::ExpandedCard => {
-                let h = self.footer_top_dip() + 32;
-                (332, h, 328, h, 12.)
-            }
-        }
+        let slots = self.taskbar_slots.len().max(1) as i32;
+        let sw = TASKBAR_PAD_X * 2
+            + slots * TASKBAR_SLOT_WIDTH
+            + (slots - 1) * TASKBAR_DIVIDER_ZONE;
+        (sw + 2, 38, sw, 36, 8.)
     }
     fn size_dip(&self) -> (i32, i32) {
         let (w, h, _, _, _) = self.layout_dip();
         (w, h)
     }
-    fn footer_action(&self, x: i32, y: i32, dpi: u32) -> Option<usize> {
-        let px = |dip| OverlayGeometry::dip_to_px(dip, dpi);
-        let (width, height) = self.size_dip();
-        if self.mode != OverlayMode::ExpandedCard || !(0..px(width)).contains(&x)
-            || !(px(self.footer_top_dip())..px(height)).contains(&y) {
-            return None;
-        }
-        Some(if x < px(width / 2) { OVERLAY_ACTION_OPEN_DETAIL } else { OVERLAY_ACTION_MODE_TOGGLED })
-    }
-    fn footer_top_dip(&self) -> i32 {
-        65 + if self.hide_five_hour { 38 } else { 76 }
-            + if self.context.is_some() { 62 } else { 0 }
-            + self.ag_rows.len() as i32 * 38 + 64
-            + if self.ag_rows.is_empty() { 24 } else { 0 }
-    }
 }
 
 #[derive(Clone)]
 struct Model {
-    placement: DisplayPlacement,
     taskbar_position: TaskbarPosition,
-    mode: OverlayMode,
     theme: Theme,
     lang: Language,
     opacity: u32,
@@ -279,9 +348,7 @@ struct Model {
 impl Default for Model {
     fn default() -> Self {
         Self {
-            placement: DisplayPlacement::Floating,
             taskbar_position: TaskbarPosition::Right,
-            mode: OverlayMode::CompactCapsule,
             theme: Theme::Light,
             lang: Language::ZhCn,
             opacity: 90,
@@ -293,140 +360,128 @@ impl Default for Model {
 impl Model {
     fn frame(&self, now: i64) -> (Frame, Option<u32>) {
         let snapshot = self.snapshot.as_ref();
-        let taskbar = self.placement == DisplayPlacement::Taskbar;
-        let compact = !taskbar && self.mode == OverlayMode::CompactCapsule;
-        let valid = |bar: &tokenpulse_core_domain::dto::QuotaBarDto| matches!(bar.state,
-            QuotaWindowState::Active { remaining_pct, resets_in_ms, .. }
-                if (0.0..=100.).contains(&remaining_pct) && resets_in_ms.is_none_or(|ms|
-                    snapshot.is_some_and(|dto| dto.updated_at_ms.saturating_add(ms) > now)));
-        let fallback = (taskbar || compact) && snapshot.is_some_and(|dto| {
-            if dto.codex.iter().any(valid) { return false; }
-            // These two rings share one caption. Use them only for windows from a single group.
-            let mut windows = dto.antigravity.iter().filter(|bar|
-                matches!(bar.period_kind, QuotaPeriodKind::FiveHour | QuotaPeriodKind::Weekly) && valid(bar));
-            let Some(first) = windows.next() else { return false };
-            windows.all(|bar| bar.target_label == first.target_label
-                && bar.source_device_name == first.source_device_name)
-        });
-        let source = snapshot.map(|dto| if fallback { &dto.antigravity } else { &dto.codex });
-        let has = |kind| source.is_some_and(|rows| rows.iter().any(|bar| bar.period_kind == kind
-            && (!fallback || valid(bar))));
-        let hide_five_hour = (!fallback && is_pro_plan(snapshot.and_then(|dto| dto.codex_plan_type.as_deref())))
-            || (!has(QuotaPeriodKind::FiveHour) && has(QuotaPeriodKind::Weekly));
-
-        let show_clock = !taskbar && !compact;
         let mut wake = None;
-        let mut quota = |bar: &tokenpulse_core_domain::dto::QuotaBarDto, updated: i64| {
-            let kind = bar.period_kind;
-            match bar.state {
-                QuotaWindowState::Active {
+        let mut quota = |bar: &tokenpulse_core_domain::dto::QuotaBarDto, updated: i64| match bar
+            .state
+        {
+            QuotaWindowState::Active {
+                remaining_pct,
+                resets_in_ms,
+                ..
+            } if (0.0..=100.0).contains(&remaining_pct) => {
+                let reset_at = resets_in_ms.map(|ms| updated.saturating_add(ms));
+                let remaining = reset_at.map(|end| end.saturating_sub(now));
+                if remaining.is_some_and(|ms| ms <= 0) {
+                    return Quota::Expired;
+                }
+                let mut bucket = None;
+                if let Some(ms) = remaining {
+                    let (b, dur_wake) = ResetBucket::from_remaining_ms(ms);
+                    let delay = dur_wake.clamp(1, i32::MAX.into()) as u32;
+                    wake = Some(wake.map_or(delay, |prev: u32| prev.min(delay)));
+                    bucket = Some(b);
+                }
+                Quota::Active {
                     remaining_pct,
-                    resets_in_ms,
-                    ..
-                } if (0.0..=100.0).contains(&remaining_pct) => {
-                    let reset_at = resets_in_ms.map(|ms| updated.saturating_add(ms));
-                    let remaining = reset_at.map(|end| end.saturating_sub(now));
-                    if remaining.is_some_and(|ms| ms <= 0) {
-                        return Quota::Expired;
-                    }
-                    let show_duration = !compact || (hide_five_hour && kind == QuotaPeriodKind::Weekly);
-                    let mut bucket = None;
-                    let mut clock = None;
-                    if let Some(ms) = remaining {
-                        let (b, dur_wake) = ResetBucket::from_remaining_ms(ms);
-                        let next = if show_duration { dur_wake } else { ms };
-                        let delay = next.clamp(1, i32::MAX.into()) as u32;
-                        wake = Some(wake.map_or(delay, |prev: u32| prev.min(delay)));
-                        if show_duration {
-                            bucket = Some(b);
-                            if show_clock {
-                                clock = reset_at.and_then(|end| format_local_reset_clock(end, now));
-                            }
-                        }
-                    }
-                    Quota::Active {
-                        remaining_pct,
-                        bucket,
-                        clock,
-                    }
+                    bucket,
                 }
-                QuotaWindowState::AwaitingNewActivity { .. } => Quota::Expired,
-                QuotaWindowState::PlanRestricted { .. } => Quota::Restricted,
-                _ => Quota::Missing,
             }
+            QuotaWindowState::AwaitingNewActivity { .. } => Quota::Expired,
+            QuotaWindowState::PlanRestricted { .. } => Quota::Restricted,
+            _ => Quota::Missing,
         };
+
         let updated = snapshot.map_or(now, |dto| dto.updated_at_ms);
-        let bars = [QuotaPeriodKind::FiveHour, QuotaPeriodKind::Weekly].map(|kind| {
-            if hide_five_hour && kind == QuotaPeriodKind::FiveHour { return Quota::Missing; }
-            source.and_then(|rows| rows.iter().find(|bar| bar.period_kind == kind
-                && (!fallback || valid(bar)))).map_or(Quota::Missing, |bar| quota(bar, updated))
-        });
-        let mut context = None;
-        let mut ag_rows = Vec::new();
-        if let Some(dto) = snapshot.filter(|_| !compact && !taskbar) {
-            for bar in &dto.antigravity {
-                match &bar.state {
-                    QuotaWindowState::ContextUsage { used_tokens, capacity_tokens, cached_tokens, active_tokens, estimated, .. } if *capacity_tokens > 0 =>
-                        context = Some((*used_tokens, *capacity_tokens, *cached_tokens, *active_tokens, *estimated)),
-                    QuotaWindowState::ContextUsage { .. } => {}
-                    QuotaWindowState::TokenWindow { window_label, total_tokens, .. } =>
-                        ag_rows.push((format!("Antigravity · {window_label}"), Quota::Missing, Some(count(Some(*total_tokens))))),
-                    _ => {
-                        let period = match bar.period_kind { QuotaPeriodKind::Weekly => "7d", QuotaPeriodKind::FiveHour => "5h", _ => "" };
-                        ag_rows.push((format!("AG · {} {period}", bar.target_label), quota(bar, updated), None));
-                    }
-                }
-            }
+        let mut taskbar_slots = Vec::new();
+        let codex_enabled = snapshot.map_or(true, |dto| dto.codex_enabled);
+        let ag_enabled = snapshot.map_or(true, |dto| dto.antigravity_enabled);
+        let show_ag = ag_enabled || !codex_enabled;
+        if show_ag {
+            let (ag_5h_bar, ag_7d_bar) = snapshot.map_or((None, None), |dto| {
+                select_antigravity_taskbar_group(&dto.antigravity, updated, now)
+            });
+            let ag_hide_5h = is_pro_plan(
+                snapshot.and_then(|dto| dto.antigravity_plan_type.as_deref()),
+            ) || (ag_5h_bar.is_none() && ag_7d_bar.is_some());
+            let five_hour = if ag_hide_5h {
+                Quota::Missing
+            } else {
+                ag_5h_bar.map_or(Quota::Missing, |bar| quota(bar, updated))
+            };
+            let weekly = ag_7d_bar.map_or(Quota::Missing, |bar| quota(bar, updated));
+            let ag_today = snapshot.map_or_else(
+                || count(self.ag),
+                |dto| {
+                    format_today(
+                        dto.antigravity_today_tokens.or(self.ag),
+                        dto.antigravity_today_coverage,
+                    )
+                },
+            );
+            taskbar_slots.push(TaskbarSlot {
+                provider: TaskbarProvider::Antigravity,
+                hide_five_hour: ag_hide_5h,
+                five_hour,
+                weekly,
+                today: ag_today,
+            });
         }
-        let mut today = count(snapshot.and_then(|dto| dto.today_tokens));
-        if today != "—" && snapshot.is_some_and(|dto| dto.today_coverage == Coverage::Partial) {
-            today.insert(0, '≥');
+        if codex_enabled {
+            let gpt_5h_bar = snapshot.and_then(|dto| {
+                dto.codex.iter().find(|bar| {
+                    bar.period_kind == QuotaPeriodKind::FiveHour
+                        && !matches!(
+                            bar.state,
+                            QuotaWindowState::NoData | QuotaWindowState::PlanRestricted { .. }
+                        )
+                })
+            });
+            let gpt_7d_bar = snapshot.and_then(|dto| {
+                dto.codex.iter().find(|bar| {
+                    bar.period_kind == QuotaPeriodKind::Weekly
+                        && !matches!(
+                            bar.state,
+                            QuotaWindowState::NoData | QuotaWindowState::PlanRestricted { .. }
+                        )
+                })
+            });
+            let gpt_hide_5h = is_pro_plan(snapshot.and_then(|dto| dto.codex_plan_type.as_deref()))
+                || (gpt_5h_bar.is_none() && gpt_7d_bar.is_some());
+            let five_hour = if gpt_hide_5h {
+                Quota::Missing
+            } else {
+                gpt_5h_bar.map_or(Quota::Missing, |bar| quota(bar, updated))
+            };
+            let weekly = gpt_7d_bar.map_or(Quota::Missing, |bar| quota(bar, updated));
+            let gpt_today = snapshot.map_or_else(
+                || "—".into(),
+                |dto| format_today(dto.codex_today_tokens, dto.codex_today_coverage),
+            );
+            taskbar_slots.push(TaskbarSlot {
+                provider: TaskbarProvider::Gpt,
+                hide_five_hour: gpt_hide_5h,
+                five_hour,
+                weekly,
+                today: gpt_today,
+            });
         }
-        let show_ag = taskbar || !compact;
-        let ag_metric = snapshot.filter(|_| show_ag).and_then(|dto| {
-            dto.antigravity.iter().find_map(|bar| match &bar.state {
-                QuotaWindowState::ContextUsage { used_tokens, capacity_tokens, estimated, .. }
-                    if *capacity_tokens > 0 => Some(("Context".to_owned(),
-                        format!("{}{:.0}%", if *estimated { "~" } else { "" },
-                            *used_tokens as f64 * 100.0 / *capacity_tokens as f64))),
-                QuotaWindowState::TokenWindow { window_label, total_tokens, .. } =>
-                    Some((window_label.clone(), count(Some(*total_tokens)))),
-                QuotaWindowState::Active { remaining_pct, .. } =>
-                    Some((bar.target_label.clone(), format!("{remaining_pct:.0}%"))),
-                _ => None,
-            })
-        });
-        let (ag_label, ag) = ag_metric.unwrap_or_else(|| (String::new(),
-            if show_ag { count(self.ag) } else { String::new() }));
         (
             Frame {
-                placement: self.placement,
-                mode: self.mode,
                 theme: self.theme,
                 lang: self.lang,
                 opacity: self.opacity,
-                hide_five_hour,
-                bars,
-                context,
-                ag_rows,
-                today,
-                latest: ratio(snapshot.and_then(|dto| dto.latest_turn_cache_hit_ratio)),
-                total: if compact || taskbar {
-                    String::new()
-                } else {
-                    ratio(snapshot.and_then(|dto| dto.cache_hit_ratio))
-                },
-                ag_label,
-                ag,
+                taskbar_slots,
             },
             wake,
         )
     }
 }
+
 fn dirty(last: Option<&Frame>, next: &Frame) -> bool {
     last != Some(next)
 }
-unsafe fn d3d(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
+
+pub(crate) unsafe fn d3d(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     let mut device = None;
     D3D11CreateDevice(
         None,
@@ -442,7 +497,7 @@ unsafe fn d3d(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     device.ok_or(Error::from_hresult(E_POINTER))
 }
 
-fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+pub(crate) fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     D2D_RECT_F {
         left,
         top,
@@ -450,6 +505,7 @@ fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
         bottom,
     }
 }
+
 struct Renderer {
     context: ID2D1DeviceContext,
     chain: IDXGISwapChain1,
@@ -458,8 +514,7 @@ struct Renderer {
     effect: IDCompositionEffectGroup,
     opacity: Cell<Option<f32>>,
     brush: ID2D1SolidColorBrush,
-    formats_left: Vec<IDWriteTextFormat>,
-    formats_right: Vec<IDWriteTextFormat>,
+    formats: Vec<IDWriteTextFormat>,
 }
 impl Renderer {
     unsafe fn new(
@@ -520,36 +575,28 @@ impl Renderer {
         visual.SetContent(&chain)?;
         target.SetRoot(&visual)?;
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let mut formats_left = Vec::new();
-        let mut formats_right = Vec::new();
+        let mut formats = Vec::new();
         for (family, locale) in [
             (w!("Segoe UI"), w!("en-US")),
             (w!("Microsoft YaHei UI"), w!("zh-CN")),
         ] {
             for (size, weight) in [
                 (10.5, DWRITE_FONT_WEIGHT_NORMAL),
-                (12.5, DWRITE_FONT_WEIGHT_NORMAL),
-                (14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-                (19.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                (11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD),
             ] {
-                for (align, bucket) in [
-                    (DWRITE_TEXT_ALIGNMENT_LEADING, &mut formats_left),
-                    (DWRITE_TEXT_ALIGNMENT_TRAILING, &mut formats_right),
-                ] {
-                    let format = write.CreateTextFormat(
-                        family,
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size,
-                        locale,
-                    )?;
-                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                    format.SetTextAlignment(align)?;
-                    bucket.push(format);
-                }
+                let format = write.CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    locale,
+                )?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                formats.push(format);
             }
         }
         let brush = solid_brush(&context.cast()?)?;
@@ -561,8 +608,7 @@ impl Renderer {
             effect,
             opacity: Cell::new(None),
             brush,
-            formats_left,
-            formats_right,
+            formats,
         })
     }
 }
@@ -582,7 +628,7 @@ const _: () = assert!(
     size_of::<BrushVtablePrefix>()
         == std::mem::offset_of!(ID2D1RenderTarget_Vtbl, CreateGradientStopCollection)
 );
-unsafe fn solid_brush(target: &ID2D1RenderTarget) -> Result<ID2D1SolidColorBrush> {
+pub(crate) unsafe fn solid_brush(target: &ID2D1RenderTarget) -> Result<ID2D1SolidColorBrush> {
     let prefix = &*(target.vtable() as *const ID2D1RenderTarget_Vtbl).cast::<BrushVtablePrefix>();
     let mut brush = std::ptr::null_mut();
     (prefix.create_solid)(
@@ -597,11 +643,11 @@ unsafe fn solid_brush(target: &ID2D1RenderTarget) -> Result<ID2D1SolidColorBrush
     }
     Ok(ID2D1SolidColorBrush::from_raw(brush))
 }
+
 struct Canvas<'a> {
     rt: ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
-    formats_left: &'a [IDWriteTextFormat],
-    formats_right: &'a [IDWriteTextFormat],
+    formats: &'a [IDWriteTextFormat],
 }
 impl Canvas<'_> {
     unsafe fn ink(&self, [r, g, b, a]: Rgba) {
@@ -619,28 +665,10 @@ impl Canvas<'_> {
         );
     }
     unsafe fn text(&self, text: &str, area: D2D_RECT_F, size: usize, color: Rgba) {
-        self.text_aligned(text, area, size, color, false);
-    }
-    unsafe fn text_right(&self, text: &str, area: D2D_RECT_F, size: usize, color: Rgba) {
-        self.text_aligned(text, area, size, color, true);
-    }
-    unsafe fn text_aligned(
-        &self,
-        text: &str,
-        area: D2D_RECT_F,
-        size: usize,
-        color: Rgba,
-        right: bool,
-    ) {
         self.ink(color);
-        let format = if right {
-            &self.formats_right[size]
-        } else {
-            &self.formats_left[size]
-        };
         self.rt.DrawText(
             &text.encode_utf16().collect::<Vec<_>>(),
-            format,
+            &self.formats[size],
             &area,
             self.brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -657,61 +685,75 @@ impl Canvas<'_> {
         ink: Rgba,
         p: &ThemePalette,
     ) {
-        let ellipse = D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: radius,
-            radiusY: radius,
+        draw_ring_on(&self.rt, self.brush, cx, cy, radius, stroke, quota, ink, p);
+    }
+}
+
+pub(crate) unsafe fn draw_ring_on(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke: f32,
+    quota: &Quota,
+    ink: Rgba,
+    p: &ThemePalette,
+) {
+    let set_ink = |[r, g, b, a]: Rgba| {
+        brush.SetColor(&D2D1_COLOR_F { r, g, b, a });
+    };
+    let ellipse = D2D1_ELLIPSE {
+        point: D2D_POINT_2F { x: cx, y: cy },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    set_ink(if *quota == Quota::Expired {
+        p.warn
+    } else {
+        p.track
+    });
+    rt.DrawEllipse(&ellipse, brush, stroke, None);
+    if let Quota::Active { remaining_pct, .. } = quota {
+        set_ink(quota.tone(ink, p));
+        let angle = (*remaining_pct as f32 / 100.) * std::f32::consts::TAU;
+        let steps = (angle * radius).ceil() as u32;
+        let point = |index: u32| {
+            let phase = angle * index as f32 / steps as f32;
+            D2D_POINT_2F {
+                x: cx + phase.sin() * radius,
+                y: cy - phase.cos() * radius,
+            }
         };
-        self.ink(if *quota == Quota::Expired {
-            p.warn
-        } else {
-            p.track
-        });
-        self.rt.DrawEllipse(&ellipse, self.brush, stroke, None);
-        if let Quota::Active { remaining_pct, .. } = quota {
-            self.ink(quota.tone(ink, p));
-            let angle = (*remaining_pct as f32 / 100.) * std::f32::consts::TAU;
-            let steps = (angle * radius).ceil() as u32;
-            let point = |index: u32| {
-                let phase = angle * index as f32 / steps as f32;
-                D2D_POINT_2F {
-                    x: cx + phase.sin() * radius,
-                    y: cy - phase.cos() * radius,
-                }
-            };
-            if steps > 0 {
-                for index in [0, steps] {
-                    self.rt.FillEllipse(&D2D1_ELLIPSE {
-                        point: point(index), radiusX: stroke / 2., radiusY: stroke / 2.,
-                    }, self.brush);
-                }
+        if steps > 0 {
+            for index in [0, steps] {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: point(index),
+                        radiusX: stroke / 2.,
+                        radiusY: stroke / 2.,
+                    },
+                    brush,
+                );
             }
-            for index in 0..steps {
-                self.rt
-                    .DrawLine(point(index), point(index + 1), self.brush, stroke, None);
-            }
+        }
+        for index in 0..steps {
+            rt.DrawLine(point(index), point(index + 1), brush, stroke, None);
         }
     }
 }
+
 impl Renderer {
     unsafe fn draw(&self, frame: &Frame) -> Result<()> {
         let rt: ID2D1RenderTarget = self.context.cast()?;
         let palette = ThemePalette::for_theme(frame.theme);
-        let chinese = frame.lang == Language::ZhCn;
-        let offset = if chinese { 4 } else { 0 };
-        let local = |zh, en| localized(frame.lang, zh, en);
-        let canvas = Canvas {
+        let offset = if frame.lang == Language::ZhCn { 2 } else { 0 };
+        let panel = Canvas {
             rt,
             brush: &self.brush,
-            formats_left: &self.formats_left[offset..],
-            formats_right: &self.formats_right[offset..],
+            formats: &self.formats[offset..],
         };
-        let panel = &canvas;
-        let opacity = if frame.placement == DisplayPlacement::Taskbar {
-            (frame.opacity.max(85) as f32) / 100.
-        } else {
-            frame.opacity as f32 / 100.
-        };
+        let opacity = (frame.opacity.max(85) as f32) / 100.;
         match self.opacity.get() {
             Some(previous) if previous != opacity => {
                 let fade = self.composition.CreateAnimation()?;
@@ -748,201 +790,55 @@ impl Renderer {
             None,
         );
 
-        let active_bars: &[Quota] = if frame.hide_five_hour {
-            &frame.bars[1..2]
-        } else {
-            &frame.bars[..]
-        };
-        let quotas = || active_bars.iter().chain(frame.ag_rows.iter().filter(|(_,_,v)| v.is_none()).map(|(_,q,_)| q));
-        let (status, color) = if quotas().any(|q| *q == Quota::Expired) {
-            (local("待新活动", "Expired"), palette.warn)
-        } else if quotas()
-            .any(|q| matches!(q, Quota::Active { remaining_pct, .. } if *remaining_pct <= 10.))
-        {
-            (local("低额度", "Low quota"), palette.danger)
-        } else if quotas()
-            .any(|q| matches!(q, Quota::Active { .. }))
-        {
-            (local("正常", "Active"), palette.ok)
-        } else {
-            (local("暂无额度", "No quota"), palette.text_muted)
-        };
-
-        if frame.placement == DisplayPlacement::Taskbar {
-            let cy = height as f32 / 2.;
-            if frame.hide_five_hour {
-                panel.ring_at(20., cy, 10.5, 2.8, &frame.bars[1], palette.ok, &palette);
-            } else {
-                panel.ring_at(20., cy, 11.0, 2.6, &frame.bars[0], palette.ok, &palette);
-                panel.ring_at(20., cy, 6.2, 2.4, &frame.bars[1], palette.accent_ag, &palette);
-            }
-            let headline = if frame.hide_five_hour {
-                match frame.bars[1].short_duration(frame.lang) {
-                    Some(dur) => format!("7d {} · {dur}", frame.bars[1].percent()),
-                    None => format!("7d {} {}", local("剩余", "Left"), frame.bars[1].percent()),
-                }
-            } else {
-                format!("5h {} · 7d {}", frame.bars[0].percent(), frame.bars[1].percent())
-            };
-            let subline = if !frame.ag.is_empty() && frame.ag != "—" && frame.ag != "0" {
-                format!("{} {} · AG {}", local("今日", "Today"), frame.today,
-                    format!("{} {}", frame.ag_label, frame.ag).trim())
-            } else {
-                format!(
-                    "{} {} · {} {}",
-                    local("今日", "Today"),
-                    frame.today,
-                    local("缓存", "Cache"),
-                    frame.latest
-                )
-            };
-            let text_right = (width - 20) as f32;
-            panel.text(&headline, rect(38., 2., text_right, 20.), 1, palette.text_primary);
-            panel.text(&subline, rect(38., 19., text_right, 36.), 0, palette.text_secondary);
-            let dot_x = (width - 14) as f32;
-            panel.round(rect(dot_x - 1., cy - 3., dot_x + 5., cy + 3.), 3., color);
-        } else if frame.mode == OverlayMode::CompactCapsule {
-            if frame.hide_five_hour {
-                panel.ring_at(29., 23., 11.0, 3.0, &frame.bars[1], palette.ok, &palette);
-                let headline = match frame.bars[1].short_duration(frame.lang) {
-                    Some(dur) => format!("7d {} · {dur}", frame.bars[1].percent()),
-                    None => format!("7d {} {}", local("剩余", "Left"), frame.bars[1].percent()),
-                };
-                panel.text(&headline, rect(51., 2., 212., 24.), 2, palette.text_primary);
-            } else {
-                panel.ring_at(29., 23., 11.5, 3.0, &frame.bars[0], palette.ok, &palette);
-                panel.ring_at(29., 23., 6.5, 2.8, &frame.bars[1], palette.accent_ag, &palette);
-                panel.text(
-                    &format!(
-                        "{} {} / {}",
-                        local("剩余", "Left"),
-                        frame.bars[0].percent(),
-                        frame.bars[1].percent()
-                    ),
-                    rect(51., 2., 212., 24.),
-                    2,
-                    palette.text_primary,
+        let cy = height as f32 / 2.;
+        for (idx, slot) in frame.taskbar_slots.iter().enumerate() {
+            let slot_x = left
+                + TASKBAR_PAD_X as f32
+                + idx as f32 * (TASKBAR_SLOT_WIDTH + TASKBAR_DIVIDER_ZONE) as f32;
+            if idx > 0 {
+                let div_x = slot_x - (TASKBAR_DIVIDER_ZONE as f32 / 2.);
+                panel.round(
+                    rect(div_x - 0.5, top + 8., div_x + 0.5, top + sh as f32 - 8.),
+                    0.,
+                    palette.border_subtle,
                 );
             }
-            panel.text(
-                &format!(
-                    "{} {} · {} {}",
-                    local("今日", "Today"),
-                    frame.today,
-                    local("本轮缓存", "Cache"),
-                    frame.latest
-                ),
-                rect(51., 23., 212., 43.),
-                0,
-                palette.text_secondary,
-            );
-            panel.round(rect(220., 20., 226., 26.), 3., color);
-        } else {
-            panel.text(
-                "TokenPulse",
-                rect(16., 8., 205., 36.),
-                3,
-                palette.text_primary,
-            );
-            let mut tint = color;
-            tint[3] = 0.12;
-            panel.round(rect(236., 12., 314., 33.), 10., tint);
-            panel.text_right(status, rect(236., 12., 306., 33.), 0, color);
+            let cx = slot_x + 13.0;
+            let (ring_primary, ring_secondary) = slot.provider.ring_colors(&palette);
+            if slot.hide_five_hour {
+                panel.ring_at(cx, cy, 10.6, 3.0, &slot.weekly, ring_primary, &palette);
+            } else {
+                panel.ring_at(cx, cy, 11.2, 2.6, &slot.five_hour, ring_primary, &palette);
+                panel.ring_at(cx, cy, 6.8, 2.4, &slot.weekly, ring_secondary, &palette);
+            }
+            let text_x = slot_x + 33.0;
+            let text_right = slot_x + TASKBAR_SLOT_WIDTH as f32;
+            let headline = slot.headline(frame.lang);
+            let headline_color = slot.headline_color(&palette);
+            panel.text(&headline, rect(text_x, 2.5, text_right, 19.5), 1, headline_color);
 
-            let mut y = 42.;
-            if let Some((used, cap, cached, active, estimated)) = frame.context {
-                panel.text("Context Window", rect(16., y, 314., y+17.), 0, palette.text_secondary);
-                let pct = used.min(cap) as f64 * 100. / cap as f64;
-                let used_text = if chinese { format!("已用 {pct:.0}%") } else { format!("{pct:.0}% used") };
-                panel.text(&used_text, rect(16., y+18., 132., y+38.), 1, palette.text_primary);
-                let summary = format!("{}{} / {}", if estimated { "≈" } else { "" }, count(Some(used)), count(Some(cap)));
-                panel.text_right(&summary, rect(132., y+18., 314., y+38.), 1, palette.text_secondary);
-                panel.round(rect(16., y+40., 314., y+45.), 2.5, palette.track);
-                let cached = cached.min(used.min(cap));
-                let active = active.min(used.min(cap)-cached);
-                let scale = 298. / cap as f32;
-                for (start, len, ink) in [(0, cached, palette.cached), (cached, active, palette.active)] {
-                    if len > 0 {
-                        panel.round(rect(16.+start as f32*scale, y+40., 16.+(start+len) as f32*scale, y+45.), 2.5, ink);
-                    }
-                }
-                panel.round(rect(16., y+54., 314., y+55.), 0., palette.border_subtle);
-                y += 62.;
-            }
-            panel.text(local("用量", "Usage"), rect(16., y, 314., y+19.), 0, palette.text_secondary);
-            y += 23.;
-            let codex = ["Codex 5h", "Codex 7d"].into_iter().zip(&frame.bars)
-                .skip(usize::from(frame.hide_five_hour)).map(|(label,q)| (label,q,None));
-            for (label,q,tokens) in codex.chain(frame.ag_rows.iter().map(|(label,q,v)| (label.as_str(),q,v.as_deref()))) {
-                panel.text(label, rect(16., y, 224., y+19.), 1, palette.text_primary);
-                if let Some(tokens) = tokens {
-                    panel.text(local("窗口消耗", "Window usage"), rect(16., y+17., 218., y+35.), 0, palette.text_secondary);
-                    panel.text_right(tokens, rect(224., y, 314., y+34.), 1, palette.text_primary);
-                } else {
-                    let caption = q.short_duration(frame.lang).map(|dur| if chinese { format!("{dur}后重置") } else { format!("Resets in {dur}") })
-                        .unwrap_or_else(|| if matches!(q,Quota::Active { .. }) { String::new() } else { q.caption(frame.lang) });
-                    panel.text(&caption, rect(16., y+17., 220., y+35.), 0, palette.text_secondary);
-                    let value = if chinese { format!("剩余 {}", q.percent()) } else { format!("{} left", q.percent()) };
-                    panel.text_right(&value, rect(222., y, 286., y+34.), 0, palette.text_secondary);
-                    panel.ring_at(305., y+17., 7.9, 2.2, q, palette.ok, &palette);
-                }
-                y += 38.;
-            }
-            let y_base = y;
+            let brand = slot.provider.brand_color(&palette);
+            panel.ink(brand);
+            panel.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: text_x + 2.5,
+                        y: 27.2,
+                    },
+                    radiusX: 2.2,
+                    radiusY: 2.2,
+                },
+                panel.brush,
+            );
+            let subline = slot.subline(frame.lang);
             panel.text(
-                local("今日总 Token", "Today's tokens"),
-                rect(16., y_base, 155., y_base + 28.),
-                1,
-                palette.text_secondary,
-            );
-            panel.text_right(
-                &frame.today,
-                rect(155., y_base, 314., y_base + 28.),
-                3,
-                palette.text_primary,
-            );
-            panel.text(
-                &format!(
-                    "{} {}   ·   {} {}",
-                    local("本轮缓存", "Turn cache"),
-                    frame.latest,
-                    local("累计", "Overall"),
-                    frame.total
-                ),
-                rect(16., y_base + 30., 314., y_base + 52.),
-                1,
-                palette.text_secondary,
-            );
-            if frame.ag_rows.is_empty() {
-            panel.text(
-                &format!("Antigravity · {}", if frame.ag_label.is_empty() { local("今日 Token", "Today's tokens") } else { &frame.ag_label }),
-                rect(16., y_base + 58., 220., y_base + 81.),
-                1,
-                palette.accent_ag,
-            );
-            panel.text_right(
-                &frame.ag,
-                rect(220., y_base + 58., 314., y_base + 81.),
-                1,
-                palette.accent_ag,
-            );
-
-            }
-            let footer_y = frame.footer_top_dip() as f32;
-            panel.round(rect(16., footer_y, 314., footer_y + 1.), 0., palette.border_subtle);
-            panel.text(
-                local("打开详情 ↗", "Open details ↗"),
-                rect(16., footer_y + 4., 160., footer_y + 28.),
-                0,
-                palette.accent_codex,
-            );
-            panel.text_right(
-                local("切换紧凑胶囊", "Compact mode"),
-                rect(168., footer_y + 4., 314., footer_y + 28.),
+                &subline,
+                rect(text_x + 8.5, 19.5, text_right, 35.5),
                 0,
                 palette.text_secondary,
             );
         }
+
         panel.rt.EndDraw(None, None)?;
         self.chain.Present(1, DXGI_PRESENT(0)).ok()?;
         self.composition.Commit()
@@ -950,10 +846,14 @@ impl Renderer {
 }
 
 const CLASS: windows::core::PCWSTR = w!("TokenPulse.Overlay.1");
-const POSITION_KEY: windows::core::PCWSTR = w!("Software\\TokenPulse\\Overlay");
 const COUNTDOWN: usize = 1;
 const TASKBAR_GUARD: usize = 2;
+const HOVER_ENTER_TIMER: usize = 3;
+const HOVER_LEAVE_TIMER: usize = 4;
+const HOVER_ENTER_DELAY_MS: u32 = 140;
+const HOVER_LEAVE_DELAY_MS: u32 = 200;
 thread_local! {static WINDOWS:RefCell<HashMap<usize,Weak<Shared>>>=RefCell::new(HashMap::new());}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -977,7 +877,7 @@ fn work_area(area: RECT) -> Result<RECT> {
         Ok(info.rcWork)
     }
 }
-fn taskbar_geometry() -> Option<(HWND, RECT, Option<RECT>, bool)> {
+pub(crate) fn taskbar_geometry() -> Option<(HWND, RECT, Option<RECT>, bool)> {
     unsafe {
         let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
         let visible = IsWindowVisible(taskbar).as_bool();
@@ -1030,36 +930,6 @@ fn is_window_above(candidate: HWND, reference: HWND) -> bool {
         false
     }
 }
-fn saved_position() -> Option<(i32, i32)> {
-    unsafe {
-        let mut pos = [0i32; 2];
-        let mut size = 8;
-        let status = RegGetValueW(
-            HKEY_CURRENT_USER,
-            POSITION_KEY,
-            w!("PositionPx"),
-            RRF_RT_REG_BINARY,
-            None,
-            Some(pos.as_mut_ptr().cast()),
-            Some(&mut size),
-        );
-        (status == ERROR_SUCCESS && size == 8).then_some((pos[0], pos[1]))
-    }
-}
-fn save_position(x: i32, y: i32) -> Result<()> {
-    let pos = [x, y];
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            POSITION_KEY,
-            w!("PositionPx"),
-            REG_BINARY.0,
-            Some(pos.as_ptr().cast()),
-            8,
-        )
-        .ok()
-    }
-}
 
 fn compute_taskbar_x(
     tb_left: i32,
@@ -1097,9 +967,10 @@ struct Shared {
     hwnd: HWND,
     model: RefCell<Model>,
     graphics: RefCell<Graphics>,
+    popover: RefCell<Option<PopoverWindow>>,
+    popover_sm: RefCell<PopoverStateMachine>,
     visible: Cell<bool>,
     fullscreen_hidden: Cell<bool>,
-    topmost: Cell<bool>,
     dpi: Cell<u32>,
     scale: Cell<u32>,
     count: Cell<u64>,
@@ -1107,11 +978,13 @@ struct Shared {
     moved: Cell<bool>,
     timer: Cell<bool>,
     taskbar_timer: Cell<bool>,
+    hover_enter_timer: Cell<bool>,
+    hover_leave_timer: Cell<bool>,
+    tracking_bar_leave: Cell<bool>,
     taskbar_offset_x: Cell<Option<i32>>,
     owner_taskbar: Cell<isize>,
     win_event_hook: Cell<isize>,
     taskbar_created_msg: Cell<u32>,
-    click_through: Cell<bool>,
     action_host: Cell<Option<(HWND, u32)>>,
     error: RefCell<Option<Error>>,
 }
@@ -1137,12 +1010,78 @@ impl Shared {
             }
         }
     }
-    fn sync_taskbar_owner(&self, taskbar: Option<HWND>) {
-        let want = if self.model.borrow().placement == DisplayPlacement::Taskbar {
-            taskbar.map_or(0, |h| h.0 as isize)
-        } else {
-            0
+    fn cancel_hover_enter_timer(&self) {
+        if self.hover_enter_timer.replace(false) {
+            unsafe {
+                let _ = KillTimer(self.hwnd, HOVER_ENTER_TIMER);
+            }
+        }
+    }
+    fn arm_hover_enter_timer(&self) {
+        self.cancel_hover_enter_timer();
+        if unsafe { SetTimer(self.hwnd, HOVER_ENTER_TIMER, HOVER_ENTER_DELAY_MS, None) } != 0 {
+            self.hover_enter_timer.set(true);
+        }
+    }
+    fn cancel_hover_leave_timer(&self) {
+        if self.hover_leave_timer.replace(false) {
+            unsafe {
+                let _ = KillTimer(self.hwnd, HOVER_LEAVE_TIMER);
+            }
+        }
+    }
+    fn arm_hover_leave_timer(&self) {
+        self.cancel_hover_leave_timer();
+        if unsafe { SetTimer(self.hwnd, HOVER_LEAVE_TIMER, HOVER_LEAVE_DELAY_MS, None) } != 0 {
+            self.hover_leave_timer.set(true);
+        }
+    }
+    fn hide_popover_window(&self) {
+        if let Some(pop) = self.popover.borrow().as_ref() {
+            pop.hide();
+        }
+    }
+    fn sync_popover(&self, sampled_at: i64, ensure_visible: bool) -> Result<Option<u32>> {
+        let (is_visible, is_pinned) = {
+            let sm = self.popover_sm.borrow();
+            (sm.is_visible(), sm.is_pinned())
         };
+        if !self.visible.get() || self.fullscreen_hidden.get() || !is_visible {
+            self.hide_popover_window();
+            return Ok(None);
+        }
+        let (pop_frame, pop_wake) = {
+            let model = self.model.borrow();
+            build_popover_frame(
+                model.snapshot.as_ref(),
+                model.ag,
+                model.theme,
+                model.lang,
+                is_pinned,
+                sampled_at,
+            )
+        };
+        if self.popover.borrow().is_none() {
+            *self.popover.borrow_mut() = Some(PopoverWindow::create(self.hwnd)?);
+        }
+        let anchor = window_rect(self.hwnd)?;
+        if let Some(pop) = self.popover.borrow().as_ref() {
+            pop.render_and_place(&pop_frame, anchor, self.effective_dpi(), ensure_visible)?;
+        }
+        Ok(pop_wake)
+    }
+    fn apply_popover_action(&self, action: PopoverAction) -> Result<()> {
+        match action {
+            PopoverAction::None => Ok(()),
+            PopoverAction::Hide => {
+                self.hide_popover_window();
+                Ok(())
+            }
+            PopoverAction::Show | PopoverAction::Update => self.render(),
+        }
+    }
+    fn sync_taskbar_owner(&self, taskbar: Option<HWND>) {
+        let want = taskbar.map_or(0, |h| h.0 as isize);
         if self.owner_taskbar.get() != want {
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, want);
@@ -1151,7 +1090,7 @@ impl Shared {
         }
     }
     fn update_taskbar_timer(&self) {
-        let want = self.visible.get() && self.model.borrow().placement == DisplayPlacement::Taskbar;
+        let want = self.visible.get();
         if want && !self.taskbar_timer.get() {
             if unsafe { SetTimer(self.hwnd, TASKBAR_GUARD, 1500, None) } != 0 {
                 self.taskbar_timer.set(true);
@@ -1203,46 +1142,25 @@ impl Shared {
         let y = tb.top + ((tb.bottom - tb.top) - height) / 2;
         Some((x, y, shown))
     }
-    fn apply_region_and_pos(&self, frame: &Frame, x: i32, y: i32) -> Result<()> {
+    fn apply_region_and_pos(&self, frame: &Frame, fallback_x: i32, fallback_y: i32) -> Result<()> {
         let (wd, hd, sw, sh, radius) = frame.layout_dip();
         let (width, height) = (self.px(wd), self.px(hd));
-        let (left, top) = if frame.placement == DisplayPlacement::Taskbar {
-            self.sync_taskbar_owner(taskbar_geometry().map(|g| g.0));
-            if let Some((tx, ty, _)) = self.compute_taskbar_pos(width, height) {
-                (tx, ty)
-            } else {
-                let area = work_area(RECT {
-                    left: x,
-                    top: y,
-                    right: x.saturating_add(width),
-                    bottom: y.saturating_add(height),
-                })?;
-                clamp_to_visible_monitors(x, y, width, height, &[area])
-            }
+        self.sync_taskbar_owner(taskbar_geometry().map(|g| g.0));
+        let (left, top) = if let Some((tx, ty, _)) = self.compute_taskbar_pos(width, height) {
+            (tx, ty)
         } else {
             let area = work_area(RECT {
-                left: x,
-                top: y,
-                right: x.saturating_add(width),
-                bottom: y.saturating_add(height),
+                left: fallback_x,
+                top: fallback_y,
+                right: fallback_x.saturating_add(width),
+                bottom: fallback_y.saturating_add(height),
             })?;
-            clamp_to_visible_monitors(x, y, width, height, &[area])
-        };
-        let insert_after = match frame.placement {
-            DisplayPlacement::Taskbar => HWND_TOPMOST,
-            DisplayPlacement::DesktopWidget => HWND_BOTTOM,
-            DisplayPlacement::Floating => {
-                if self.topmost.get() {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                }
-            }
+            clamp_to_visible_monitors(fallback_x, fallback_y, width, height, &[area])
         };
         unsafe {
             SetWindowPos(
                 self.hwnd,
-                insert_after,
+                HWND_TOPMOST,
                 left,
                 top,
                 width,
@@ -1265,59 +1183,8 @@ impl Shared {
         }
         Ok(())
     }
-    fn apply_exstyle(&self) -> Result<()> {
-        let placement = self.model.borrow().placement;
-        let transparent = self.click_through.get() && placement == DisplayPlacement::Floating;
-        let no_activate = placement != DisplayPlacement::Floating;
-        let taskbar = if placement == DisplayPlacement::Taskbar {
-            taskbar_geometry().map(|g| g.0)
-        } else {
-            None
-        };
-        self.sync_taskbar_owner(taskbar);
-        unsafe {
-            let hwnd = self.hwnd;
-            let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let flag_trans = WS_EX_TRANSPARENT.0 as isize;
-            let flag_noact = WS_EX_NOACTIVATE.0 as isize;
-            if transparent {
-                style |= flag_trans;
-            } else {
-                style &= !flag_trans;
-            }
-            if no_activate {
-                style |= flag_noact;
-            } else {
-                style &= !flag_noact;
-            }
-            SetLastError(ERROR_SUCCESS);
-            if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) == 0 && GetLastError() != ERROR_SUCCESS {
-                return Err(Error::from_win32());
-            }
-            let insert_after = match placement {
-                DisplayPlacement::Taskbar => HWND_TOPMOST,
-                DisplayPlacement::DesktopWidget => HWND_BOTTOM,
-                DisplayPlacement::Floating => {
-                    if self.topmost.get() {
-                        HWND_TOPMOST
-                    } else {
-                        HWND_NOTOPMOST
-                    }
-                }
-            };
-            SetWindowPos(
-                hwnd,
-                insert_after,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-            )
-        }
-    }
     fn guard_taskbar(&self) {
-        if !self.visible.get() || self.model.borrow().placement != DisplayPlacement::Taskbar {
+        if !self.visible.get() {
             return;
         }
         let (wd, hd) = self.model.borrow().frame(now_ms()).0.size_dip();
@@ -1328,6 +1195,7 @@ impl Shared {
         let visible_bar = geom.as_ref().is_some_and(|g| g.3);
         if should_hide || !visible_bar {
             if !self.fullscreen_hidden.replace(true) {
+                self.hide_popover_window();
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
@@ -1336,7 +1204,12 @@ impl Shared {
         }
         if let Some((x, y, _)) = self.compute_taskbar_pos(width, height) {
             let need_move = window_rect(self.hwnd)
-                .map(|r| r.left != x || r.top != y || (r.right - r.left) != width || (r.bottom - r.top) != height)
+                .map(|r| {
+                    r.left != x
+                        || r.top != y
+                        || (r.right - r.left) != width
+                        || (r.bottom - r.top) != height
+                })
                 .unwrap_or(true);
             let need_raise = geom
                 .as_ref()
@@ -1353,6 +1226,9 @@ impl Shared {
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
+                if self.popover_sm.borrow().is_pinned() {
+                    let _ = self.sync_popover(now_ms(), true);
+                }
             } else if need_move {
                 unsafe {
                     let _ = SetWindowPos(
@@ -1364,6 +1240,9 @@ impl Shared {
                         height,
                         SWP_NOACTIVATE,
                     );
+                }
+                if self.popover_sm.borrow().is_visible() {
+                    let _ = self.sync_popover(now_ms(), true);
                 }
             } else if need_raise {
                 unsafe {
@@ -1448,7 +1327,12 @@ impl Shared {
                 }
             }
         }
-        if let Some(delay) = wake {
+        let pop_wake = self.sync_popover(sampled_at, true)?;
+        let combined_wake = match (wake, pop_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(delay) = combined_wake {
             let deadline = sampled_at.saturating_add(delay.into());
             let delay = deadline.saturating_sub(now_ms()).clamp(1, i32::MAX.into()) as u32;
             if unsafe { SetTimer(self.hwnd, COUNTDOWN, delay, None) } == 0 {
@@ -1458,89 +1342,59 @@ impl Shared {
         }
         Ok(())
     }
-    fn layout(&self, x: i32, y: i32) -> Result<()> {
+    fn layout(&self, fallback_x: i32, fallback_y: i32) -> Result<()> {
         let (frame, _) = self.model.borrow().frame(now_ms());
-        self.apply_region_and_pos(&frame, x, y)?;
+        self.apply_region_and_pos(&frame, fallback_x, fallback_y)?;
         self.render()
     }
-    fn mode(&self, mode: OverlayMode) -> Result<()> {
-        self.model.borrow_mut().mode = mode;
-        let area = window_rect(self.hwnd)?;
-        self.layout(area.left, area.top)
-    }
     fn snap(&self) -> Result<()> {
-        let (placement, position) = {
-            let model = self.model.borrow();
-            (model.placement, model.taskbar_position)
-        };
+        let position = self.model.borrow().taskbar_position;
         let area = window_rect(self.hwnd)?;
-        if placement == DisplayPlacement::Taskbar {
-            if let Some((_, tb, tray, _)) = taskbar_geometry() {
-                let w = area.right - area.left;
-                let h = area.bottom - area.top;
-                let gap = self.px(8);
-                let pad = self.px(6);
-                let (_, min_x, max_x) = compute_taskbar_x(
-                    tb.left,
-                    tb.right,
-                    tray.map(|tr| tr.left),
-                    w,
-                    gap,
-                    pad,
-                    position,
-                    None,
-                );
-                let anchor_x = match position {
-                    TaskbarPosition::Left => min_x,
-                    TaskbarPosition::Right => max_x,
-                };
-                let mut x = area.left.clamp(min_x, max_x);
-                let y = tb.top + ((tb.bottom - tb.top) - h) / 2;
-                let snap_tol = self.px(12);
-                let next_offset = if (anchor_x - x).abs() <= snap_tol {
-                    x = anchor_x;
-                    None
-                } else {
-                    Some(x.saturating_sub(tb.left))
-                };
-                self.taskbar_offset_x.set(next_offset);
-                unsafe {
-                    SetWindowPos(
-                        self.hwnd,
-                        HWND_TOPMOST,
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
-                    )?;
-                }
-                self.post_action(OVERLAY_ACTION_MOVED);
-            }
-            return Ok(());
-        }
-        let work = work_area(area)?;
-        let snap = snap_to_work_area(area, work, self.px(10));
-        let (left, top) = clamp_to_visible_monitors(
-            snap.left,
-            snap.top,
-            area.right - area.left,
-            area.bottom - area.top,
-            &[work],
-        );
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
+        if let Some((_, tb, tray, _)) = taskbar_geometry() {
+            let w = area.right - area.left;
+            let h = area.bottom - area.top;
+            let gap = self.px(8);
+            let pad = self.px(6);
+            let (_, min_x, max_x) = compute_taskbar_x(
+                tb.left,
+                tb.right,
+                tray.map(|tr| tr.left),
+                w,
+                gap,
+                pad,
+                position,
                 None,
-                left,
-                top,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
+            );
+            let anchor_x = match position {
+                TaskbarPosition::Left => min_x,
+                TaskbarPosition::Right => max_x,
+            };
+            let mut x = area.left.clamp(min_x, max_x);
+            let y = tb.top + ((tb.bottom - tb.top) - h) / 2;
+            let snap_tol = self.px(12);
+            let next_offset = if (anchor_x - x).abs() <= snap_tol {
+                x = anchor_x;
+                None
+            } else {
+                Some(x.saturating_sub(tb.left))
+            };
+            self.taskbar_offset_x.set(next_offset);
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                )?;
+            }
+            self.post_action(OVERLAY_ACTION_MOVED);
+            if self.popover_sm.borrow().is_visible() {
+                let _ = self.sync_popover(now_ms(), true);
+            }
         }
-        save_position(left, top)?;
-        self.post_action(OVERLAY_ACTION_MOVED);
         Ok(())
     }
     fn drag_move(&self) -> Result<()> {
@@ -1555,19 +1409,17 @@ impl Shared {
             {
                 return Ok(());
             }
-            self.moved.set(true);
-            let placement = self.model.borrow().placement;
-            let (next_x, next_y) = if placement == DisplayPlacement::Taskbar {
-                (area.left.saturating_add(dx), area.top)
-            } else {
-                (area.left.saturating_add(dx), area.top.saturating_add(dy))
-            };
+            if !self.moved.replace(true) {
+                self.cancel_hover_enter_timer();
+                let action = self.popover_sm.borrow_mut().on_hide_hover_only();
+                self.apply_popover_action(action)?;
+            }
             unsafe {
                 SetWindowPos(
                     self.hwnd,
                     None,
-                    next_x,
-                    next_y,
+                    area.left.saturating_add(dx),
+                    area.top,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1579,18 +1431,8 @@ impl Shared {
     fn handle(&self, msg: u32, wp: WPARAM, lp: LPARAM) -> Result<Option<LRESULT>> {
         unsafe {
             match msg {
-                WM_MOUSEACTIVATE if self.model.borrow().placement != DisplayPlacement::Floating => {
+                WM_MOUSEACTIVATE => {
                     return Ok(Some(LRESULT(MA_NOACTIVATE as isize)));
-                }
-                WM_WINDOWPOSCHANGING
-                    if self.model.borrow().placement == DisplayPlacement::DesktopWidget =>
-                {
-                    if lp.0 != 0 {
-                        let info = &mut *(lp.0 as *mut WINDOWPOS);
-                        info.hwndInsertAfter = HWND_BOTTOM;
-                        info.flags &= !SWP_NOZORDER;
-                    }
-                    return Ok(Some(LRESULT(0)));
                 }
                 WM_DPICHANGED => {
                     self.dpi.set((wp.0 as u16 as u32).max(1));
@@ -1609,6 +1451,39 @@ impl Shared {
                 WM_TIMER if wp.0 == TASKBAR_GUARD => {
                     self.guard_taskbar();
                 }
+                WM_TIMER if wp.0 == HOVER_ENTER_TIMER => {
+                    self.cancel_hover_enter_timer();
+                    let action = self
+                        .popover_sm
+                        .borrow_mut()
+                        .on_hover_enter_timer(self.drag.get().is_some());
+                    self.apply_popover_action(action)?;
+                }
+                WM_TIMER if wp.0 == HOVER_LEAVE_TIMER => {
+                    self.cancel_hover_leave_timer();
+                    let in_zone = (|| -> bool {
+                        let mut cursor = POINT::default();
+                        if GetCursorPos(&mut cursor).is_err() {
+                            return false;
+                        }
+                        let Ok(bar_rect) = window_rect(self.hwnd) else {
+                            return false;
+                        };
+                        let pop_rect = self.popover.borrow().as_ref().and_then(PopoverWindow::rect);
+                        cursor_in_hover_zone(cursor, bar_rect, pop_rect, self.px(6))
+                    })();
+                    let action = self.popover_sm.borrow_mut().on_hover_leave_timer(in_zone);
+                    self.apply_popover_action(action)?;
+                }
+                WM_POPOVER_HOVER_ENTER => {
+                    self.cancel_hover_leave_timer();
+                    self.popover_sm.borrow_mut().on_popover_enter();
+                }
+                WM_POPOVER_HOVER_LEAVE => {
+                    if self.popover_sm.borrow_mut().on_popover_leave() {
+                        self.arm_hover_leave_timer();
+                    }
+                }
                 WM_LBUTTONDOWN => {
                     let mut point = POINT::default();
                     GetCursorPos(&mut point)?;
@@ -1616,23 +1491,43 @@ impl Shared {
                     self.moved.set(false);
                     SetCapture(self.hwnd);
                 }
-                WM_MOUSEMOVE if self.drag.get().is_some() => self.drag_move()?,
+                WM_MOUSEMOVE => {
+                    if self.drag.get().is_some() {
+                        self.drag_move()?;
+                    } else {
+                        if !self.tracking_bar_leave.replace(true) {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: self.hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                        }
+                        self.cancel_hover_leave_timer();
+                        if self.popover_sm.borrow_mut().on_bar_enter(false)
+                            && !self.hover_enter_timer.get()
+                        {
+                            self.arm_hover_enter_timer();
+                        }
+                    }
+                }
+                WM_MOUSELEAVE => {
+                    self.tracking_bar_leave.set(false);
+                    self.cancel_hover_enter_timer();
+                    if self.popover_sm.borrow_mut().on_bar_leave() {
+                        self.arm_hover_leave_timer();
+                    }
+                }
                 WM_LBUTTONUP if self.drag.take().is_some() => {
                     ReleaseCapture()?;
                     if self.moved.get() {
                         self.snap()?;
                     } else {
-                        let (frame, _) = self.model.borrow().frame(now_ms());
-                        let x = lp.0 as i16 as i32;
-                        let y = (lp.0 >> 16) as i16 as i32;
-                        if frame.placement == DisplayPlacement::Taskbar {
-                            self.post_action(OVERLAY_ACTION_OPEN_DETAIL);
-                        } else if let Some(action) = frame.footer_action(x, y, self.effective_dpi()) {
-                            if action == OVERLAY_ACTION_MODE_TOGGLED {
-                                self.mode(OverlayMode::CompactCapsule)?;
-                            }
-                            self.post_action(action);
-                        }
+                        self.cancel_hover_enter_timer();
+                        self.cancel_hover_leave_timer();
+                        let action = self.popover_sm.borrow_mut().on_bar_single_click();
+                        self.apply_popover_action(action)?;
                     }
                 }
                 WM_CAPTURECHANGED => {
@@ -1641,27 +1536,25 @@ impl Shared {
                     }
                 }
                 WM_LBUTTONDBLCLK => {
-                    let placement = self.model.borrow().placement;
-                    if placement == DisplayPlacement::Taskbar {
-                        self.post_action(OVERLAY_ACTION_OPEN_DETAIL);
-                    } else {
-                        let mode = self.model.borrow().mode.toggled();
-                        self.mode(mode)?;
-                        self.post_action(OVERLAY_ACTION_MODE_TOGGLED);
-                    }
+                    self.cancel_hover_enter_timer();
+                    self.cancel_hover_leave_timer();
+                    let action = self.popover_sm.borrow_mut().on_bar_double_click();
+                    self.apply_popover_action(action)?;
+                    self.post_action(OVERLAY_ACTION_OPEN_DETAIL);
                 }
                 WM_RBUTTONUP => {
+                    self.cancel_hover_enter_timer();
+                    let action = self.popover_sm.borrow_mut().on_hide_hover_only();
+                    self.apply_popover_action(action)?;
                     self.post_action(OVERLAY_ACTION_CONTEXT_MENU);
-                }
-                WM_NCHITTEST
-                    if self.click_through.get()
-                        && self.model.borrow().placement == DisplayPlacement::Floating =>
-                {
-                    return Ok(Some(LRESULT(HTTRANSPARENT as isize)));
                 }
                 WM_CLOSE => {
                     self.visible.set(false);
                     self.cancel_timer();
+                    self.cancel_hover_enter_timer();
+                    self.cancel_hover_leave_timer();
+                    let _ = self.popover_sm.borrow_mut().on_force_hide();
+                    self.hide_popover_window();
                     self.update_taskbar_timer();
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
@@ -1677,6 +1570,7 @@ impl Shared {
         }
     }
 }
+
 unsafe extern "system" fn foreground_hook_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -1713,11 +1607,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
+
 pub struct OverlayWindow {
     state: Rc<Shared>,
 }
 impl OverlayWindow {
-    pub fn create(mode: OverlayMode, position: Option<(i32, i32)>) -> Result<Self> {
+    pub fn create() -> Result<Self> {
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
             let app_icon = LoadImageW(
@@ -1742,17 +1637,15 @@ impl OverlayWindow {
             if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(Error::from_win32());
             }
-            let (x, y) = position.or_else(saved_position).unwrap_or((48, 48));
-            let (width, height) = mode.size_dip();
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 CLASS,
                 w!("TokenPulse"),
                 WS_POPUP,
-                x,
-                y,
-                width,
-                height,
+                0,
+                0,
+                298,
+                38,
                 None,
                 None,
                 instance,
@@ -1760,14 +1653,12 @@ impl OverlayWindow {
             )?;
             let state = Rc::new(Shared {
                 hwnd,
-                model: RefCell::new(Model {
-                    mode,
-                    ..Default::default()
-                }),
+                model: RefCell::new(Model::default()),
                 graphics: RefCell::default(),
+                popover: RefCell::new(None),
+                popover_sm: RefCell::new(PopoverStateMachine::default()),
                 visible: Cell::new(false),
                 fullscreen_hidden: Cell::new(false),
-                topmost: Cell::new(true),
                 dpi: Cell::new(GetDpiForWindow(hwnd).max(1)),
                 scale: Cell::new(100),
                 count: Cell::new(0),
@@ -1775,11 +1666,13 @@ impl OverlayWindow {
                 moved: Cell::new(false),
                 timer: Cell::new(false),
                 taskbar_timer: Cell::new(false),
+                hover_enter_timer: Cell::new(false),
+                hover_leave_timer: Cell::new(false),
+                tracking_bar_leave: Cell::new(false),
                 taskbar_offset_x: Cell::new(None),
                 owner_taskbar: Cell::new(0),
                 win_event_hook: Cell::new(0),
                 taskbar_created_msg: Cell::new(RegisterWindowMessageW(w!("TaskbarCreated"))),
-                click_through: Cell::new(false),
                 action_host: Cell::new(None),
                 error: RefCell::default(),
             });
@@ -1788,7 +1681,7 @@ impl OverlayWindow {
                     .insert(hwnd.0 as usize, Rc::downgrade(&state))
             });
             let window = Self { state };
-            window.state.layout(x, y)?;
+            window.state.layout(0, 0)?;
             Ok(window)
         }
     }
@@ -1797,10 +1690,6 @@ impl OverlayWindow {
     }
     pub fn set_action_host(&self, host: HWND, message: u32) {
         self.state.action_host.set(Some((host, message)));
-    }
-    pub fn position(&self) -> Result<(i32, i32)> {
-        let area = window_rect(self.hwnd())?;
-        Ok((area.left, area.top))
     }
     pub fn taskbar_offset_x(&self) -> Option<i32> {
         self.state.taskbar_offset_x.get()
@@ -1817,9 +1706,7 @@ impl OverlayWindow {
             prev != position
         };
         let offset_changed = self.state.taskbar_offset_x.replace(offset_x) != offset_x;
-        if (pos_changed || offset_changed)
-            && self.state.model.borrow().placement == DisplayPlacement::Taskbar
-        {
+        if pos_changed || offset_changed {
             self.state.layout(0, 0)?;
         }
         Ok(())
@@ -1840,26 +1727,11 @@ impl OverlayWindow {
             self.hide();
             return Err(err);
         }
-        let placement = self.state.model.borrow().placement;
-        let hide_for_fs = placement == DisplayPlacement::Taskbar && fullscreen_active();
-        if hide_for_fs {
+        if fullscreen_active() {
             self.state.fullscreen_hidden.set(true);
         } else {
             unsafe {
                 let _ = ShowWindow(self.hwnd(), SW_SHOWNOACTIVATE);
-            }
-            if placement == DisplayPlacement::DesktopWidget {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd(),
-                        HWND_BOTTOM,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                }
             }
         }
         self.state.update_taskbar_timer();
@@ -1869,6 +1741,10 @@ impl OverlayWindow {
         self.state.visible.set(false);
         self.state.fullscreen_hidden.set(false);
         self.state.cancel_timer();
+        self.state.cancel_hover_enter_timer();
+        self.state.cancel_hover_leave_timer();
+        let _ = self.state.popover_sm.borrow_mut().on_force_hide();
+        self.state.hide_popover_window();
         self.state.update_taskbar_timer();
         unsafe {
             let _ = ShowWindow(self.hwnd(), SW_HIDE);
@@ -1889,27 +1765,6 @@ impl OverlayWindow {
         }
         self.state.render()
     }
-    pub fn set_placement(&self, placement: DisplayPlacement) -> Result<()> {
-        let changed = {
-            let mut model = self.state.model.borrow_mut();
-            let prev = model.placement;
-            model.placement = placement;
-            prev != placement
-        };
-        self.state.apply_exstyle()?;
-        self.state.update_taskbar_timer();
-        if changed {
-            let (left, top) = if placement == DisplayPlacement::Taskbar {
-                (0, 0)
-            } else {
-                saved_position().unwrap_or_else(|| self.position().unwrap_or((48, 48)))
-            };
-            self.state.layout(left, top)?;
-        } else {
-            self.state.render()?;
-        }
-        Ok(())
-    }
     pub fn set_theme(&self, theme: Theme) -> Result<()> {
         self.state.model.borrow_mut().theme = theme;
         self.state.render()
@@ -1918,42 +1773,13 @@ impl OverlayWindow {
         self.state.model.borrow_mut().lang = language;
         self.state.render()
     }
-    pub fn set_mode(&self, mode: OverlayMode) -> Result<()> {
-        self.state.mode(mode)
-    }
     pub fn set_scale(&self, percent: u32) -> Result<()> {
         self.state.scale.set(percent.clamp(50, 200));
-        let (left, top) = self.position()?;
-        self.state.layout(left, top)
+        self.state.layout(0, 0)
     }
     pub fn set_opacity(&self, percent: u32) -> Result<()> {
         self.state.model.borrow_mut().opacity = percent.clamp(30, 100);
         self.state.render()
-    }
-    pub fn set_topmost(&self, enabled: bool) -> Result<()> {
-        self.state.topmost.set(enabled);
-        if self.state.model.borrow().placement != DisplayPlacement::Floating {
-            return Ok(());
-        }
-        unsafe {
-            SetWindowPos(
-                self.hwnd(),
-                if enabled {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                },
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            )
-        }
-    }
-    pub fn set_click_through(&self, enabled: bool) -> Result<()> {
-        self.state.click_through.set(enabled);
-        self.state.apply_exstyle()
     }
     pub fn destroy(self) {
         drop(self)
@@ -1962,6 +1788,9 @@ impl OverlayWindow {
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
         self.state.cancel_timer();
+        self.state.cancel_hover_enter_timer();
+        self.state.cancel_hover_leave_timer();
+        self.state.popover.borrow_mut().take();
         if self.state.taskbar_timer.replace(false) {
             unsafe {
                 let _ = KillTimer(self.hwnd(), TASKBAR_GUARD);
@@ -1995,12 +1824,13 @@ impl Drop for OverlayWindow {
 mod tests {
     use super::*;
     use tokenpulse_core_domain::dto::{PrivacyBadge, QuotaBarDto};
+
     fn model() -> Model {
         Model {
-            placement: DisplayPlacement::Floating,
-            mode: OverlayMode::ExpandedCard,
             snapshot: Some(OverlaySnapshotDto {
                 protocol_version: 1,
+                codex_enabled: true,
+                antigravity_enabled: true,
                 codex: vec![QuotaBarDto {
                     target_label: "local".into(),
                     period_kind: QuotaPeriodKind::FiveHour,
@@ -2018,6 +1848,11 @@ mod tests {
                 antigravity: vec![],
                 today_tokens: Some(0),
                 today_coverage: Coverage::Complete,
+                codex_today_tokens: Some(0),
+                codex_today_coverage: Coverage::Complete,
+                antigravity_today_tokens: None,
+                antigravity_today_coverage: Coverage::Unknown,
+                today_models: vec![],
                 cache_hit_ratio: None,
                 latest_turn_cache_hit_ratio: Some(0.35),
                 privacy_badge: PrivacyBadge::LocalOnly,
@@ -2026,18 +1861,21 @@ mod tests {
             ..Default::default()
         }
     }
+
     #[test]
     fn minute_boundary_and_expiry() {
         let model = model();
         let (first, delay) = model.frame(100);
         assert_eq!(delay, Some(60_000));
-        assert!(first.bars[0].caption(Language::EnUs).starts_with("75% · 2 min"));
+        assert_eq!(first.taskbar_slots[1].headline(Language::EnUs), "75% · 2 min");
         assert!(!dirty(Some(&first), &model.frame(60_099).0));
         assert!(dirty(Some(&first), &model.frame(60_100).0));
         let (expired, delay) = model.frame(120_100);
-        assert_eq!(expired.bars[0], Quota::Expired);
+        assert_eq!(expired.taskbar_slots[1].five_hour, Quota::Expired);
+        assert_eq!(expired.taskbar_slots[1].headline(Language::EnUs), "Expired");
         assert_eq!(delay, None);
     }
+
     #[test]
     fn pro_plan_hides_five_hour_and_formats_days_hours() {
         let mut model = model();
@@ -2056,83 +1894,193 @@ mod tests {
             source_device_name: None,
         }];
         let (frame, delay) = model.frame(100);
-        assert!(frame.hide_five_hour);
-        assert_eq!(frame.bars[0], Quota::Missing);
-        assert_eq!(frame.size_dip(), (332, frame.footer_top_dip() + 32));
+        let gpt = &frame.taskbar_slots[1];
+        assert!(gpt.hide_five_hour);
+        assert_eq!(gpt.five_hour, Quota::Missing);
         assert_eq!(delay, Some(HOUR_MS as u32));
-        assert!(frame.bars[1].caption(Language::ZhCn).starts_with("92% · 6天11时后"));
-        assert!(frame.bars[1].caption(Language::EnUs).starts_with("92% · 6d 11h"));
+        assert_eq!(gpt.headline(Language::ZhCn), "92% · 6天11时");
+        assert_eq!(gpt.headline(Language::EnUs), "92% · 6d 11h");
         assert!(is_pro_plan(Some("pro")));
         assert!(is_pro_plan(Some("prolite")));
         assert!(!is_pro_plan(Some("plus")));
     }
+
     #[test]
-    fn context_and_usage_rows_move_footer_hit_area() {
-        let mut frame = model().frame(100).0;
-        let top = frame.footer_top_dip();
-        frame.context = Some((30, 100, 10, 20, true));
-        frame.ag_rows.push(("Gemini".into(), frame.bars[0].clone(), None));
-        assert_eq!(frame.footer_top_dip(), top + 62 + 38 - 24);
-        let y = OverlayGeometry::dip_to_px(frame.footer_top_dip(), 144);
-        assert_eq!(frame.footer_action(20, y - 1, 144), None);
-        assert_eq!(frame.footer_action(248, y, 144), Some(OVERLAY_ACTION_OPEN_DETAIL));
-        assert_eq!(frame.footer_action(249, y, 144), Some(OVERLAY_ACTION_MODE_TOGGLED));
-        assert_eq!(frame.size_dip(), (332, frame.footer_top_dip() + 32));
-    }
-    #[test]
-    fn small_rings_fall_back_to_live_antigravity_quota() {
+    fn taskbar_antigravity_slot_never_mixes_windows_across_groups() {
         let mut model = model();
-        let snapshot = model.snapshot.as_mut().unwrap();
-        snapshot.antigravity = std::mem::take(&mut snapshot.codex);
-        model.mode = OverlayMode::CompactCapsule;
-        for placement in [DisplayPlacement::Floating, DisplayPlacement::Taskbar] {
-            model.placement = placement;
-            assert_eq!(model.frame(100).0.bars[0].percent(), "75%");
-        }
-    }
-    #[test]
-    fn small_rings_never_pair_windows_from_different_groups_or_models() {
-        let mut model = model();
-        model.mode = OverlayMode::CompactCapsule;
         let dto = model.snapshot.as_mut().unwrap();
         let mut five_hour = dto.codex.pop().unwrap();
         five_hour.target_label = "Gemini".into();
         let mut weekly = five_hour.clone();
         weekly.period_kind = QuotaPeriodKind::Weekly;
         weekly.state = QuotaWindowState::Active {
-            used_pct: 100., remaining_pct: 0., resets_in_ms: Some(1000),
+            used_pct: 100.,
+            remaining_pct: 0.,
+            resets_in_ms: Some(1000),
         };
-        let mut single_model = five_hour.clone();
-        single_model.target_label = "another model".into();
-        single_model.period_kind = QuotaPeriodKind::Unknown(None);
-        for placement in [DisplayPlacement::Floating, DisplayPlacement::Taskbar] {
-            model.placement = placement;
-            for (rows, expected) in [
-                (vec![single_model.clone()], ["—", "—"]),
-                (vec![single_model.clone(), weekly.clone()], ["—", "0%"]),
-                (vec![five_hour.clone(), weekly.clone(), single_model.clone()], ["75%", "0%"]),
-                (vec![five_hour.clone(), QuotaBarDto { target_label: "Claude".into(), ..weekly.clone() }], ["—", "—"]),
-            ] {
-                model.snapshot.as_mut().unwrap().antigravity = rows;
-                assert_eq!(model.frame(100).0.bars.map(|bar| bar.percent()), expected);
-            }
-        }
+        dto.antigravity = vec![
+            five_hour,
+            QuotaBarDto {
+                target_label: "Claude".into(),
+                ..weekly
+            },
+        ];
+        let ag_slot = &model.frame(100).0.taskbar_slots[0];
+        assert_eq!(ag_slot.provider, TaskbarProvider::Antigravity);
+        assert!(
+            matches!(
+                (&ag_slot.five_hour, &ag_slot.weekly),
+                (Quota::Missing, Quota::Active { .. }) | (Quota::Active { .. }, Quota::Missing)
+            ),
+            "must never pair 5h from Gemini with weekly from Claude: {ag_slot:?}"
+        );
     }
+
     #[test]
-    fn invisible_fields_and_formatting() {
+    fn taskbar_dual_provider_slots_and_single_ring_rules() {
         let mut model = model();
-        model.mode = OverlayMode::CompactCapsule;
-        let (first, delay) = model.frame(100);
-        assert_eq!(delay, Some(120_000));
-        model.ag = Some(800);
-        assert!(!dirty(Some(&first), &model.frame(60_100).0));
-        assert_eq!((first.latest.as_str(), first.today.as_str()), ("35%", "0"));
+        let snap = model.snapshot.as_mut().unwrap();
+        snap.codex = vec![
+            QuotaBarDto {
+                target_label: "Primary".into(),
+                period_kind: QuotaPeriodKind::FiveHour,
+                state: QuotaWindowState::Active {
+                    used_pct: 22.,
+                    remaining_pct: 78.,
+                    resets_in_ms: Some(2 * HOUR_MS + 15 * 60_000),
+                },
+                observed_at_ms: Some(100),
+                account_confirmed: true,
+                source_device_name: None,
+            },
+            QuotaBarDto {
+                target_label: "Primary".into(),
+                period_kind: QuotaPeriodKind::Weekly,
+                state: QuotaWindowState::Active {
+                    used_pct: 36.,
+                    remaining_pct: 64.,
+                    resets_in_ms: Some(4 * DAY_MS + 6 * HOUR_MS),
+                },
+                observed_at_ms: Some(100),
+                account_confirmed: true,
+                source_device_name: None,
+            },
+        ];
+        snap.codex_today_tokens = Some(1_250_000);
+        snap.codex_today_coverage = Coverage::Complete;
+        snap.antigravity = vec![
+            QuotaBarDto {
+                target_label: "5h".into(),
+                period_kind: QuotaPeriodKind::FiveHour,
+                state: QuotaWindowState::TokenWindow {
+                    total_tokens: 99_000,
+                    request_count: 5,
+                    window_label: "5h".into(),
+                },
+                observed_at_ms: Some(100),
+                account_confirmed: false,
+                source_device_name: None,
+            },
+            QuotaBarDto {
+                target_label: "Gemini Models".into(),
+                period_kind: QuotaPeriodKind::Weekly,
+                state: QuotaWindowState::Active {
+                    used_pct: 12.,
+                    remaining_pct: 88.,
+                    resets_in_ms: Some(3 * DAY_MS + 5 * HOUR_MS),
+                },
+                observed_at_ms: Some(100),
+                account_confirmed: false,
+                source_device_name: None,
+            },
+        ];
+        snap.antigravity_today_tokens = Some(45_200);
+        snap.antigravity_today_coverage = Coverage::Partial;
+
+        let (frame, delay) = model.frame(100);
+        assert_eq!(frame.size_dip(), (298, 38));
+        assert_eq!(delay, Some(60_000));
+        assert_eq!(frame.taskbar_slots.len(), 2);
+
+        let ag = &frame.taskbar_slots[0];
+        assert_eq!(ag.provider, TaskbarProvider::Antigravity);
+        assert!(
+            ag.hide_five_hour,
+            "TokenWindow must be ignored so weekly-only AG renders single ring"
+        );
+        assert_eq!(ag.headline(Language::ZhCn), "88% · 3天5时");
+        assert_eq!(ag.subline(Language::ZhCn), "今日 ≥45.2K");
+
+        let gpt = &frame.taskbar_slots[1];
+        assert_eq!(gpt.provider, TaskbarProvider::Gpt);
+        assert!(!gpt.hide_five_hour);
+        assert_eq!(gpt.headline(Language::ZhCn), "78% · 2时15分");
+        assert_eq!(gpt.headline(Language::EnUs), "78% · 2h 15m");
+        assert_eq!(gpt.subline(Language::ZhCn), "今日 1.2M");
+
+        model.snapshot.as_mut().unwrap().codex[0].state = QuotaWindowState::AwaitingNewActivity {
+            last_used_pct: Some(100.),
+            expired_at_ms: 100,
+        };
+        let (fallback_frame, _) = model.frame(100);
+        let gpt2 = &fallback_frame.taskbar_slots[1];
+        assert!(!gpt2.hide_five_hour);
+        assert_eq!(gpt2.five_hour, Quota::Expired);
+        assert_eq!(gpt2.headline(Language::ZhCn), "64% · 4天6时");
+    }
+
+    #[test]
+    fn taskbar_collapses_disabled_provider_and_handles_low_quota_tones() {
+        let mut model = model();
+        {
+            let snap = model.snapshot.as_mut().unwrap();
+            snap.antigravity_enabled = false;
+            snap.codex_plan_type = Some("pro".into());
+            snap.codex = vec![QuotaBarDto {
+                target_label: "Primary".into(),
+                period_kind: QuotaPeriodKind::Weekly,
+                state: QuotaWindowState::Active {
+                    used_pct: 92.,
+                    remaining_pct: 8.,
+                    resets_in_ms: Some(40 * 60_000),
+                },
+                observed_at_ms: Some(100),
+                account_confirmed: true,
+                source_device_name: None,
+            }];
+        }
+        let frame = model.frame(100).0;
+        assert_eq!(frame.size_dip(), (152, 38));
+        assert_eq!(frame.taskbar_slots.len(), 1);
+        let slot = &frame.taskbar_slots[0];
+        assert_eq!(slot.provider, TaskbarProvider::Gpt);
+        assert!(slot.hide_five_hour);
+        let dark = ThemePalette::for_theme(Theme::Dark);
+        assert_eq!(slot.headline_color(&dark), dark.danger);
+        assert_eq!(slot.weekly.tone(dark.ring_gpt_primary, &dark), dark.danger);
+        assert_eq!(slot.provider.brand_color(&dark), dark.ring_gpt_primary);
+
+        model.snapshot.as_mut().unwrap().codex_enabled = false;
+        let fallback = model.frame(100).0;
+        assert_eq!(fallback.size_dip(), (152, 38));
+        assert_eq!(fallback.taskbar_slots.len(), 1);
+        assert_eq!(fallback.taskbar_slots[0].provider, TaskbarProvider::Antigravity);
+    }
+
+    #[test]
+    fn formatting_helpers() {
         assert_eq!(count(None), "—");
         assert_eq!(count(Some(1_250_000)), "1.2M");
-        assert_eq!(ratio(Some(f64::NAN)), "—");
-        assert_eq!(format_reset_duration(3 * HOUR_MS + 15 * 60_000, Language::ZhCn), "3时15分");
-        assert_eq!(format_reset_duration(2 * DAY_MS + 5 * HOUR_MS, Language::EnUs), "2d 5h");
+        assert_eq!(
+            format_reset_duration(3 * HOUR_MS + 15 * 60_000, Language::ZhCn),
+            "3时15分"
+        );
+        assert_eq!(
+            format_reset_duration(2 * DAY_MS + 5 * HOUR_MS, Language::EnUs),
+            "2d 5h"
+        );
     }
+
     #[test]
     fn taskbar_position_left_right_and_offset_clamping() {
         let (x_right, min_x, max_x) =
@@ -2175,26 +2123,25 @@ mod tests {
         );
         assert_eq!(x_clamped_high, 1592);
     }
+
     #[test]
     #[ignore = "requires a composited Windows desktop"]
     fn desktop_dirty_check() -> Result<()> {
-        let window = OverlayWindow::create(OverlayMode::CompactCapsule, Some((30, 30)))?;
+        let window = OverlayWindow::create()?;
         window.set_theme(Theme::Dark)?;
         window.show()?;
         let count = window.present_commit_count();
         window.set_theme(Theme::Dark)?;
         window.set_opacity(90)?;
         assert_eq!(window.present_commit_count(), count);
-        window.set_mode(OverlayMode::ExpandedCard)?;
-        assert_eq!(window.present_commit_count(), count + 1);
         window.hide();
         window.set_language(Language::EnUs)?;
-        assert_eq!(window.present_commit_count(), count + 1);
+        assert_eq!(window.present_commit_count(), count);
         window.show()?;
-        assert_eq!(window.present_commit_count(), count + 2);
+        assert_eq!(window.present_commit_count(), count + 1);
         window.set_opacity(10)?;
-        window.set_opacity(30)?;
-        assert_eq!(window.present_commit_count(), count + 3);
+        window.set_opacity(95)?;
+        assert_eq!(window.present_commit_count(), count + 2);
         let suggested = window_rect(window.hwnd())?;
         let changed_dpi = if window.state.dpi.get() == 144 {
             192
@@ -2210,14 +2157,15 @@ mod tests {
             );
         }
         assert!(window.take_event_error().is_none());
-        assert_eq!(window.present_commit_count(), count + 4);
+        assert_eq!(window.present_commit_count(), count + 3);
         Ok(())
     }
+
     #[test]
     #[ignore = "requires a composited Windows desktop"]
     fn desktop_expiry_then_idle() -> Result<()> {
         use std::time::{Duration, Instant};
-        let window = OverlayWindow::create(OverlayMode::CompactCapsule, Some((50, 50)))?;
+        let window = OverlayWindow::create()?;
         window.show()?;
         let mut dto = model().snapshot.unwrap();
         dto.updated_at_ms = now_ms();
@@ -2232,8 +2180,6 @@ mod tests {
         let baseline = window.present_commit_count();
         window.update_snapshot(dto)?;
         assert_eq!(window.present_commit_count(), baseline);
-        window.set_click_through(true)?;
-        window.set_click_through(false)?;
         let pump = |duration| {
             let start = Instant::now();
             while start.elapsed() < duration {

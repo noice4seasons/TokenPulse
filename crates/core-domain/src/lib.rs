@@ -352,7 +352,6 @@ mod tests {
         assert!(c.antigravity.enabled);
         assert!(!c.auto_update);
         assert!(!c.refresh_pricing_on_startup);
-        assert_eq!(c.display_placement, DisplayPlacement::Taskbar);
         assert_eq!(c.taskbar_position, TaskbarPosition::Right);
         assert_eq!(c.antigravity.poll_interval_secs, 90);
         for (n, expected) in [(0, (30, 60, 0, 1)), (u32::MAX, (100, 300, 100, 1440))] {

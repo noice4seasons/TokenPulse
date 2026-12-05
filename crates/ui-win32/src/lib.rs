@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod overlay;
+mod popover;
 pub mod power;
 pub mod tokens;
 pub mod tray;
@@ -7,7 +8,7 @@ pub use autostart::*;
 pub use overlay::*;
 pub use power::*;
 pub use tokenpulse_core_domain::{
-    config::{DisplayPlacement, Language, TaskbarPosition, Theme},
+    config::{Language, TaskbarPosition, Theme},
     dto::OverlaySnapshotDto,
 };
 pub use tokens::*;
