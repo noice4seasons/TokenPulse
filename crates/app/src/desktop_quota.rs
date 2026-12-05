@@ -448,6 +448,7 @@ pub enum Change {
     None,
     Clear,
     Failed,
+    Unavailable,
     Snapshot(String, Vec<QuotaObservation>),
 }
 #[derive(Default)]
@@ -524,6 +525,17 @@ impl Monitor {
     }
     pub fn tick(&mut self, at: i64) -> Change {
         unsafe { self.sample(at) }
+    }
+    fn unavailable(&mut self, chat: Option<&String>, ready: Option<i64>) -> Change {
+        self.attempts += 1;
+        self.retry = Some(Instant::now() + Duration::from_secs(5));
+        if self.attempts < 3 {
+            return Change::Failed;
+        }
+        self.startup = false;
+        self.attempts = 0;
+        self.consume(chat, ready);
+        Change::Unavailable
     }
     unsafe fn sample(&mut self, at: i64) -> Change {
         let fg = GetForegroundWindow();
@@ -630,16 +642,7 @@ impl Monitor {
                 self.consume(route.chat.as_ref(), ready);
                 Change::Snapshot(self.key.clone(), rows)
             }
-            Capture::Unavailable => {
-                self.attempts += 1;
-                self.retry = Some(Instant::now() + Duration::from_secs(5));
-                if self.attempts >= 3 {
-                    self.startup = false;
-                    self.attempts = 0;
-                    self.consume(route.chat.as_ref(), ready);
-                }
-                Change::Failed
-            }
+            Capture::Unavailable => self.unavailable(route.chat.as_ref(), ready),
         }
     }
 }
@@ -740,6 +743,18 @@ mod tests {
         assert!(m.retry.is_none() && m.attempts == 0 && m.observed);
         assert_eq!(m.next_entry(None), Some(Entry::Usage));
         assert_eq!(m.next_entry(Some(3)), Some(Entry::Usage));
+    }
+    #[test]
+    fn unavailable_is_terminal_only_after_the_last_retry() {
+        let mut monitor = Monitor::default();
+        monitor.observed = true;
+        monitor.request_usage();
+        assert!(matches!(monitor.unavailable(None, None), Change::Failed));
+        assert!(matches!(monitor.unavailable(None, None), Change::Failed));
+        assert_eq!(monitor.next_entry(None), Some(Entry::Usage));
+        assert!(matches!(monitor.unavailable(None, None), Change::Unavailable));
+        assert_eq!(monitor.next_entry(None), None);
+        assert!(monitor.observed);
     }
     #[test]
     fn repeat_events_coalesce_without_consuming_another_chat() {

@@ -5,7 +5,7 @@ use crate::{
         claim_device, restore_device, retire_device, sync_folder_once, validate_sync_root,
         verify_claim_candidate, SyncRuntimeState,
     },
-    pipeline::{sync_antigravity_once, sync_codex_once, ScanScope, StatusLineCache},
+    pipeline::{sync_antigravity_once, sync_codex_once, ScanScope, StatusLineCache, SyncSummary},
     single_instance::{activate_message_id, InstanceGuard},
 };
 use std::{
@@ -94,6 +94,9 @@ impl Gate {
     fn begin(&self) -> Option<(CancelToken, Arc<AtomicBool>)> {
         let flag = self.sql_cancel.lock().unwrap();
         self.ctl.active_token().map(|token| (token, flag.clone()))
+    }
+    fn manual_refresh(&self) -> Option<Work> {
+        self.ctl.active_token().map(Work::ManualRefresh)
     }
     fn interrupt(&self, change: impl FnOnce(&CancellationController)) {
         let mut flag = self.sql_cancel.lock().unwrap();
@@ -401,7 +404,7 @@ fn dashboard(
         .query_merged_latest_turn_cache_ratio(filter.provider, scope.clone(), now)
         .map_err(err)?;
     let daily_heatmap = store
-        .query_merged_daily_heatmap(now, 30, calendar(), filter.provider, scope)
+        .query_merged_daily_heatmap(now, 365, calendar(), filter.provider, scope)
         .map_err(err)?;
     let mut devices = store
         .query_device_summaries(
@@ -445,14 +448,87 @@ fn dashboard(
     })
 }
 
+#[derive(Clone, Copy, Default)]
+enum QuotaStatus {
+    #[default]
+    None,
+    Waiting,
+    Unavailable,
+    SaveFailed,
+}
+
+impl QuotaStatus {
+    fn message(self, zh: bool) -> Option<&'static str> {
+        match (self, zh) {
+            (Self::None, _) => None,
+            (Self::Waiting, true) => Some("请切回 Antigravity 窗口并暂停输入几秒，以读取桌面额度。"),
+            (Self::Waiting, false) => Some("Switch to Antigravity and pause input briefly to read desktop quota."),
+            (Self::Unavailable, true) => Some("多次尝试后仍未能识别桌面额度，已有观测值会保留。"),
+            (Self::Unavailable, false) => Some("Desktop quota could not be read after several attempts. Any previous reading is retained."),
+            (Self::SaveFailed, true) => Some("桌面额度保存失败，已有观测值会保留。"),
+            (Self::SaveFailed, false) => Some("Desktop quota could not be saved. Any previous reading is retained."),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RefreshResult {
+    updated: bool,
+    codex_error: bool,
+    ag_error: bool,
+    sync_error: bool,
+    display_error: bool,
+    quota: QuotaStatus,
+}
+
+impl RefreshResult {
+    fn record_scan(&mut self, scan: &SyncSummary, provider: ProviderId) {
+        self.updated |= scan.committed_entries > 0 || scan.observations_written;
+        let partial = scan.file_errors > 0 || scan.files_with_gaps > 0 || scan.skipped_stale > 0;
+        match provider {
+            ProviderId::Codex => self.codex_error |= partial,
+            ProviderId::Antigravity => self.ag_error |= partial,
+        }
+    }
+
+    fn message(&self, zh: bool) -> String {
+        let mut parts = Vec::new();
+        if self.updated {
+            parts.push(if zh { "已刷新，数据已更新。" } else { "Refreshed. Data updated." });
+        } else if !self.codex_error && !self.ag_error {
+            parts.push(if zh { "已检查，暂无新记录。" } else { "Checked. No new records." });
+        }
+        if self.codex_error {
+            parts.push(if zh { "部分 Codex 日志未能读取。" } else { "Some Codex logs could not be read." });
+        }
+        if self.ag_error {
+            parts.push(if zh { "部分 Antigravity 日志未能读取。" } else { "Some Antigravity logs could not be read." });
+        }
+        if self.sync_error {
+            parts.push(if zh { "多设备同步未完成。" } else { "Device sync did not finish." });
+        }
+        if self.display_error {
+            parts.push(if zh { "部分界面未能更新。" } else { "Some views could not be updated." });
+        }
+        parts.extend(self.quota.message(zh));
+        parts.join(if zh { "" } else { " " })
+    }
+}
+
+enum Feedback {
+    Background,
+    Manual(RefreshResult),
+    QuotaFailure(QuotaStatus),
+}
+
 enum Read {
     Initial,
-    Snapshot(CancelToken, Arc<AtomicBool>),
+    Snapshot(CancelToken, Arc<AtomicBool>, Feedback),
     Detail(u64, Filter, Option<ExportFormat>, Arc<AtomicBool>),
     Stop,
 }
 enum Work {
-    ManualRefresh,
+    ManualRefresh(CancelToken),
     Watch(WatchEvent),
     Refresh { full: bool },
     SyncNow,
@@ -472,7 +548,7 @@ impl From<WatchEvent> for Work {
 }
 enum Event {
     Cached(Box<Frame>),
-    Synced(CancelToken, Box<Frame>),
+    Synced(CancelToken, AppResult<Box<Frame>>, Feedback),
     SyncSeqAdvanced,
     DriveSetup(AppResult<Option<(String,String)>>),
     DriveStatus,
@@ -564,7 +640,7 @@ fn read_loop(
         let mut sync = sync_shared.lock().unwrap().clone();
         match &job {
             Read::Stop => break,
-            Read::Snapshot(token, _) if token.is_cancelled() => continue,
+            Read::Snapshot(token, ..) if token.is_cancelled() => continue,
             Read::Detail(_, _, _, flag) if flag.load(Ordering::Acquire) => continue,
             _ => {}
         }
@@ -578,13 +654,14 @@ fn read_loop(
             _ => true,
         };
         if !ag_enabled || gate.ctl.active_token().is_none() { sync.desktop_key = None; }
+        let mut quota_written = false;
         if ag_enabled && uses_local_quotas {
             // The file is already the producer's local cache. On open or on the
             // existing polling tick only decode it again if its revision changed.
             let running = gate.ctl.active_token().is_some();
             if running {
                 if let Ok(path) = tokenpulse_provider_antigravity::statusline::snapshot_path() {
-                    let _ = cache.refresh(&reader, &path, now);
+                    quota_written = cache.refresh(&reader, &path, now).unwrap_or(false);
                 }
             }
             sync.ag_cache_key.clone_from(&cache.key);
@@ -602,16 +679,16 @@ fn read_loop(
                     break;
                 }
             },
-            Read::Snapshot(token, flag) => {
+            Read::Snapshot(token, flag, mut feedback) => {
+                if let Feedback::Manual(summary) = &mut feedback {
+                    summary.updated |= quota_written;
+                }
                 if token.is_cancelled() {
                     continue;
                 }
                 let live = store.with_cancellation(flag);
-                let result = cached_frame(&live, &sync, now);
-                token.publish_if_current(|| match result {
-                    Ok(frame) => ui.post(Event::Synced(token.clone(), Box::new(frame))),
-                    Err(error) => ui.post(Event::Error(error)),
-                });
+                let frame = cached_frame(&live, &sync, now).map(Box::new);
+                token.publish_if_current(|| ui.post(Event::Synced(token.clone(), frame, feedback)));
             }
             Read::Detail(id, filter, format, flag) => {
                 if flag.load(Ordering::Acquire) {
@@ -662,12 +739,21 @@ impl ChangedFiles {
 
 #[derive(Default)]
 struct PendingScan {
+    manual: Option<(CancelToken, RefreshResult)>,
     ag_poll: bool,
     codex: ChangedFiles,
     ag: ChangedFiles,
     maintenance: bool,
 }
 impl PendingScan {
+    fn ag_scope<'a>(&'a self, cancelled: &'a dyn Fn() -> bool) -> ScanScope<'a> {
+        if self.ag_poll && self.ag.paths.is_empty() {
+            ScanScope { paths: None, cancelled }
+        } else {
+            self.ag.scope(cancelled)
+        }
+    }
+
     fn reconcile(&mut self) {
         self.codex.all = true;
         self.ag.all = true;
@@ -679,7 +765,6 @@ impl PendingScan {
 fn refresh_log_watch(
     watcher: &mut Option<DirectoryWatcher<Work>>,
     start: impl FnOnce() -> std::io::Result<DirectoryWatcher<Work>>,
-    ui: &Mailbox,
 ) -> bool {
     let result = match watcher {
         Some(w) => w.refresh_changed(),
@@ -689,7 +774,7 @@ fn refresh_log_watch(
         }),
     };
     result.unwrap_or_else(|e| {
-        ui.post(Event::Error(err(e)));
+        eprintln!("TokenPulse: log watcher: {e}");
         true
     })
 }
@@ -706,9 +791,9 @@ fn scan_loop(
     reads: &Sender<Read>,
     ui: &Mailbox,
 ) -> AppResult<()> {
-    let codex = CodexRoots::from_env().map_err(err);
-    let ag = AntigravityRoots::from_env().map_err(err);
-    let forbidden_roots = forbidden_sync_roots(data_dir);
+    let mut codex = CodexRoots::from_env().map_err(err);
+    let mut ag = AntigravityRoots::from_env().map_err(err);
+    let mut forbidden_roots = forbidden_sync_roots(data_dir);
     let mut scanners: HashMap<String, AntigravityScanner> = HashMap::new();
     let mut watcher: Option<DirectoryWatcher<Work>> = None;
     let mut ag_watcher: Option<DirectoryWatcher<Work>> = None;
@@ -727,6 +812,7 @@ fn scan_loop(
     let mut periodic = Instant::now() + WATCH_HEALTH_INTERVAL;
     let mut pending = PendingScan::default();
     let mut desktop_monitor = crate::desktop_quota::Monitor::default();
+    let mut manual_quota: Option<CancelToken> = None;
     let mut next_desktop = Instant::now();
     let started_at = now_ms();
     let mut next_ag_poll = Instant::now();
@@ -749,28 +835,54 @@ fn scan_loop(
             let token = gate.begin().filter(|_| enabled);
             let change = if token.is_some() { desktop_monitor.tick(now_ms()) } else { desktop_monitor.clear() };
             use crate::desktop_quota::Change;
+            if token.is_none() || manual_quota.as_ref().is_some_and(|r| r.is_cancelled()) {
+                manual_quota = None;
+            }
+            let mut quota_result = None;
             let mut shared = sync_shared.lock().unwrap();
             let changed = match change {
                 Change::Clear => { shared.desktop_key = None; shared.desktop_readable=false; true }
                 Change::Failed => std::mem::take(&mut shared.desktop_readable),
+                Change::Unavailable => {
+                    quota_result = Some((QuotaStatus::Unavailable, false));
+                    std::mem::take(&mut shared.desktop_readable)
+                }
                 Change::Snapshot(key,rows) if token.as_ref().is_some_and(|(t,_)| !t.is_cancelled()) => {
                     let snapshot = tokenpulse_provider_antigravity::statusline::StatusLineSnapshot {
                         quotas: rows, credit: None, context: None, scope_tag: None,
                     };
-                    let stored = crate::pipeline::commit_quota_snapshot(store, snapshot, key.clone(), now_ms(), crate::desktop_quota::SCOPE).is_ok();
-                    if stored {
-                        shared.desktop_key = Some(key);
-                    } else {
-                        ui.post(Event::Error("无法保存本次 Gemini 额度快照，已保留上次成功值。".into()));
+                    let saved = crate::pipeline::commit_quota_snapshot(store, snapshot, key.clone(), now_ms(), crate::desktop_quota::SCOPE);
+                    shared.desktop_readable = saved.is_ok();
+                    match saved {
+                        Ok(written) => {
+                            shared.desktop_key = Some(key);
+                            quota_result = Some((QuotaStatus::None, written));
+                        }
+                        Err(error) => {
+                            eprintln!("TokenPulse: could not save desktop quota: {error}");
+                            quota_result = Some((QuotaStatus::SaveFailed, false));
+                        }
                     }
-                    shared.desktop_readable = stored;
                     true
                 }
                 _ => false,
             };
             drop(shared);
-            if changed {
-                if let Some((t,f))=token { reads.send(Read::Snapshot(t,f)).map_err(err)?; }
+            let mut feedback = Feedback::Background;
+            if let Some((status, written)) = quota_result {
+                if manual_quota.take().is_some_and(|request| !request.is_cancelled()) {
+                    if let Some((_, summary)) = pending.manual.as_mut() {
+                        summary.quota = status;
+                        summary.updated |= written;
+                    } else if matches!(status, QuotaStatus::Unavailable | QuotaStatus::SaveFailed) {
+                        feedback = Feedback::QuotaFailure(status);
+                    }
+                }
+            }
+            if changed || matches!(feedback, Feedback::QuotaFailure(_)) {
+                if let Some((t, f)) = token {
+                    reads.send(Read::Snapshot(t, f, feedback)).map_err(err)?;
+                }
             }
         }
         if now >= next_ag_poll {
@@ -795,11 +907,26 @@ fn scan_loop(
         if !queue.drain_ready(now).is_empty() {
             if let Some((token, flag)) = gate.begin() {
                 let rebuild = std::mem::take(&mut full);
-                let publish_now = std::mem::take(&mut force_sync);
                 let mut changes = std::mem::take(&mut pending);
                 let cancelled = || token.is_cancelled();
                 let live = store.with_cancellation(flag.clone());
                 let config = settings.lock().unwrap().clone();
+                let mut summary = changes.manual.take()
+                    .filter(|(request, _)| !request.is_cancelled())
+                    .map(|(_, result)| result);
+                if summary.is_some() {
+                    changes.reconcile();
+                    force_sync |= config.folder_sync.enabled;
+                    if codex.is_err() && config.codex.enabled {
+                        codex = CodexRoots::from_env().map_err(err);
+                        if let Ok(roots) = &codex { forbidden_roots.push(roots.home.clone()); }
+                    }
+                    if ag.is_err() && config.antigravity.enabled {
+                        ag = AntigravityRoots::from_env().map_err(err);
+                        if let Ok(roots) = &ag { forbidden_roots.push(roots.brain_dir.clone()); }
+                    }
+                }
+                let publish_now = std::mem::take(&mut force_sync);
                 let drive_mode=desktop_capture && config.folder_sync.enabled && config.folder_sync.webdav_connection.is_some();
                 let mut completed=false;
                 let mut completion=|id:String,at:i64| {
@@ -814,7 +941,6 @@ fn scan_loop(
                             changes.codex.all |= refresh_log_watch(
                                 &mut watcher,
                                 || DirectoryWatcher::codex(&codex.home, tx.clone()),
-                                ui,
                             );
                         }
                         if changes.codex.pending() && !cancelled() {
@@ -825,13 +951,15 @@ fn scan_loop(
                                 rebuild,
                                 changes.codex.scope(&cancelled),
                             )?;
+                            if let Some(s) = &mut summary { s.record_scan(&scan, ProviderId::Codex); }
                             for (id,at) in scan.finished_replies {completion(id,at);}
                         }
                         Ok(())
                     });
                     if let Err(e) = result {
                         if !token.is_cancelled() {
-                            ui.post(Event::Error(e));
+                            eprintln!("TokenPulse: Codex scan: {e}");
+                            if let Some(s) = &mut summary { s.codex_error = true; }
                         }
                     }
                 } else {
@@ -846,7 +974,6 @@ fn scan_loop(
                             changes.ag.all |= refresh_log_watch(
                                 &mut ag_watcher,
                                 || DirectoryWatcher::antigravity(&ag.brain_dir, tx.clone()),
-                                ui,
                             );
                         }
                         if (changes.ag_poll || changes.ag.pending()) && !cancelled() {
@@ -856,8 +983,9 @@ fn scan_loop(
                                 &mut scanners,
                                 now_ms(),
                                 rebuild,
-                                changes.ag.scope(&cancelled),
+                                changes.ag_scope(&cancelled),
                             )?;
+                            if let Some(s) = &mut summary { s.record_scan(&ag_scan, ProviderId::Antigravity); }
                             for (id,at) in ag_scan.finished_replies {
                                 completion(format!("ag:{id}"),at);
                                 if desktop_capture && at >= started_at { desktop_monitor.reply(id,at); next_desktop=Instant::now(); }
@@ -867,7 +995,8 @@ fn scan_loop(
                     });
                     if let Err(e) = result {
                         if !token.is_cancelled() {
-                            ui.post(Event::Error(e));
+                            eprintln!("TokenPulse: Antigravity scan: {e}");
+                            if let Some(s) = &mut summary { s.ag_error = true; }
                         }
                     }
                 }
@@ -973,7 +1102,11 @@ fn scan_loop(
                     }
                 }
                 if !token.is_cancelled() {
-                    reads.send(Read::Snapshot(token, flag)).map_err(err)?;
+                    if let Some(s) = &mut summary {
+                        s.sync_error = config.folder_sync.enabled && sync_shared.lock().unwrap().last_error.is_some();
+                    }
+                    let feedback = summary.map_or(Feedback::Background, Feedback::Manual);
+                    reads.send(Read::Snapshot(token, flag, feedback)).map_err(err)?;
                 }
             }
         }
@@ -1009,10 +1142,16 @@ fn scan_loop(
                 full |= rebuild;
                 queue.reconcile_all(Instant::now());
             }
-            Ok(Work::ManualRefresh) => {
-                desktop_monitor.request_usage();
-                next_desktop = Instant::now();
-                pending.reconcile();
+            Ok(Work::ManualRefresh(request)) => {
+                if request.is_cancelled() { continue; }
+                let mut summary = RefreshResult::default();
+                if desktop_capture && settings.lock().unwrap().antigravity.enabled {
+                    manual_quota = Some(request.clone());
+                    desktop_monitor.request_usage();
+                    next_desktop = Instant::now();
+                    summary.quota = QuotaStatus::Waiting;
+                }
+                pending.manual = Some((request, summary));
                 started = true;
                 queue.reconcile_all(Instant::now());
             }
@@ -1067,7 +1206,7 @@ fn scan_loop(
                             queue.reconcile_all(Instant::now());
                         }
                         if let Some((token, flag)) = gate.begin() {
-                            let _ = reads.send(Read::Snapshot(token, flag));
+                            let _ = reads.send(Read::Snapshot(token, flag, Feedback::Background));
                         }
                     }
                 }
@@ -1818,10 +1957,15 @@ impl Desktop {
                 return Ok(true);
             }
             TrayCommand::RefreshNow => {
-                self.workers
-                    .tx
-                    .send(Work::ManualRefresh)
-                    .map_err(err)?;
+                if let Some(work) = self.workers.gate.manual_refresh() {
+                    self.workers.tx.send(work).map_err(err)?;
+                } else {
+                    self.push_detail_toast(if self.state.config.language == Language::ZhCn {
+                        "采集已暂停，请先恢复监控后再刷新"
+                    } else {
+                        "Tracking is paused. Resume monitoring before refreshing."
+                    });
+                }
                 return Ok(true);
             }
             TrayCommand::TogglePause => {
@@ -1942,18 +2086,6 @@ impl Desktop {
             }
             HostCommand::Refresh => {
                 self.command(TrayCommand::RefreshNow)?;
-                if self.state.config.antigravity.enabled && self.filter.provider != Some(ProviderId::Codex)
-                    && !matches!(self.filter.device_scope(&self.state.device_id),DeviceScope::Remote(_)) {
-                    if let Some(host)=&self.detail {
-                        let zh=self.state.config.language==Language::ZhCn;
-                        let msg=if self.workers.gate.ctl.active_token().is_none() {
-                            if zh {"采集已暂停，恢复后再刷新。"} else {"Collection is paused. Resume before refreshing."}
-                        } else if zh {"已请求刷新 Gemini 额度。请切到 Antigravity，暂停输入几秒。"}
-                        else {"Gemini quota refresh requested. Switch to Antigravity and pause input briefly."};
-                        host.push_toast(msg).map_err(err)?;
-                    }
-                }
-                self.read_detail(None)?;
             }
             HostCommand::Filter {
                 provider,
@@ -2089,11 +2221,29 @@ impl Desktop {
                     .send(Work::Refresh { full: false })
                     .map_err(err)?;
             }
-            Event::Synced(token, frame) if !token.is_cancelled() => {
-                self.frame = Some(*frame);
-                self.paint_overlay()?;
-                self.tray_status()?;
-                self.read_detail(None)?;
+            Event::Synced(token, frame, mut feedback) if !token.is_cancelled() => {
+                let mut display_error = frame.is_err();
+                match frame {
+                    Ok(frame) => self.frame = Some(*frame),
+                    Err(error) => eprintln!("TokenPulse: reading dashboard: {error}"),
+                }
+                for result in [self.paint_overlay(), self.tray_status(), self.read_detail(None)] {
+                    if let Err(error) = result {
+                        display_error = true;
+                        eprintln!("TokenPulse: {error}");
+                    }
+                }
+                if let Feedback::Manual(summary) = &mut feedback {
+                    summary.display_error = display_error;
+                }
+                let zh = self.state.config.language == Language::ZhCn;
+                match feedback {
+                    Feedback::Manual(summary) => self.push_detail_toast(&summary.message(zh)),
+                    Feedback::QuotaFailure(status) => {
+                        if let Some(message) = status.message(zh) { self.push_detail_toast(message); }
+                    }
+                    Feedback::Background => {}
+                }
             }
             Event::SyncSeqAdvanced => {
                 self.workers.sync_shared.lock().unwrap().copy_identity_to(&mut self.state);
@@ -2646,6 +2796,46 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         println!("{sample}");
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn ag_poll_discovers_all_only_without_watcher_paths() {
+        let mut batch = PendingScan { ag_poll: true, ..Default::default() };
+        assert!(batch.ag_scope(&|| false).paths.is_none());
+        batch.ag.paths.insert(PathBuf::from("changed"));
+        assert_eq!(batch.ag_scope(&|| false).paths, Some(&batch.ag.paths));
+        batch.ag.all = true;
+        assert!(batch.ag_scope(&|| false).paths.is_none());
+    }
+
+    #[test]
+    fn manual_result_distinguishes_partial_reads_from_no_new_records() {
+        let mut result = RefreshResult::default();
+        assert_eq!(result.message(false), "Checked. No new records.");
+        result.record_scan(&SyncSummary { file_errors: 1, ..Default::default() }, ProviderId::Codex);
+        assert_eq!(result.message(false), "Some Codex logs could not be read.");
+        result.record_scan(&SyncSummary { committed_entries: 1, ..Default::default() }, ProviderId::Antigravity);
+        result.quota = QuotaStatus::Waiting;
+        let message = result.message(true);
+        assert!(message.contains("数据已更新") && message.contains("Codex") && message.contains("切回 Antigravity"));
+    }
+
+    #[test]
+    fn pause_blocks_manual_refresh_and_invalidates_a_queued_click() {
+        let gate = Gate::default();
+        let Some(Work::ManualRefresh(queued)) = gate.manual_refresh() else { panic!("expected refresh") };
+        gate.interrupt(|controller| { controller.pause(PauseReason::UserPaused); });
+        assert!(gate.manual_refresh().is_none());
+        assert!(queued.is_cancelled());
+        assert!(gate.ctl.resume(PauseReason::UserPaused) == ResumeAction::FullReconcile);
+        assert!(matches!(gate.manual_refresh(), Some(Work::ManualRefresh(_))));
+        assert!(queued.is_cancelled());
+    }
 }
 
 pub fn run_desktop() -> Result<(), String> {

@@ -6,9 +6,21 @@
   const I18N = {
     ZhCn: {
       filterAll: '全部平台',
+      pageOverview: '用量总览',
+      pageCalendar: '活跃月历',
       rangeToday: '今日',
       range7d: '近 7 天',
       range30d: '近 30 天',
+      days7: '7天',
+      days14: '14天',
+      days30: '30天',
+      calToday: '本月',
+      calSummaryTitle: '月度概览',
+      calActiveDays: '活跃天数',
+      calDailyAvg: '日均消耗',
+      calPeakDay: '单日峰值',
+      calNoUsage: '当日暂无记录',
+      todayBadge: '今天',
       btnRefresh: '刷新',
       exportJson: '导出 JSON',
       exportCsv: '导出 CSV',
@@ -98,6 +110,7 @@
       working: '处理中…',
       deviceDone: '设备状态已更新',
       deviceChanged: '设备状态已变化，请重新选择。',
+      refreshing: '正在刷新…',
       hostBusy: '操作过于频繁，请稍后重试。',
       btnSyncNow: '立即同步',
       colDevice: '设备',
@@ -153,9 +166,21 @@
     },
     EnUs: {
       filterAll: 'All Providers',
+      pageOverview: 'Overview',
+      pageCalendar: 'Calendar',
       rangeToday: 'Today',
       range7d: 'Last 7d',
       range30d: 'Last 30d',
+      days7: '7d',
+      days14: '14d',
+      days30: '30d',
+      calToday: 'This Month',
+      calSummaryTitle: 'Monthly Summary',
+      calActiveDays: 'Active Days',
+      calDailyAvg: 'Daily Avg',
+      calPeakDay: 'Peak Day',
+      calNoUsage: 'No usage recorded',
+      todayBadge: 'Today',
       btnRefresh: 'Refresh',
       exportJson: 'Export JSON',
       exportCsv: 'Export CSV',
@@ -245,6 +270,7 @@
       working: 'Working…',
       deviceDone: 'Device status updated',
       deviceChanged: 'Device status changed. Select the device again.',
+      refreshing: 'Refreshing…',
       hostBusy: 'Too many requests. Try again in a moment.',
       btnSyncNow: 'Sync Now',
       colDevice: 'Device',
@@ -311,8 +337,13 @@
   } catch { /* Storage may be unavailable in the embedded browser. */ }
 
   const uiState = {
+    page: 'overview',
     provider: 'all',
     range: 'today',
+    trendDays: 7,
+    calYear: null,
+    calMonth: null,
+    calSelectedDate: null,
     deviceId: null,
     config: {
       theme: 'Light',
@@ -336,7 +367,7 @@
     },
     updateStatus: {
       state: 'idle',
-      current_version: '1.5.0',
+      current_version: '1.5.1',
       latest_tag: null,
       error: null,
     },
@@ -493,12 +524,12 @@
     document.getElementById('floating-tip').classList.remove('visible');
   }
 
+  let toastTimer;
   function showToast(msg) {
     const node = document.getElementById('status-toast');
     node.textContent = msg;
-    setTimeout(() => {
-      if (node.textContent === msg) node.textContent = '';
-    }, 3000);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { node.textContent = ''; }, 3000);
   }
 
   function quotaColor(usedPct, provider = 'antigravity') {
@@ -650,7 +681,7 @@
     });
   }
 
-  function renderHeatmapAndTrend(cells) {
+  function renderTrend(cells) {
     hideTip();
     const active = uiState.provider === 'all' ? providers : [uiState.provider];
     const paired = active.length === 2 && trendLayout === 'paired';
@@ -664,29 +695,18 @@
       button.classList.toggle('active', selected);
       button.setAttribute('aria-pressed', String(selected));
     });
-    const grid = document.getElementById('heatmap-grid');
-    grid.replaceChildren();
-    const list = Array.isArray(cells) ? cells.slice(-30) : [];
-    for (const c of list) {
-      const lv = Math.max(0, Math.min(4, Number(c.level || 0)));
-      const box = el('div', `hm-cell hm-lv-${lv}`);
-      let tip = `${fmtDateUtc(c.date_utc_start_ms)} | ${fmtTokens(c.total_tokens)} Token · ${c.request_count} ${t('requests')}`;
-      if (active.length === 2 && active.every(p => c[p]?.total_tokens > 0)) {
-        tip += ' | ' + active.map(p => `${providerNames[p]} ${fmtTokens(c[p].total_tokens)}`).join(' · ');
-      }
-      box.addEventListener('pointerenter', e => showTip(e, tip));
-      box.addEventListener('pointermove', positionTip);
-      box.addEventListener('pointerleave', hideTip);
-      grid.appendChild(box);
-    }
-
-    // Trend chart uses last 7 days from heatmap cells
+    document.querySelectorAll('[data-trend-days]').forEach(button => {
+      const selected = Number(button.dataset.trendDays) === uiState.trendDays;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
+    const list = Array.isArray(cells) ? cells : [];
     const host = document.getElementById('trend-chart');
     host.replaceChildren();
-    const recent = list.slice(-7);
-    const W = Math.max(460, Math.round(host.clientWidth || 680));
-    const H = 180;
-    const pad = { top: 12, right: 10, bottom: 24, left: 46 };
+    const recent = list.slice(-uiState.trendDays);
+    const W = Math.max(460, Math.round(host.clientWidth || 700));
+    const H = 240;
+    const pad = { top: 14, right: 10, bottom: 26, left: 48 };
     const plotW = W - pad.left - pad.right;
     const plotH = H - pad.top - pad.bottom;
     const dailyMax = recent.map(d => {
@@ -712,8 +732,10 @@
       svg.appendChild(lbl);
     }
 
-    const slotW = plotW / Math.max(1, recent.length);
-    const barW = Math.min(38, slotW * 0.6);
+    const n = recent.length;
+    const slotW = plotW / Math.max(1, n);
+    const barW = Math.min(38, Math.max(4, slotW * 0.64));
+    const pairGap = slotW > 22 ? 2 : 1;
     const baseline = pad.top + plotH;
     recent.forEach((day, i) => {
       const left = pad.left + i * slotW;
@@ -721,24 +743,28 @@
       const group = svgEl('g', { class: 'trend-day', tabindex: 0,
         'aria-label': `${fmtDateUtc(day.date_utc_start_ms)}, ${fmtTokens(day.total_tokens)} Token` });
       group.appendChild(svgEl('rect', { class: 'day-band', x: left + 1, y: pad.top,
-        width: slotW - 2, height: plotH, rx: 5 }));
+        width: Math.max(2, slotW - 2), height: plotH, rx: 4 }));
       if (totalOnlyDay(day)) {
         const height = Math.max(2.5, day.total_tokens * plotH / maxVal);
         group.appendChild(svgEl('rect', { x: center - barW / 2, y: baseline - height,
-          width: barW, height, rx: 3, fill: 'var(--text-muted)' }));
+          width: barW, height, rx: Math.min(3, barW / 2), fill: 'var(--text-muted)' }));
       } else if (paired) {
-        const width = (barW - 2) / 2;
-        active.forEach((p, j) => drawColumn(group, day, [p], center - barW / 2 + j * (width + 2),
+        const width = Math.max(2, (barW - pairGap) / 2);
+        active.forEach((p, j) => drawColumn(group, day, [p], center - barW / 2 + j * (width + pairGap),
           width, baseline, plotH / maxVal, i));
       } else {
         drawColumn(group, day, active, center - barW / 2, barW, baseline, plotH / maxVal, i);
       }
-      const label = svgEl('text', {
-        x: center, y: H - 7, 'text-anchor': 'middle', fill: 'var(--text-muted)',
-        'font-size': 10.5, 'font-family': 'var(--font-mono)',
-      });
-      label.textContent = fmtDateUtc(day.date_utc_start_ms).slice(5);
-      group.appendChild(label);
+      const showLabel = n <= 10 || (n <= 16 ? (i % 2 === 0 || i === n - 1)
+        : (i === 0 || i === n - 1 || (i % 5 === 0 && n - 1 - i > 2)));
+      if (showLabel) {
+        const label = svgEl('text', {
+          x: center, y: H - 7, 'text-anchor': 'middle', fill: 'var(--text-muted)',
+          'font-size': 10.5, 'font-family': 'var(--font-mono)',
+        });
+        label.textContent = fmtDateUtc(day.date_utc_start_ms).slice(5);
+        group.appendChild(label);
+      }
       group.addEventListener('pointerenter', e => showTip(e, dayTooltip(day, active)));
       group.addEventListener('pointermove', positionTip);
       group.addEventListener('pointerleave', hideTip);
@@ -751,6 +777,185 @@
       svg.appendChild(group);
     });
     host.appendChild(svg);
+  }
+
+  function cellTotals(cell, provider) {
+    if (!cell) return { total: 0, reqs: 0 };
+    if (provider === 'antigravity') return { total: cell.antigravity?.total_tokens || 0, reqs: cell.antigravity?.request_count || 0 };
+    if (provider === 'codex') return { total: cell.codex?.total_tokens || 0, reqs: cell.codex?.request_count || 0 };
+    return { total: cell.total_tokens || 0, reqs: cell.request_count || 0 };
+  }
+
+  function fillStackBar(bar, groups) {
+    bar.replaceChildren();
+    for (const g of groups) {
+      if (!g.total) continue;
+      const wrap = el('div', 'stack-provider');
+      wrap.style.flexGrow = g.total;
+      g.values.forEach((v, i) => {
+        if (!v) return;
+        const seg = el('span');
+        seg.style.flexGrow = v;
+        seg.style.backgroundColor = tierColor(g.provider, i);
+        wrap.appendChild(seg);
+      });
+      bar.appendChild(wrap);
+    }
+  }
+
+  function renderCalendar(cells) {
+    const en = uiState.config.language === 'EnUs';
+    const active = uiState.provider === 'all' ? providers : [uiState.provider];
+    const now = new Date();
+    const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    if (uiState.calYear == null || uiState.calMonth == null) {
+      uiState.calYear = now.getFullYear();
+      uiState.calMonth = now.getMonth();
+    }
+    const year = uiState.calYear;
+    const month = uiState.calMonth;
+    const map = new Map();
+    let minYM = now.getFullYear() * 12 + now.getMonth() - 11;
+    for (const c of (Array.isArray(cells) ? cells : [])) {
+      const k = fmtDateUtc(c.date_utc_start_ms);
+      map.set(k, c);
+      const d = new Date(c.date_utc_start_ms);
+      minYM = Math.min(minYM, d.getFullYear() * 12 + d.getMonth());
+    }
+    const curYM = year * 12 + month;
+    const nowYM = now.getFullYear() * 12 + now.getMonth();
+    document.getElementById('cal-prev').disabled = curYM <= minYM;
+    document.getElementById('cal-next').disabled = curYM >= nowYM;
+    document.getElementById('cal-today').disabled = curYM === nowYM && uiState.calSelectedDate === todayKey;
+    const enMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    document.getElementById('cal-month-title').textContent = en ? `${enMonths[month]} ${year}` : `${year} 年 ${month + 1} 月`;
+
+    const badge = document.getElementById('cal-provider-badge');
+    badge.className = uiState.provider === 'antigravity' ? 'badge badge-ag' : uiState.provider === 'codex' ? 'badge badge-codex' : 'badge badge-neutral';
+    badge.textContent = uiState.provider === 'all' ? t('filterAll') : providerNames[uiState.provider];
+
+    const wk = document.getElementById('cal-weekdays');
+    wk.replaceChildren(...(en ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] : ['一', '二', '三', '四', '五', '六', '日']).map(d => el('span', '', d)));
+
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const firstOffset = (new Date(year, month, 1).getDay() + 6) % 7;
+    const prevDays = new Date(year, month, 0).getDate();
+    let monthTotal = 0, activeDays = 0, monthMax = 0, peakKey = null, peakVal = 0, lastActiveKey = null;
+    const sumByP = { antigravity: [0, 0, 0], codex: [0, 0, 0] };
+    const monthEntries = [];
+    for (let day = 1; day <= daysInMonth; day++) {
+      const key = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const cell = map.get(key);
+      const { total, reqs } = cellTotals(cell, uiState.provider);
+      monthEntries.push({ day, key, cell, total, reqs });
+      if (total > 0) {
+        monthTotal += total;
+        activeDays++;
+        lastActiveKey = key;
+        if (total > monthMax) monthMax = total;
+        if (total > peakVal) { peakVal = total; peakKey = key; }
+        for (const p of active) {
+          const tv = tierValues(cell?.[p]);
+          tv.forEach((v, idx) => { sumByP[p][idx] += v; });
+        }
+      }
+    }
+    const prefix = `${year}-${String(month + 1).padStart(2, '0')}-`;
+    if (!uiState.calSelectedDate || !uiState.calSelectedDate.startsWith(prefix)) {
+      uiState.calSelectedDate = curYM === nowYM ? todayKey : (lastActiveKey || `${prefix}01`);
+    }
+
+    const grid = document.getElementById('cal-days');
+    grid.replaceChildren();
+    for (let i = firstOffset - 1; i >= 0; i--) {
+      const ghost = el('div', 'cal-cell cal-out');
+      ghost.append(el('span', 'cal-day-num', String(prevDays - i)));
+      grid.append(ghost);
+    }
+    for (const item of monthEntries) {
+      const future = item.key > todayKey;
+      const lv = item.total <= 0 || !monthMax ? 0 : Math.min(4, Math.ceil((item.total / monthMax) * 4));
+      const cls = ['cal-cell', `hm-lv-${lv}`];
+      if (future) cls.push('cal-future');
+      if (item.key === todayKey) cls.push('cal-today');
+      if (item.key === uiState.calSelectedDate) cls.push('cal-selected');
+      const btn = el('button', cls.join(' '));
+      btn.type = 'button';
+      btn.append(el('span', 'cal-day-num', String(item.day)));
+      if (item.total > 0) btn.append(el('span', 'cal-day-val', fmtTokens(item.total)));
+      if (!future) {
+        btn.addEventListener('click', () => {
+          uiState.calSelectedDate = item.key;
+          renderCalendar(uiState.snapshot?.daily_heatmap);
+        });
+        if (item.cell && item.total > 0) {
+          btn.addEventListener('pointerenter', e => showTip(e, dayTooltip(item.cell, active)));
+          btn.addEventListener('pointermove', positionTip);
+          btn.addEventListener('pointerleave', hideTip);
+        }
+      }
+      grid.append(btn);
+    }
+    const tail = (7 - ((firstOffset + daysInMonth) % 7)) % 7;
+    for (let i = 1; i <= tail; i++) {
+      const ghost = el('div', 'cal-cell cal-out');
+      ghost.append(el('span', 'cal-day-num', String(i)));
+      grid.append(ghost);
+    }
+
+    document.getElementById('cal-month-total').textContent = monthTotal > 0 ? fmtTokens(monthTotal) : '—';
+    fillStackBar(document.getElementById('cal-month-bar'), active.map(p => ({
+      provider: p, values: sumByP[p], total: sumByP[p].reduce((a, b) => a + b, 0),
+    })));
+    const stats = document.getElementById('cal-month-stats');
+    stats.replaceChildren();
+    const s1 = el('div', 'cal-stat');
+    s1.append(el('span', '', t('calActiveDays')), el('strong', '', `${activeDays} / ${daysInMonth}`));
+    const s2 = el('div', 'cal-stat');
+    s2.append(el('span', '', t('calDailyAvg')), el('strong', '', activeDays ? fmtTokens(Math.round(monthTotal / activeDays)) : '—'));
+    const s3 = el('button', 'cal-stat cal-stat-btn');
+    s3.type = 'button';
+    s3.append(el('span', '', t('calPeakDay')), el('strong', '', peakKey ? `${peakKey.slice(5)} · ${fmtTokens(peakVal)}` : '—'));
+    if (peakKey) s3.addEventListener('click', () => { uiState.calSelectedDate = peakKey; renderCalendar(uiState.snapshot?.daily_heatmap); });
+    stats.append(s1, s2, s3);
+
+    // Selected day breakdown
+    const selKey = uiState.calSelectedDate;
+    const selCell = map.get(selKey);
+    const { total: selTotal, reqs: selReqs } = cellTotals(selCell, uiState.provider);
+    const dayTitle = document.getElementById('cal-day-title');
+    dayTitle.replaceChildren(el('span', '', selKey));
+    if (selKey === todayKey) dayTitle.append(el('span', 'badge badge-neutral', t('todayBadge')));
+    document.getElementById('cal-day-meta').textContent = selTotal > 0 ? `${fmtTokens(selTotal)} · ${selReqs.toLocaleString()} ${t('requests')}` : '';
+    const dayBody = document.getElementById('cal-day-body');
+    dayBody.replaceChildren();
+    if (!selCell || selTotal <= 0) {
+      dayBody.append(el('div', 'empty-state', t('calNoUsage')));
+      return;
+    }
+    const dayBar = el('div', 'stack-bar');
+    fillStackBar(dayBar, active.map(p => ({ provider: p, values: tierValues(selCell[p]), total: selCell[p]?.total_tokens || 0 })));
+    dayBody.append(dayBar);
+    for (const p of active) {
+      const m = selCell[p];
+      if (!m || !m.total_tokens) continue;
+      const box = el('div', 'cal-prov-box');
+      const head = el('div', 'cal-prov-head');
+      const [cache, input, output] = tierValues(m);
+      const denom = cache + (m.non_cached_input_tokens || 0);
+      head.append(
+        el('i', `provider-dot ${p === 'codex' ? 'dot-codex' : 'dot-ag'}`),
+        el('strong', '', providerNames[p]),
+        el('span', 'muted-xs tnum', `${t('cacheHitRate')} ${fmtPct(denom ? cache / denom : null)}`),
+        el('strong', 'mono tnum', fmtTokens(m.total_tokens)),
+      );
+      const gridM = el('div', 'cal-prov-metrics tnum');
+      const col = (lbl, val) => { const d = el('div'); d.append(el('span', '', lbl), el('strong', 'mono', val)); return d; };
+      const outTxt = m.reasoning_output_tokens > 0 ? `${fmtTokens(output)} (${fmtTokens(m.reasoning_output_tokens)})` : fmtTokens(output);
+      gridM.append(col(t('seriesCache'), fmtTokens(cache)), col(t('seriesInput'), fmtTokens(input)), col(t('seriesOutput'), outTxt));
+      box.append(head, gridM);
+      dayBody.append(box);
+    }
   }
 
   function quotaRing(percent, provider = 'antigravity') {
@@ -1217,6 +1422,14 @@
     document.documentElement.setAttribute('data-provider', uiState.provider);
     document.querySelectorAll('[data-i18n]').forEach(n => { n.textContent = t(n.getAttribute('data-i18n')); });
 
+    document.querySelectorAll('[data-page]').forEach(b => {
+      const on = b.getAttribute('data-page') === uiState.page;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    document.getElementById('page-overview').classList.toggle('hidden', uiState.page !== 'overview');
+    document.getElementById('page-calendar').classList.toggle('hidden', uiState.page !== 'calendar');
+    document.getElementById('global-range-group').classList.toggle('hidden', uiState.page === 'calendar');
     document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b.getAttribute('data-filter') === uiState.provider));
     document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('active', b.getAttribute('data-range') === uiState.range));
     document.querySelectorAll('[data-cfg-theme]').forEach(b => b.classList.toggle('active', b.getAttribute('data-cfg-theme') === uiState.config.theme));
@@ -1291,7 +1504,8 @@
     }
 
     document.getElementById('updated-at').textContent = `${t('updatedPrefix')}${fmtTime(snap.updated_at_ms)}`;
-    renderHeatmapAndTrend(snap.daily_heatmap);
+    if (uiState.page === 'overview') renderTrend(snap.daily_heatmap);
+    else renderCalendar(snap.daily_heatmap);
     renderQuotas(snap.providers, snap);
     renderDevices(snap);
     renderModels(snap.model_distribution);
@@ -1299,7 +1513,7 @@
 
   function renderUpdateStatus() {
     const st = uiState.updateStatus || {};
-    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.5.0';
+    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.5.1';
     const verNode = document.getElementById('app-version-label');
     if (verNode) verNode.textContent = `TokenPulse ${curVer}`;
 
@@ -1356,11 +1570,45 @@
   }
 
   function bindUi() {
+    document.querySelectorAll('[data-page]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const next = btn.getAttribute('data-page');
+        if (next === uiState.page) return;
+        uiState.page = next;
+        hideTip();
+        render();
+      });
+    });
+    document.querySelectorAll('[data-trend-days]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        uiState.trendDays = Number(btn.dataset.trendDays) || 7;
+        renderTrend(uiState.snapshot?.daily_heatmap);
+      });
+    });
+    document.getElementById('cal-prev').addEventListener('click', () => {
+      const d = new Date(uiState.calYear, uiState.calMonth - 1, 1);
+      uiState.calYear = d.getFullYear();
+      uiState.calMonth = d.getMonth();
+      renderCalendar(uiState.snapshot?.daily_heatmap);
+    });
+    document.getElementById('cal-next').addEventListener('click', () => {
+      const d = new Date(uiState.calYear, uiState.calMonth + 1, 1);
+      uiState.calYear = d.getFullYear();
+      uiState.calMonth = d.getMonth();
+      renderCalendar(uiState.snapshot?.daily_heatmap);
+    });
+    document.getElementById('cal-today').addEventListener('click', () => {
+      const now = new Date();
+      uiState.calYear = now.getFullYear();
+      uiState.calMonth = now.getMonth();
+      uiState.calSelectedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      renderCalendar(uiState.snapshot?.daily_heatmap);
+    });
     document.querySelectorAll('[data-layout]').forEach(button => {
       button.addEventListener('click', () => {
         trendLayout = button.dataset.layout;
         try { localStorage.setItem(layoutKey, trendLayout); } catch { /* Keep the session choice. */ }
-        renderHeatmapAndTrend(uiState.snapshot?.daily_heatmap);
+        renderTrend(uiState.snapshot?.daily_heatmap);
       });
     });
     document.getElementById('dismiss-recovery').addEventListener('click', () => {
@@ -1400,6 +1648,8 @@
     document.querySelectorAll('[data-range]').forEach(btn => {
       btn.addEventListener('click', () => {
         uiState.range = btn.getAttribute('data-range');
+        if (uiState.range === '7d') uiState.trendDays = 7;
+        else if (uiState.range === '30d') uiState.trendDays = 30;
         postFilter();
         render();
       });
@@ -1418,7 +1668,10 @@
     document.getElementById('btn-apply-update').addEventListener('click', () => postToHost('apply_update'));
     document.getElementById('btn-open-repo').addEventListener('click', () => postToHost('open_repository'));
 
-    document.getElementById('btn-refresh').addEventListener('click', () => postToHost('refresh'));
+    document.getElementById('btn-refresh').addEventListener('click', () => {
+      showToast(t('refreshing'));
+      postToHost('refresh');
+    });
     document.getElementById('btn-export-json').addEventListener('click', () => postToHost('export_json'));
     document.getElementById('btn-export-csv').addEventListener('click', () => postToHost('export_csv'));
 
@@ -1506,10 +1759,10 @@
 
     let resizeRaf = 0;
     window.addEventListener('resize', () => {
-      if (resizeRaf || !uiState.snapshot) return;
+      if (resizeRaf || !uiState.snapshot || uiState.page !== 'overview') return;
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = 0;
-        renderHeatmapAndTrend(uiState.snapshot?.daily_heatmap);
+        renderTrend(uiState.snapshot?.daily_heatmap);
       });
     });
 
@@ -1517,8 +1770,14 @@
       window.chrome.webview.addEventListener('message', event => {
         let msg = event.data;
         if (!msg || typeof msg !== 'object' || msg.protocol_version !== PROTOCOL_VERSION) return;
-        if (msg.type === 'command_busy' && pendingDevice) {
-          const rejected = JSON.parse(msg.request);
+        if (msg.type === 'command_busy') {
+          let rejected;
+          try { rejected = JSON.parse(msg.request); } catch { return; }
+          if (rejected?.command === 'refresh' || rejected?.command === 'sync_now') {
+            showToast(t('hostBusy'));
+            return;
+          }
+          if (!pendingDevice) return;
           msg = { type: 'device_result', action: rejected?.command, device_id: rejected?.payload?.device_id,
             ok: false, error: t('hostBusy') };
         }

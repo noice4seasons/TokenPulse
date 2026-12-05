@@ -37,6 +37,9 @@ pub struct SyncSummary {
     pub scanned_files: usize,
     pub checkpoint_writes: usize,
     pub committed_entries: usize,
+    pub file_errors: usize,
+    #[serde(skip)]
+    pub observations_written: bool,
     pub skipped_stale: usize,
     pub max_validation_bytes_read: u64,
     pub total_validation_bytes_read: u64,
@@ -47,6 +50,17 @@ pub struct SyncSummary {
     pub service_tier: Option<String>,
     #[serde(skip)]
     pub finished_replies: Vec<(String, i64)>,
+}
+
+impl SyncSummary {
+    fn record_file_error(&mut self, path: &Path, error: impl Display) {
+        self.file_errors += 1;
+        eprintln!("TokenPulse: skipping {}: {error}", path.display());
+    }
+
+    fn file_result<T, E: Display>(&mut self, path: &Path, result: Result<T, E>) -> Option<T> {
+        result.map_err(|e| self.record_file_error(path, e)).ok()
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -67,6 +81,7 @@ impl ScanScope<'_> {
     }
     fn files<T>(
         &self,
+        summary: &mut SyncSummary,
         discover: impl FnOnce() -> io::Result<Vec<T>>,
         describe: impl Fn(&Path) -> io::Result<T>,
     ) -> io::Result<Vec<T>> {
@@ -88,7 +103,7 @@ impl ScanScope<'_> {
                             | io::ErrorKind::NotADirectory
                             | io::ErrorKind::InvalidInput
                     ) => {}
-                Err(e) => return Err(e),
+                Err(e) => summary.record_file_error(path, e),
             }
         }
         Ok(files)
@@ -117,17 +132,18 @@ pub fn sync_codex_once(
     scope: ScanScope<'_>,
 ) -> Result<SyncSummary, String> {
     let start = Instant::now();
+    let mut summary = SyncSummary {
+        service_tier: read_default_service_tier(roots),
+        ..Default::default()
+    };
     let files = scope
         .files(
+            &mut summary,
             || tokenpulse_provider_codex::paths::discover_jsonl_files_while(roots, scope.cancelled),
             |path| tokenpulse_provider_codex::paths::describe_log(roots, path),
         )
         .map_err(err)?;
-    let mut summary = SyncSummary {
-        discovered_files: files.len(),
-        service_tier: read_default_service_tier(roots),
-        ..Default::default()
-    };
+    summary.discovered_files = files.len();
     for file in files {
         if (scope.cancelled)() {
             break;
@@ -151,10 +167,10 @@ pub fn sync_codex_once(
             .or(physical_id.as_deref())
             .unwrap_or(&path_hash);
         let previous = old.as_ref().filter(|_| !force_rebuild);
-        let checkpoint = previous
+        let decoded = previous
             .map(|s| serde_json::from_str::<DualTrackCheckpoint>(&s.checkpoint_json))
-            .transpose()
-            .map_err(err)?;
+            .transpose();
+        let Some(checkpoint) = summary.file_result(&file.path, decoded) else { continue };
         let lookup_error = RefCell::new(None);
         let lookup = |key: &str| match store.identity_source(ProviderId::Codex, key) {
             Ok(owner) => owner,
@@ -169,16 +185,21 @@ pub fn sync_codex_once(
         options.identity_source = Some(&lookup);
         options.is_cancelled = Some(scope.cancelled);
         options.rebuild = force_rebuild;
-        let mut scan = scan_file(roots, &file.path, &options).map_err(err)?;
-        if scan.cancelled || (scope.cancelled)() {
+        let scanned = scan_file(roots, &file.path, &options);
+        if (scope.cancelled)() {
             break;
         }
         if let Some(e) = lookup_error.into_inner() {
             return Err(e);
         }
+        let Some(mut scan) = summary.file_result(&file.path, scanned) else { continue };
+        if scan.cancelled {
+            break;
+        }
         let cp = &scan.next_checkpoint;
         if cp.file_identity.as_ref() != Some(identity) {
-            return Err("source replaced between discovery and scan".into());
+            summary.record_file_error(&file.path, "source replaced between discovery and scan");
+            continue;
         }
         summary.scanned_files += 1;
         summary.rebased_files += usize::from(scan.rebased);
@@ -241,7 +262,11 @@ pub fn sync_codex_once(
             .as_ref()
             .map(SourceState::expected_version)
             .unwrap_or_default();
-        let checkpoint_json = serde_json::to_string(cp).map_err(err)?;
+        let Some(checkpoint_json) = summary.file_result(&file.path, serde_json::to_string(cp)) else {
+            continue;
+        };
+        let created = file.identity.creation_time_100ns.map(i64::try_from).transpose();
+        let Some(creation_time_100ns) = summary.file_result(&file.path, created) else { continue };
         let revision = digest(
             format!(
                 "{}|{}|{}",
@@ -255,7 +280,11 @@ pub fn sync_codex_once(
         // forced scan starts a fresh scanner generation at byte zero.
         let generation = match &old {
             Some(s) if force_rebuild || scan.rebased => {
-                s.generation.checked_add(1).ok_or("generation overflow")?
+                let Some(next) = s.generation.checked_add(1) else {
+                    summary.record_file_error(&file.path, "generation overflow");
+                    continue;
+                };
+                next
             }
             Some(s) => s.generation,
             None => cp.generation,
@@ -277,11 +306,7 @@ pub fn sync_codex_once(
                 current_path_hash: path_hash.clone(),
                 volume_serial: volume,
                 file_index: index,
-                creation_time_100ns: identity
-                    .creation_time_100ns
-                    .map(i64::try_from)
-                    .transpose()
-                    .map_err(err)?,
+                creation_time_100ns,
                 generation,
                 committed_offset: cp.byte_offset,
                 version_token: revision,
@@ -303,9 +328,11 @@ pub fn sync_codex_once(
         if unchanged_tail(&batch, old.as_ref()) {
             continue;
         }
-        summary.checkpoint_writes += 1;
+        let observations = !batch.quotas.is_empty() || !batch.credits.is_empty();
         match store.commit(batch).map_err(err)? {
             CommitOutcome::Committed(counts) => {
+                summary.checkpoint_writes += 1;
+                summary.observations_written |= observations;
                 summary.committed_entries += counts.inserted;
                 if let Some(at)=scan.last_completion_ms {summary.finished_replies.push((id.to_string(),at));}
             }
@@ -365,11 +392,11 @@ impl StatusLineCache {
             self.key = Some(key.clone());
             self.context = snapshot.context.take();
             self.observed_at_ms = snapshot.quotas.first().and_then(|q| q.event_time_ms);
-            commit_quota_snapshot(store, snapshot, key, now, statusline::SCOPE)?;
+            let written = commit_quota_snapshot(store, snapshot, key, now, statusline::SCOPE)?;
             self.stamp = Some(stamp);
             self.invalid_stamp = false;
             self.readable = true;
-            Ok(true)
+            Ok(written)
         } else {
             self.readable = !self.invalid_stamp;
             Ok(false)
@@ -383,7 +410,7 @@ pub(crate) fn commit_quota_snapshot(
     cache_key: String,
     now: i64,
     scope: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Hash only projected metadata. Arrival time must not turn an idle poll
     // into a new observation or refresh its age.
     for q in &mut snapshot.quotas {
@@ -394,7 +421,7 @@ pub(crate) fn commit_quota_snapshot(
     }
     let revision = digest(&serde_json::to_vec(&(&cache_key, &snapshot.quotas, &snapshot.credit)).map_err(err)?);
     let old = store.source_state(scope).map_err(err)?;
-    if old.as_ref().is_some_and(|s| s.version_token == revision) { return Ok(()) }
+    if old.as_ref().is_some_and(|s| s.version_token == revision) { return Ok(false) }
     for q in &mut snapshot.quotas {
         q.ingested_at_ms = if q.event_time_trusted {
             now
@@ -421,7 +448,7 @@ pub(crate) fn commit_quota_snapshot(
         credits: snapshot.credit.into_iter().collect(),
     };
     match store.commit(batch).map_err(err)? {
-        CommitOutcome::Committed(_) => Ok(()),
+        CommitOutcome::Committed(_) => Ok(true),
         CommitOutcome::StaleConflict => Err("Superseded statusLine snapshot".into()),
     }
 }
@@ -435,8 +462,10 @@ pub fn sync_antigravity_once(
     scope: ScanScope<'_>,
 ) -> Result<SyncSummary, String> {
     let start = Instant::now();
+    let mut summary = SyncSummary::default();
     let files = scope
         .files(
+            &mut summary,
             || {
                 tokenpulse_provider_antigravity::paths::discover_transcript_files_while(
                     roots,
@@ -446,10 +475,7 @@ pub fn sync_antigravity_once(
             |path| tokenpulse_provider_antigravity::paths::describe_log(roots, path),
         )
         .map_err(err)?;
-    let mut summary = SyncSummary {
-        discovered_files: files.len(),
-        ..Default::default()
-    };
+    summary.discovered_files = files.len();
     for file in files {
         if (scope.cancelled)() {
             break;
@@ -459,26 +485,22 @@ pub fn sync_antigravity_once(
         let scanner = scanners.entry(id.clone()).or_default();
         let old = store.source_state(&id).map_err(err)?;
         let previous = old.as_ref().filter(|_| !force_rebuild);
-        let checkpoint = previous
+        let decoded = previous
             .map(|s| serde_json::from_str::<AgDualTrackCheckpoint>(&s.checkpoint_json))
-            .transpose()
-            .map_err(err)?;
+            .transpose();
+        let Some(checkpoint) = summary.file_result(&file.path, decoded) else { continue };
         let vmode = if force_rebuild {
             VerificationMode::Full
         } else {
             VerificationMode::Tail
         };
-        let scan = scanner
-            .scan_with_cancel(
-                roots,
-                &file.path,
-                &id,
-                checkpoint.as_ref(),
-                vmode,
-                now_ms,
-                scope.cancelled,
-            )
-            .map_err(err)?;
+        let scanned = scanner.scan_with_cancel(
+            roots, &file.path, &id, checkpoint.as_ref(), vmode, now_ms, scope.cancelled,
+        );
+        if (scope.cancelled)() {
+            break;
+        }
+        let Some(scan) = summary.file_result(&file.path, scanned) else { continue };
         if !force_rebuild && !scan.rebased {
             if let Some(created) = scan.last_reply_at_ms {
                 // A long reply can be created well before its terminal record is appended.
@@ -513,7 +535,11 @@ pub fn sync_antigravity_once(
             .as_ref()
             .map(SourceState::expected_version)
             .unwrap_or_default();
-        let checkpoint_json = serde_json::to_string(cp).map_err(err)?;
+        let Some(checkpoint_json) = summary.file_result(&file.path, serde_json::to_string(cp)) else {
+            continue;
+        };
+        let created = file.identity.creation_time_100ns.map(i64::try_from).transpose();
+        let Some(creation_time_100ns) = summary.file_result(&file.path, created) else { continue };
         let revision = digest(
             format!(
                 "{}|{}|{}",
@@ -525,7 +551,11 @@ pub fn sync_antigravity_once(
         );
         let generation = match &old {
             Some(s) if force_rebuild || scan.rebased => {
-                s.generation.checked_add(1).ok_or("generation overflow")?
+                let Some(next) = s.generation.checked_add(1) else {
+                    summary.record_file_error(&file.path, "generation overflow");
+                    continue;
+                };
+                next
             }
             Some(s) => s.generation,
             None => cp.generation,
@@ -546,12 +576,7 @@ pub fn sync_antigravity_once(
                     .file_index
                     .map(|x| x.to_string())
                     .unwrap_or_default(),
-                creation_time_100ns: file
-                    .identity
-                    .creation_time_100ns
-                    .map(i64::try_from)
-                    .transpose()
-                    .map_err(err)?,
+                creation_time_100ns,
                 generation,
                 committed_offset: cp.byte_offset,
                 version_token: revision,
@@ -573,9 +598,11 @@ pub fn sync_antigravity_once(
         if unchanged_tail(&batch, old.as_ref()) {
             continue;
         }
-        summary.checkpoint_writes += 1;
         match store.commit(batch).map_err(err)? {
-            CommitOutcome::Committed(counts) => summary.committed_entries += counts.inserted,
+            CommitOutcome::Committed(counts) => {
+                summary.checkpoint_writes += 1;
+                summary.committed_entries += counts.inserted;
+            }
             CommitOutcome::StaleConflict => summary.skipped_stale += 1,
         }
     }
@@ -736,7 +763,7 @@ pub fn run_verification(roots: &CodexRoots, db_path: &Path) -> Result<VerifyRepo
     report.passed = report.round1.discovered_files > 0
         && [&report.round1, &report.round2, &report.round3]
             .iter()
-            .all(|r| r.skipped_stale == 0)
+            .all(|r| r.skipped_stale == 0 && r.file_errors == 0)
         && report.incremental_validation_within_limit
         && report.incremental_no_inserts
         && report.incremental_metrics_equal
@@ -768,6 +795,43 @@ mod tests {
         json!({"type":"event_msg","payload":{"type":"token_count","info":{
             "total_token_usage":{"input_tokens":n},"last_token_usage":{"input_tokens":last}
         }}})
+    }
+
+    #[test]
+    fn bad_checkpoint_does_not_block_the_next_codex_file() {
+        let dir = std::env::temp_dir().join(format!("tokenpulse-checkpoint-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let roots = CodexRoots::new(fixture.0.join("home"));
+        let [active, _, _] = roots.scan_roots();
+        fs::create_dir_all(&active).unwrap();
+        let bad = active.join("a.jsonl");
+        let good = active.join("b.jsonl");
+        rows(&bad, &[json!({"type":"session_meta","payload":{"id":"bad"}})]);
+        rows(&good, &[json!({"type":"session_meta","payload":{"id":"good"}})]);
+        let store = StoreHandle::open(fixture.0.join("usage.db")).unwrap();
+        let described = tokenpulse_provider_codex::paths::describe_log(&roots, &bad).unwrap();
+        let path_hash = digest(described.path.as_os_str().as_encoded_bytes());
+        let batch = CommitBatch {
+            expected: Default::default(),
+            source: SourceState {
+                source_id: path_hash.clone(), provider: ProviderId::Codex,
+                current_path_hash: path_hash, volume_serial: String::new(), file_index: String::new(),
+                creation_time_100ns: None, generation: 0, committed_offset: 0,
+                version_token: digest(b"old checkpoint"), checkpoint_json: "{}".into(),
+                resume_state_json: "{}".into(), sealed_before_ms: None, updated_at_ms: 0,
+            },
+            mode: CommitMode::Rebuild { complete_without_gaps: true, seen_request_ids: Default::default() },
+            entries: vec![], identity_links: vec![],
+            identity_seeds: vec![], quotas: vec![], credits: vec![],
+        };
+        assert!(matches!(store.commit(batch).unwrap(), CommitOutcome::Committed(_)));
+        let paths = BTreeSet::from([bad, good]);
+        let summary = sync_codex_once(&roots, &store, 1, false, ScanScope {
+            paths: Some(&paths), cancelled: &|| false,
+        }).unwrap();
+        assert_eq!(summary.discovered_files, 2);
+        assert_eq!((summary.file_errors, summary.scanned_files, summary.checkpoint_writes), (1, 1, 1));
     }
 
     #[test]

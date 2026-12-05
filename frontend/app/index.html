@@ -15,6 +15,10 @@
           <img src="./logo.svg" alt="TokenPulse">
           <span>TokenPulse</span>
         </div>
+        <div class="ctrl-group page-nav" role="tablist" aria-label="View">
+          <button class="seg-btn active" role="tab" aria-selected="true" data-page="overview" data-i18n="pageOverview"></button>
+          <button class="seg-btn" role="tab" aria-selected="false" data-page="calendar" data-i18n="pageCalendar"></button>
+        </div>
         <span id="sync-status-badge" class="badge badge-neutral sync-pill" role="button" tabindex="0"></span>
         <span id="status-toast" class="status-toast" aria-live="polite"></span>
       </div>
@@ -25,7 +29,7 @@
           <button class="seg-btn" data-filter="antigravity"><i class="provider-dot dot-ag"></i>Antigravity</button>
           <button class="seg-btn" data-filter="codex"><i class="provider-dot dot-codex"></i>Codex</button>
         </div>
-        <div class="ctrl-group" role="group" aria-label="Range">
+        <div id="global-range-group" class="ctrl-group" role="group" aria-label="Range">
           <button class="seg-btn" data-range="today" data-i18n="rangeToday"></button>
           <button class="seg-btn" data-range="7d" data-i18n="range7d"></button>
           <button class="seg-btn" data-range="30d" data-i18n="range30d"></button>
@@ -45,6 +49,7 @@
         </div>
         <button id="dismiss-recovery" type="button" class="action-btn action-btn-sm" data-i18n="dismiss"></button>
       </section>
+      <div id="page-overview" class="page-view">
       <!-- KPI Row -->
       <section class="kpi-grid">
         <article class="card kpi-card kpi-hero">
@@ -100,7 +105,7 @@
         </article>
       </section>
 
-      <!-- Middle Row: Trend + 5-Tier Heatmap | Platform Quotas -->
+      <!-- Middle Row: Daily Token Trend | Platform Quotas -->
       <section class="mid-grid">
         <article class="card trend-card">
           <div class="card-head trend-head">
@@ -115,6 +120,11 @@
                 <span class="legend-item"><i class="legend-swatch sw-input"></i><span data-i18n="seriesInput"></span></span>
                 <span class="legend-item"><i class="legend-swatch sw-output"></i><span data-i18n="seriesOutput"></span></span>
               </div>
+              <div id="trend-days" class="ctrl-group">
+                <button class="seg-btn active" data-trend-days="7" aria-pressed="true" data-i18n="days7"></button>
+                <button class="seg-btn" data-trend-days="14" aria-pressed="false" data-i18n="days14"></button>
+                <button class="seg-btn" data-trend-days="30" aria-pressed="false" data-i18n="days30"></button>
+              </div>
               <div id="trend-layout" class="ctrl-group">
                 <button class="seg-btn active" data-layout="stacked" aria-pressed="true" data-i18n="layoutStacked"></button>
                 <button class="seg-btn" data-layout="paired" aria-pressed="false" data-i18n="layoutPaired"></button>
@@ -122,22 +132,6 @@
             </div>
           </div>
           <div id="trend-chart" class="chart-wrap"></div>
-
-          <div class="heatmap-wrap">
-            <div class="card-head">
-              <span class="card-label" data-i18n="heatmapTitle"></span>
-              <div class="hm-scale">
-                <span data-i18n="less"></span>
-                <span class="hm-swatch hm-lv-0"></span>
-                <span class="hm-swatch hm-lv-1"></span>
-                <span class="hm-swatch hm-lv-2"></span>
-                <span class="hm-swatch hm-lv-3"></span>
-                <span class="hm-swatch hm-lv-4"></span>
-                <span data-i18n="more"></span>
-              </div>
-            </div>
-            <div id="heatmap-grid" class="heatmap-grid"></div>
-          </div>
         </article>
 
         <article class="card quota-card">
@@ -213,6 +207,53 @@
             </thead>
             <tbody id="model-tbody"></tbody>
           </table>
+        </div>
+      </section>
+      </div>
+
+      <!-- Page 2: Monthly Activity Calendar -->
+      <section id="page-calendar" class="page-view hidden">
+        <div class="cal-grid">
+          <article class="card cal-card">
+            <div class="card-head cal-head">
+              <div class="cal-nav">
+                <button id="cal-prev" type="button" class="action-btn action-btn-sm" aria-label="Previous month">‹</button>
+                <strong id="cal-month-title" class="cal-month-title tnum">—</strong>
+                <button id="cal-next" type="button" class="action-btn action-btn-sm" aria-label="Next month">›</button>
+                <button id="cal-today" type="button" class="action-btn action-btn-sm" data-i18n="calToday"></button>
+              </div>
+              <div class="hm-scale">
+                <span data-i18n="less"></span>
+                <span class="hm-swatch hm-lv-0"></span>
+                <span class="hm-swatch hm-lv-1"></span>
+                <span class="hm-swatch hm-lv-2"></span>
+                <span class="hm-swatch hm-lv-3"></span>
+                <span class="hm-swatch hm-lv-4"></span>
+                <span data-i18n="more"></span>
+              </div>
+            </div>
+            <div id="cal-weekdays" class="cal-weekdays"></div>
+            <div id="cal-days" class="cal-days"></div>
+          </article>
+
+          <article class="card quota-card cal-side-card">
+            <section class="quota-section cal-month-summary">
+              <div class="card-head">
+                <span class="card-label" data-i18n="calSummaryTitle"></span>
+                <span id="cal-provider-badge" class="badge badge-neutral"></span>
+              </div>
+              <div id="cal-month-total" class="kpi-value tnum">—</div>
+              <div id="cal-month-bar" class="stack-bar"></div>
+              <div id="cal-month-stats" class="cal-stats tnum"></div>
+            </section>
+            <section class="quota-section cal-day-detail">
+              <div class="card-head">
+                <span id="cal-day-title" class="cal-day-title tnum">—</span>
+                <span id="cal-day-meta" class="mono muted-xs tnum"></span>
+              </div>
+              <div id="cal-day-body" class="cal-day-body"></div>
+            </section>
+          </article>
         </div>
       </section>
     </main>
@@ -318,7 +359,7 @@
           <input id="cfg-auto-update" type="checkbox">
         </label>
         <div class="setting-row">
-          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.5.0</span>
+          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.5.1</span>
           <div class="update-actions">
             <button id="btn-check-update" class="action-btn action-btn-sm" data-i18n="btnCheckUpdate"></button>
             <button id="btn-open-repo" class="action-btn action-btn-sm" data-i18n="btnOpenRepo"></button>
