@@ -367,7 +367,7 @@
     },
     updateStatus: {
       state: 'idle',
-      current_version: '1.5.3',
+      current_version: '1.5.4',
       latest_tag: null,
       error: null,
     },
@@ -1042,6 +1042,7 @@
         const rows = codex
           ? rawRows.slice().sort((a, b) => (a.period_kind === 'Weekly' ? 0 : 1) - (b.period_kind === 'Weekly' ? 0 : 1))
           : rawRows;
+        const latestReading = rows.reduce((at, q) => Math.max(at, q.observed_at_ms ?? 0), 0);
         for (const q of rows) {
           const st = q.state;
           const win = st?.TokenWindow;
@@ -1058,7 +1059,8 @@
             right.append(el('small', '', win.request_count + (en ? ' requests' : ' 次请求')));
             meta = en ? 'Window total' : '窗口累计';
           } else if (!codex) {
-            const { value, pct, detail, nextTick: tick } = antigravityQuota(q, snap?.updated_at_ms, now, p.availability === 'CachedOnly');
+            const cached = p.availability === 'CachedOnly' || (q.observed_at_ms != null && q.observed_at_ms < latestReading);
+            const { value, pct, detail, nextTick: tick } = antigravityQuota(q, snap?.updated_at_ms, now, cached);
             nextTick = Math.min(nextTick, tick);
             const valNode = el('span', '', value);
             if (pct != null && pct <= 25) valNode.style.color = quotaColor(100 - pct, p.provider);
@@ -1513,7 +1515,7 @@
 
   function renderUpdateStatus() {
     const st = uiState.updateStatus || {};
-    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.5.3';
+    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.5.4';
     const verNode = document.getElementById('app-version-label');
     if (verNode) verNode.textContent = `TokenPulse ${curVer}`;
 

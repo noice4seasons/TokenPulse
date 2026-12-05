@@ -432,6 +432,25 @@ pub(crate) fn commit_quota_snapshot(
     if let Some(c) = &mut snapshot.credit {
         c.ingested_at_ms = now;
     }
+    if scope == crate::desktop_quota::SCOPE
+        && old.as_ref().is_some_and(|s| s.current_path_hash == cache_key)
+    {
+        // A reply can finish while only one of the two UIA balances has loaded.
+        // Keep the other period's actual observation, including both timestamps
+        // and its original deadline. A new window/project key never inherits it.
+        let (previous, _) = store.local_quota_snapshot(
+            ProviderId::Antigravity, crate::desktop_quota::SCOPE, cache_key.clone(),
+        ).map_err(err)?;
+        for prior in previous.into_iter().filter(|q| q.used_pct.is_some()) {
+            match snapshot.quotas.iter_mut().find(|q|
+                q.target_id == prior.target_id && q.period_kind == prior.period_kind
+            ) {
+                Some(row) if row.used_pct.is_none() => *row = prior,
+                None => snapshot.quotas.push(prior),
+                _ => {}
+            }
+        }
+    }
     let expected = old.as_ref().map(SourceState::expected_version).unwrap_or_default();
     let batch = CommitBatch {
         expected,
@@ -832,6 +851,41 @@ mod tests {
         }).unwrap();
         assert_eq!(summary.discovered_files, 2);
         assert_eq!((summary.file_errors, summary.scanned_files, summary.checkpoint_writes), (1, 1, 1));
+    }
+
+    #[test]
+    fn partial_desktop_refresh_updates_only_observed_periods_in_the_same_window() {
+        use crate::desktop_quota::SCOPE;
+        use tokenpulse_core_domain::quota::{QuotaPeriodKind::{Weekly, FiveHour}, QuotaSourceKind, QuotaWindowState};
+        let dir = std::env::temp_dir().join(format!("tokenpulse-partial-quota-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let store = StoreHandle::open(fixture.0.join("usage.db")).unwrap();
+        let row = |period_kind, used_pct, at, reset| QuotaObservation {
+            provider: ProviderId::Antigravity, scope_id: SCOPE.into(),
+            target_id: "gemini".into(), target_label: "Gemini Models".into(), account_confirmed: false,
+            period_kind, used_pct, resets_at_ms: Some(reset), event_time_ms: Some(at),
+            event_time_trusted: true, ingested_at_ms: at, source_kind: QuotaSourceKind::CachedSnapshot,
+        };
+        let save = |key: &str, at, quotas| {
+            let snapshot = statusline::StatusLineSnapshot { quotas, credit: None, context: None, scope_tag: None };
+            assert!(commit_quota_snapshot(&store, snapshot, key.into(), at, SCOPE).unwrap());
+            store.local_quota_snapshot(ProviderId::Antigravity, SCOPE, key.into()).unwrap().0
+        };
+        let weekly = row(Weekly, Some(61.), 1000, 9000);
+        save("one", 1000, vec![weekly.clone(), row(FiveHour, Some(46.), 1000, 7000)]);
+        for (at, missing_label) in [(2000, true), (3000, false)] {
+            let five = row(FiveHour, Some(100.), at, 7000);
+            let mut fresh = vec![five.clone()];
+            if !missing_label { fresh.push(row(Weekly, None, at, 11000)); }
+            let stored = save("one", at, fresh);
+            assert_eq!(stored.len(), 2);
+            assert!(stored.contains(&weekly) && stored.contains(&five));
+            assert!(matches!(stored.iter().find(|q| q.period_kind == Weekly).unwrap().window_state(9000),
+                QuotaWindowState::AwaitingNewActivity { expired_at_ms: 9000, .. }));
+        }
+        let only = row(FiveHour, Some(0.), 4000, 10000);
+        assert_eq!(save("two", 4000, vec![only.clone()]), vec![only]);
     }
 
     #[test]

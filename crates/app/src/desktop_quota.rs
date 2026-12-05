@@ -212,16 +212,41 @@ enum DocumentError {
     Unreadable,
     OutsideHub,
 }
+
+// Electron exposes the hub's empty background and input catcher as UIA
+// documents, even when the conversation document is momentarily absent.
+// Recognise only the inert markup shipped by Antigravity. Other data: pages
+// (including login surfaces) cannot justify retaining the window's quota.
+fn hub_placeholder(url: &str) -> bool {
+    const CATCHER: &str = "data:text/html,<!doctype html><html style=\"margin:0;width:100%;height:100%;overflow:hidden;background:transparent;user-select:none\"><body style=\"margin:0;width:100%;height:100%;overflow:hidden;background:transparent;user-select:none\"></body></html>";
+    if matches!(url, "" | "about:blank" | CATCHER) {
+        return true;
+    }
+    let Some(colors) = url
+        .strip_prefix(
+            "data:text/html,<!doctype html><html style=\"margin:0;height:100%;background:%23",
+        )
+        .and_then(|rest| rest.strip_suffix("\"></body></html>"))
+    else {
+        return false;
+    };
+    colors
+        .split_once("\"><body style=\"margin:0;height:100%;background:%23")
+        .is_some_and(|(a, b)| a == b && a.len() == 6 && a.bytes().all(|v| v.is_ascii_hexdigit()))
+}
+fn document_route(url: &str) -> Result<Route, DocumentError> {
+    if hub_placeholder(url) {
+        return Err(DocumentError::Unreadable);
+    }
+    hub_route(url).ok_or(DocumentError::OutsideHub)
+}
 unsafe fn route_of(d: &El) -> Result<Route, DocumentError> {
     let url = d
         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
         .and_then(|p| p.CurrentValue())
         .map_err(|_| DocumentError::Unreadable)?
         .to_string();
-    if url.is_empty() || url == "about:blank" {
-        return Err(DocumentError::Unreadable);
-    }
-    hub_route(&url).ok_or(DocumentError::OutsideHub)
+    document_route(&url)
 }
 unsafe fn document(a: &IUIAutomation, root: &El) -> Result<(El, Route), DocumentError> {
     let ds = root
@@ -808,6 +833,37 @@ mod tests {
             10
         )
         .is_empty());
+    }
+    #[test]
+    fn reply_refresh_survives_the_native_curtain_without_consuming_the_reply() {
+        const CURTAIN: &str = "data:text/html,<!doctype html><html style=\"margin:0;height:100%;background:%23FFFFFF\"><body style=\"margin:0;height:100%;background:%23FFFFFF\"></body></html>";
+        let id = "00000000-0000-0000-0000-000000000001";
+        let route = hub_route(&format!("https://127.0.0.1:1234/c/{id}")).unwrap();
+        let h = HWND::default();
+        let mut m = Monitor::default();
+        m.visit(h, 17, &route, 100);
+        m.observed = true;
+        m.startup = false;
+        m.reply(id.into(), 120);
+        let key = m.key.clone();
+        for page in [CURTAIN.to_owned(), CURTAIN.replace("FFFFFF", "202124")] {
+            let error = document_route(&page).err().unwrap();
+            assert!(matches!(m.document_error(h, 17, error), Change::CachedOnly));
+            assert!(m.observed && m.key == key);
+        }
+        assert!(matches!(m.visit(h, 17, &route, 130), Change::None));
+        assert_eq!(m.pending.front(), Some(&(id.to_owned(), 120)));
+        assert_eq!(m.next_entry(Some(120)), Some(Entry::Ring));
+        for page in [
+            "https://127.0.0.1:1234/login".into(),
+            "data:text/html,sign-in".into(),
+            CURTAIN.replace("</body>", "sign-in</body>"),
+        ] {
+            assert!(matches!(
+                document_route(&page),
+                Err(DocumentError::OutsideHub)
+            ));
+        }
     }
     #[test]
     fn scope_requires_the_local_hub_and_rejects_sign_in_and_settings() {
