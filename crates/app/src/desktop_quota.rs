@@ -95,7 +95,13 @@ fn parse_group(lines: &[String], at: i64) -> Vec<QuotaObservation> {
             source_kind: QuotaSourceKind::CachedSnapshot,
         });
     }
-    rows
+    // The popup can mount period labels before it has loaded any balances.
+    // An empty result keeps that intermediate state out of ReplaceQuotaSnapshot.
+    if rows.iter().any(|q| q.used_pct.is_some()) {
+        rows
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -121,16 +127,30 @@ fn hub_route(url: &str) -> Option<Route> {
                 }
             })
     };
-    let mut project = String::new();
+    let mut project = None;
     for part in query.split('&') {
-        if part.starts_with("settingsOpen=true") || part.starts_with("settingsScreen=") {
+        if part == "login=true"
+            || part.starts_with("settingsOpen=true")
+            || part.starts_with("settingsScreen=")
+        {
             return None;
         }
-        if let Some(v) = part.strip_prefix("project=") {
-            if !uuid(v) {
+        if let Some(v) = part
+            .strip_prefix("project=")
+            .or_else(|| part.strip_prefix("section="))
+        {
+            // The hub uses this literal for standalone chats. The home route
+            // can omit the parameter entirely for the same workspace.
+            let v = if v == "outside-of-project" {
+                ""
+            } else if uuid(v) {
+                v
+            } else {
+                return None;
+            };
+            if project.replace(v).is_some_and(|old| old != v) {
                 return None;
             }
-            project = v.to_owned()
         }
     }
     let chat = if path.is_empty() {
@@ -144,7 +164,7 @@ fn hub_route(url: &str) -> Option<Route> {
     };
     Some(Route {
         origin: port.into(),
-        project,
+        project: project.unwrap_or_default().into(),
         chat,
     })
 }
@@ -187,32 +207,41 @@ unsafe fn only(
         .then(|| all.GetElement(0).ok())
         .flatten()
 }
-unsafe fn route_of(d: &El) -> Option<Route> {
+#[derive(Clone, Copy)]
+enum DocumentError {
+    Unreadable,
+    OutsideHub,
+}
+unsafe fn route_of(d: &El) -> Result<Route, DocumentError> {
     let url = d
         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-        .ok()?
-        .CurrentValue()
-        .ok()?;
-    hub_route(&url.to_string())
+        .and_then(|p| p.CurrentValue())
+        .map_err(|_| DocumentError::Unreadable)?
+        .to_string();
+    if url.is_empty() || url == "about:blank" {
+        return Err(DocumentError::Unreadable);
+    }
+    hub_route(&url).ok_or(DocumentError::OutsideHub)
 }
-unsafe fn document(a: &IUIAutomation, root: &El) -> Option<(El, Route)> {
+unsafe fn document(a: &IUIAutomation, root: &El) -> Result<(El, Route), DocumentError> {
     let ds = root
         .FindAll(
             TreeScope_Descendants,
-            &condition(a, UIA_DocumentControlTypeId, None)?,
+            &condition(a, UIA_DocumentControlTypeId, None).ok_or(DocumentError::Unreadable)?,
         )
-        .ok()?;
+        .map_err(|_| DocumentError::Unreadable)?;
     let mut found = None;
-    for i in 0..ds.Length().ok()?.min(8) {
-        let d = ds.GetElement(i).ok()?;
-        if let Some(r) = route_of(&d) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some((d, r))
+    let mut error = DocumentError::Unreadable;
+    for i in 0..ds.Length().map_err(|_| DocumentError::Unreadable)?.min(8) {
+        let Ok(d) = ds.GetElement(i) else { continue };
+        match route_of(&d) {
+            Ok(r) if found.is_none() => found = Some((d, r)),
+            Ok(_) => return Err(DocumentError::OutsideHub),
+            Err(DocumentError::OutsideHub) => error = DocumentError::OutsideHub,
+            Err(DocumentError::Unreadable) => {}
         }
     }
-    found
+    found.ok_or(error)
 }
 unsafe fn gemini(a: &IUIAutomation, doc: &El, at: i64) -> Option<Vec<QuotaObservation>> {
     let g = only(
@@ -456,7 +485,8 @@ pub enum Change {
 pub struct Monitor {
     automation: Option<IUIAutomation>,
     com: bool,
-    owner: Option<(HWND, u32, El, Route)>,
+    owner: Option<(HWND, u32, Route)>,
+    doc: Option<El>,
     key: String,
     startup: bool,
     attempts: u8,
@@ -467,7 +497,7 @@ pub struct Monitor {
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.owner = None;
+        self.doc = None;
         self.automation = None;
         if self.com {
             unsafe { CoUninitialize() }
@@ -514,6 +544,7 @@ impl Monitor {
     }
     fn detach_window(&mut self) {
         self.owner = None;
+        self.doc = None;
         self.startup = false;
         self.pending.clear();
         self.attempts = 0;
@@ -539,15 +570,43 @@ impl Monitor {
     pub fn tick(&mut self, at: i64) -> Change {
         unsafe { self.sample(at) }
     }
-    unsafe fn unverified_window(&mut self, h: HWND) -> Change {
-        // The owner may disappear while UI Automation is reading its document.
-        if self.owner.as_ref().is_some_and(|(old, id, ..)| {
-            *old == h && (!IsWindow(h).as_bool() || pid(h) != *id)
-        }) {
-            self.window_closed()
-        } else {
-            self.clear()
+    fn document_error(&mut self, h: HWND, id: u32, error: DocumentError) -> Change {
+        self.doc = None;
+        if matches!(error, DocumentError::Unreadable)
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|(old, p, _)| *old == h && *p == id)
+        {
+            return if self.observed {
+                Change::CachedOnly
+            } else {
+                Change::None
+            };
         }
+        self.clear()
+    }
+    fn visit(&mut self, h: HWND, id: u32, route: &Route, at: i64) -> Change {
+        if let Some((old, p, r)) = &mut self.owner {
+            if *old == h && *p == id && r.origin == route.origin && r.project == route.project {
+                if r.chat != route.chat {
+                    r.chat.clone_from(&route.chat);
+                    if !self.observed {
+                        self.request_usage();
+                    }
+                }
+                return Change::None;
+            }
+        }
+        let change = self.clear();
+        self.startup = true;
+        use sha2::{Digest, Sha256};
+        self.key = hex::encode(Sha256::digest(format!(
+            "{at}:{h:?}:{id}:{}:{}",
+            route.origin, route.project
+        )));
+        self.owner = Some((h, id, route.clone()));
+        change
     }
     fn unavailable(&mut self, chat: Option<&String>, ready: Option<i64>) -> Change {
         self.attempts += 1;
@@ -591,42 +650,37 @@ impl Monitor {
             return Change::None;
         };
         // Idle checks read just the cached document's navigation property. No transcript text.
+        let id = pid(h);
         let cached = self
             .owner
             .as_ref()
-            .filter(|(hw, id, ..)| *hw == h && *id == pid(h))
-            .and_then(|(_, _, d, _)| route_of(d).map(|r| (d.clone(), r)));
-        let Some((doc, route)) = cached.or_else(|| {
+            .filter(|(hw, p, _)| *hw == h && *p == id)
+            .and(self.doc.as_ref())
+            .map(|d| route_of(d).map(|r| (d.clone(), r)));
+        let lookup = || {
             a.ElementFromHandle(h)
-                .ok()
+                .map_err(|_| DocumentError::Unreadable)
                 .and_then(|root| document(&a, &root))
-        }) else {
-            return self.unverified_window(h);
         };
-        let same = self.owner.as_ref().is_some_and(|(old, id, d, r)| {
-            *old == h
-                && *id == pid(h)
-                && r.origin == route.origin
-                && r.project == route.project
-                && a.CompareElements(d, &doc).is_ok_and(|b| b.as_bool())
-        });
-        if !same {
-            let change = self.clear();
-            self.startup = true;
-            use sha2::{Digest, Sha256};
-            // A fresh capture is required after changing window, project or sign-in surface.
-            // No raw UI address, account identifier or conversation identifier is persisted.
-            self.key = hex::encode(Sha256::digest(format!(
-                "{at}:{:?}:{}:{}:{}",
-                h,
-                pid(h),
-                route.origin,
-                route.project
-            )));
-            self.owner = Some((h, pid(h), doc.clone(), route.clone()));
-            if matches!(change, Change::Clear) {
-                return change;
+        let result = match cached {
+            Some(Ok(pair)) => Ok(pair),
+            Some(Err(DocumentError::OutsideHub)) => lookup().map_err(|_| DocumentError::OutsideHub),
+            _ => lookup(),
+        };
+        let (doc, route) = match result {
+            Ok(pair) => pair,
+            Err(_)
+                if !IsWindow(h).as_bool()
+                    && self.owner.as_ref().is_some_and(|(old, ..)| *old == h) =>
+            {
+                return self.window_closed()
             }
+            Err(error) => return self.document_error(h, id, error),
+        };
+        let change = self.visit(h, id, &route, at);
+        self.doc = Some(doc.clone());
+        if matches!(change, Change::Clear) {
+            return change;
         }
         self.pending
             .retain(|(_, t)| at.saturating_sub(*t) <= 120_000);
@@ -648,15 +702,24 @@ impl Monitor {
         match capture(&a, &doc, h, entry, at) {
             Capture::Busy => Change::None,
             Capture::Observed(rows) => {
-                if !a
-                    .ElementFromHandle(h)
-                    .ok()
-                    .and_then(|root| document(&a, &root))
-                    .is_some_and(|(d, r)| {
-                        r == route && a.CompareElements(&d, &doc).is_ok_and(|b| b.as_bool())
-                    })
-                {
-                    return self.unverified_window(h);
+                if !IsWindow(h).as_bool() {
+                    return self.window_closed();
+                }
+                if pid(h) != id {
+                    return self.clear();
+                }
+                match lookup() {
+                    Ok((d, r))
+                        if r == route && a.CompareElements(&d, &doc).is_ok_and(|b| b.as_bool()) => {
+                    }
+                    // Navigation raced the read. Discard these rows and recheck the
+                    // verified scope without losing a previous same-project snapshot.
+                    Ok((d, r)) => {
+                        let change = self.visit(h, id, &r, at);
+                        self.doc = Some(d);
+                        return change;
+                    }
+                    Err(error) => return self.document_error(h, id, error),
                 }
                 self.startup = false;
                 self.observed = true;
@@ -739,6 +802,14 @@ mod tests {
         assert_eq!(reset_delta("Resets in 7h 9x"), None);
     }
     #[test]
+    fn loading_popup_cannot_replace_a_snapshot_with_missing_balances() {
+        assert!(parse_group(
+            &lines(&["Weekly limit", "Resets in 2h", "5h limit", "—"]),
+            10
+        )
+        .is_empty());
+    }
+    #[test]
     fn scope_requires_the_local_hub_and_rejects_sign_in_and_settings() {
         let id = "00000000-0000-0000-0000-000000000001";
         let r = hub_route(&format!("https://127.0.0.1:1234/c/{id}?project={id}")).unwrap();
@@ -747,11 +818,89 @@ mod tests {
         for invalid in [
             "https://example.org/",
             "https://127.0.0.1:80/login",
+            "https://127.0.0.1:80/?login=true",
             "https://127.0.0.1:80/?settingsOpen=true",
             "https://127.0.0.1:80/c/not-valid",
+            "https://127.0.0.1:80/?project=unrecognised",
+            "https://127.0.0.1:80/?section=unrecognised",
+            "https://127.0.0.1:80/?project=outside-of-project&section=00000000-0000-0000-0000-000000000001",
         ] {
             assert!(hub_route(invalid).is_none())
         }
+    }
+    #[test]
+    fn opening_an_empty_chat_preserves_the_verified_windows_quota() {
+        let base = "https://127.0.0.1:1234";
+        let id = "00000000-0000-0000-0000-000000000001";
+        let h = HWND::default();
+        for (chat_query, home_query) in [
+            (String::new(), "?project=outside-of-project".into()),
+            ("?project=outside-of-project".into(), String::new()),
+            (format!("?project={id}"), format!("?section={id}")),
+        ] {
+            let mut m = Monitor::default();
+            let chat = hub_route(&format!("{base}/c/{id}{chat_query}")).unwrap();
+            assert!(matches!(m.visit(h, 1, &chat, 100), Change::None));
+            m.startup = false;
+            m.observed = true;
+            let key = m.key.clone();
+            assert!(matches!(
+                m.document_error(h, 1, DocumentError::Unreadable),
+                Change::CachedOnly
+            ));
+            let empty = hub_route(&format!("{base}/{home_query}")).unwrap();
+            assert!(empty.chat.is_none());
+            assert!(matches!(m.visit(h, 1, &empty, 200), Change::None));
+            assert!(m.observed && m.key == key);
+            assert_eq!(m.next_entry(None), None);
+        }
+    }
+    #[test]
+    fn other_scopes_cannot_reuse_the_current_reading() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let old = hub_route("https://127.0.0.1:1234/").unwrap();
+        let project = hub_route(&format!("https://127.0.0.1:1234/?project={id}")).unwrap();
+        let origin = hub_route("https://127.0.0.1:4321/").unwrap();
+        let h = HWND::default();
+        let observed = || {
+            let mut m = Monitor::default();
+            m.visit(h, 1, &old, 1);
+            m.observed = true;
+            m
+        };
+        for (pid, route) in [(1, project), (1, origin), (2, old.clone())] {
+            let mut m = observed();
+            let key = m.key.clone();
+            assert!(matches!(m.visit(h, pid, &route, 2), Change::Clear));
+            assert!(!m.observed && m.key != key && m.startup);
+        }
+        assert!(matches!(
+            observed().document_error(h, 1, DocumentError::OutsideHub),
+            Change::Clear
+        ));
+        assert!(matches!(
+            observed().document_error(h, 2, DocumentError::Unreadable),
+            Change::Clear
+        ));
+    }
+    #[test]
+    fn empty_chat_rearms_an_exhausted_initial_read_without_a_reply() {
+        let chat =
+            hub_route("https://127.0.0.1:80/c/00000000-0000-0000-0000-000000000001").unwrap();
+        let empty = hub_route("https://127.0.0.1:80/?project=outside-of-project").unwrap();
+        let h = HWND::default();
+        let mut m = Monitor::default();
+        m.visit(h, 1, &chat, 0);
+        for _ in 0..3 {
+            m.unavailable(None, None);
+        }
+        assert_eq!(m.next_entry(None), None);
+        m.visit(h, 1, &empty, 1);
+        assert_eq!(m.next_entry(None), Some(Entry::Usage));
+        assert!(m.retry.is_none());
+        m.unavailable(None, None);
+        m.visit(h, 1, &empty, 2);
+        assert_eq!(m.attempts, 1);
     }
     #[test]
     fn manual_refresh_rearms_usage_after_a_previous_read_or_exhausted_retries() {
@@ -790,7 +939,10 @@ mod tests {
         assert!(matches!(monitor.unavailable(None, None), Change::Failed));
         assert!(matches!(monitor.unavailable(None, None), Change::Failed));
         assert_eq!(monitor.next_entry(None), Some(Entry::Usage));
-        assert!(matches!(monitor.unavailable(None, None), Change::Unavailable));
+        assert!(matches!(
+            monitor.unavailable(None, None),
+            Change::Unavailable
+        ));
         assert_eq!(monitor.next_entry(None), None);
         assert!(monitor.observed);
     }
@@ -848,7 +1000,7 @@ mod tests {
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
             let root = a.ElementFromHandle(h).unwrap();
             let (doc, route) =
-                until(|| document(&a, &root)).expect("open a local Antigravity conversation");
+                until(|| document(&a, &root).ok()).expect("open a local Antigravity conversation");
             assert!(route.chat.is_some());
             let mut monitor = Monitor::default();
             let conversation = route.chat.unwrap();
