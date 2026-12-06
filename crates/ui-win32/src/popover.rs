@@ -2,7 +2,7 @@ use crate::{
     localized,
     overlay::{
         count, d3d, draw_ring_on, format_today, is_pro_plan, rect, solid_brush, taskbar_geometry,
-        Quota, ResetBucket,
+        eval_quota, Quota,
     },
     Language, OverlayGeometry, OverlaySnapshotDto, Rgba, Theme, ThemePalette,
 };
@@ -322,41 +322,6 @@ fn format_plan_suffix(plan: Option<&str>) -> Option<String> {
     Some(label)
 }
 
-fn eval_quota(
-    bar: &QuotaBarDto,
-    updated: i64,
-    now: i64,
-    wake: &mut Option<u32>,
-) -> Quota {
-    match bar.state {
-        QuotaWindowState::Active {
-            remaining_pct,
-            resets_in_ms,
-            ..
-        } if (0.0..=100.0).contains(&remaining_pct) => {
-            let reset_at = resets_in_ms.map(|ms| updated.saturating_add(ms));
-            let remaining = reset_at.map(|end| end.saturating_sub(now));
-            if remaining.is_some_and(|ms| ms <= 0) {
-                return Quota::Expired;
-            }
-            let mut bucket = None;
-            if let Some(ms) = remaining {
-                let (b, dur_wake) = ResetBucket::from_remaining_ms(ms);
-                let delay = dur_wake.clamp(1, i32::MAX.into()) as u32;
-                *wake = Some(wake.map_or(delay, |prev: u32| prev.min(delay)));
-                bucket = Some(b);
-            }
-            Quota::Active {
-                remaining_pct,
-                bucket,
-            }
-        }
-        QuotaWindowState::AwaitingNewActivity { .. } => Quota::Expired,
-        QuotaWindowState::PlanRestricted { .. } => Quota::Restricted,
-        _ => Quota::Missing,
-    }
-}
-
 fn make_quota_row(label: String, q: Quota, lang: Language) -> UsageRow {
     let (subline, subline_warn) = match &q {
         Quota::Active { .. } => match q.short_duration(lang) {
@@ -369,7 +334,7 @@ fn make_quota_row(label: String, q: Quota, lang: Language) -> UsageRow {
             }
             None => (None, false),
         },
-        Quota::Expired => (
+        Quota::Expired | Quota::LastKnown(_) => (
             Some(localized(lang, "已重置 · 待新活动", "Expired · awaiting activity").into()),
             true,
         ),
@@ -626,7 +591,7 @@ pub(crate) fn build_popover_frame(
                 let five_bar = bars.iter().copied().find(|b| b.period_kind == QuotaPeriodKind::FiveHour);
                 let hide_5h = ag_pro || (five_bar.is_none() && weekly_bar.is_some());
                 if let Some(bar) = weekly_bar {
-                    let q = eval_quota(bar, updated, now, &mut wake);
+                    let q = eval_quota(bar, updated, now, &mut wake, true);
                     rows.push(make_quota_row(
                         period_title(QuotaPeriodKind::Weekly, &bar.target_label, lang),
                         q,
@@ -635,7 +600,7 @@ pub(crate) fn build_popover_frame(
                 }
                 if !hide_5h {
                     if let Some(bar) = five_bar {
-                        let q = eval_quota(bar, updated, now, &mut wake);
+                        let q = eval_quota(bar, updated, now, &mut wake, true);
                         rows.push(make_quota_row(
                             period_title(QuotaPeriodKind::FiveHour, &bar.target_label, lang),
                             q,
@@ -648,7 +613,7 @@ pub(crate) fn build_popover_frame(
                     .copied()
                     .filter(|b| matches!(b.period_kind, QuotaPeriodKind::Unknown(_)))
                 {
-                    let q = eval_quota(bar, updated, now, &mut wake);
+                    let q = eval_quota(bar, updated, now, &mut wake, true);
                     rows.push(make_quota_row(
                         localized(lang, "模型额度", "Model quota").into(),
                         q,
@@ -656,6 +621,9 @@ pub(crate) fn build_popover_frame(
                     ));
                 }
                 if !rows.is_empty() {
+                    let title = if snapshot.is_some_and(|dto| dto.antigravity_cached) {
+                        format!("{title} · {}", localized(lang, "缓存", "Cached"))
+                    } else { title };
                     groups.push(UsageGroup {
                         title,
                         accent: GroupAccent::Antigravity,
@@ -701,7 +669,7 @@ pub(crate) fn build_popover_frame(
             || (five_bar.is_none() && weekly_bar.is_some());
         let mut rows = Vec::new();
         if let Some(bar) = weekly_bar {
-            let q = eval_quota(bar, updated, now, &mut wake);
+            let q = eval_quota(bar, updated, now, &mut wake, false);
             rows.push(make_quota_row(
                 period_title(QuotaPeriodKind::Weekly, &bar.target_label, lang),
                 q,
@@ -710,7 +678,7 @@ pub(crate) fn build_popover_frame(
         }
         if !hide_5h {
             if let Some(bar) = five_bar {
-                let q = eval_quota(bar, updated, now, &mut wake);
+                let q = eval_quota(bar, updated, now, &mut wake, false);
                 rows.push(make_quota_row(
                     period_title(QuotaPeriodKind::FiveHour, &bar.target_label, lang),
                     q,
@@ -1147,6 +1115,7 @@ impl PopoverRenderer {
                             Language::ZhCn => format!("剩余 {}", row.quota.percent()),
                             Language::EnUs => format!("{} left", row.quota.percent()),
                         },
+                        Quota::LastKnown(_) => format!("{} {}", localized(frame.lang, "上次", "Last"), row.quota.percent()),
                         _ => "—".into(),
                     };
                     let pct_color = match &row.quota {
@@ -1482,6 +1451,7 @@ mod tests {
             ],
             codex_plan_type: Some("plus".into()),
             antigravity_plan_type: None,
+            antigravity_cached: false,
             antigravity: vec![
                 QuotaBarDto {
                     target_label: "Gemini Models".into(),

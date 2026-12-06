@@ -110,13 +110,14 @@ pub(crate) enum Quota {
         bucket: Option<ResetBucket>,
     },
     Expired,
+    LastKnown(f64),
     Restricted,
     Missing,
 }
 impl Quota {
     pub(crate) fn percent(&self) -> String {
         match self {
-            Self::Active { remaining_pct, .. } => format!("{remaining_pct:.0}%"),
+            Self::Active { remaining_pct, .. } | Self::LastKnown(remaining_pct) => format!("{remaining_pct:.0}%"),
             _ => "—".into(),
         }
     }
@@ -130,7 +131,7 @@ impl Quota {
         match self {
             Self::Active { remaining_pct, .. } if *remaining_pct <= 10. => palette.danger,
             Self::Active { remaining_pct, .. } if *remaining_pct <= 25. => palette.warn,
-            Self::Expired => palette.warn,
+            Self::Expired | Self::LastKnown(_) => palette.warn,
             _ => default_ink,
         }
     }
@@ -201,6 +202,7 @@ impl TaskbarSlot {
                 Some(dur) => format!("{} · {dur}", q.percent()),
                 None => q.percent(),
             },
+            Quota::LastKnown(_) => format!("{} {}", localized(lang, "上次", "Last"), q.percent()),
             Quota::Expired => localized(lang, "待新活动", "Expired").into(),
             Quota::Restricted => localized(lang, "受限", "Limited").into(),
             Quota::Missing => "—".into(),
@@ -210,7 +212,7 @@ impl TaskbarSlot {
         let q = self.primary_quota();
         match q {
             Quota::Active { .. } => q.tone(palette.text_primary, palette),
-            Quota::Expired => palette.warn,
+            Quota::Expired | Quota::LastKnown(_) => palette.warn,
             Quota::Restricted | Quota::Missing => palette.text_muted,
         }
     }
@@ -357,40 +359,48 @@ impl Default for Model {
         }
     }
 }
+pub(crate) fn eval_quota(
+    bar: &tokenpulse_core_domain::dto::QuotaBarDto,
+    updated: i64,
+    now: i64,
+    wake: &mut Option<u32>,
+    show_last: bool,
+) -> Quota {
+    match bar.state {
+        QuotaWindowState::Active {
+            remaining_pct,
+            resets_in_ms,
+            ..
+        } if (0.0..=100.0).contains(&remaining_pct) => {
+            let reset_at = resets_in_ms.map(|ms| updated.saturating_add(ms));
+            let remaining = reset_at.map(|end| end.saturating_sub(now));
+            if remaining.is_some_and(|ms| ms <= 0) {
+                return if show_last { Quota::LastKnown(remaining_pct) } else { Quota::Expired };
+            }
+            let mut bucket = None;
+            if let Some(ms) = remaining {
+                let (b, dur_wake) = ResetBucket::from_remaining_ms(ms);
+                let delay = dur_wake.clamp(1, i32::MAX.into()) as u32;
+                *wake = Some(wake.map_or(delay, |prev: u32| prev.min(delay)));
+                bucket = Some(b);
+            }
+            Quota::Active {
+                remaining_pct,
+                bucket,
+            }
+        }
+        QuotaWindowState::AwaitingNewActivity { last_used_pct: Some(used), .. }
+            if show_last && (0.0..=100.0).contains(&used) => Quota::LastKnown(100. - used),
+        QuotaWindowState::AwaitingNewActivity { .. } => Quota::Expired,
+        QuotaWindowState::PlanRestricted { .. } => Quota::Restricted,
+        _ => Quota::Missing,
+    }
+}
+
 impl Model {
     fn frame(&self, now: i64) -> (Frame, Option<u32>) {
         let snapshot = self.snapshot.as_ref();
         let mut wake = None;
-        let mut quota = |bar: &tokenpulse_core_domain::dto::QuotaBarDto, updated: i64| match bar
-            .state
-        {
-            QuotaWindowState::Active {
-                remaining_pct,
-                resets_in_ms,
-                ..
-            } if (0.0..=100.0).contains(&remaining_pct) => {
-                let reset_at = resets_in_ms.map(|ms| updated.saturating_add(ms));
-                let remaining = reset_at.map(|end| end.saturating_sub(now));
-                if remaining.is_some_and(|ms| ms <= 0) {
-                    return Quota::Expired;
-                }
-                let mut bucket = None;
-                if let Some(ms) = remaining {
-                    let (b, dur_wake) = ResetBucket::from_remaining_ms(ms);
-                    let delay = dur_wake.clamp(1, i32::MAX.into()) as u32;
-                    wake = Some(wake.map_or(delay, |prev: u32| prev.min(delay)));
-                    bucket = Some(b);
-                }
-                Quota::Active {
-                    remaining_pct,
-                    bucket,
-                }
-            }
-            QuotaWindowState::AwaitingNewActivity { .. } => Quota::Expired,
-            QuotaWindowState::PlanRestricted { .. } => Quota::Restricted,
-            _ => Quota::Missing,
-        };
-
         let updated = snapshot.map_or(now, |dto| dto.updated_at_ms);
         let mut taskbar_slots = Vec::new();
         let codex_enabled = snapshot.map_or(true, |dto| dto.codex_enabled);
@@ -406,9 +416,9 @@ impl Model {
             let five_hour = if ag_hide_5h {
                 Quota::Missing
             } else {
-                ag_5h_bar.map_or(Quota::Missing, |bar| quota(bar, updated))
+                ag_5h_bar.map_or(Quota::Missing, |bar| eval_quota(bar, updated, now, &mut wake, true))
             };
-            let weekly = ag_7d_bar.map_or(Quota::Missing, |bar| quota(bar, updated));
+            let weekly = ag_7d_bar.map_or(Quota::Missing, |bar| eval_quota(bar, updated, now, &mut wake, true));
             let ag_today = snapshot.map_or_else(
                 || count(self.ag),
                 |dto| {
@@ -450,9 +460,9 @@ impl Model {
             let five_hour = if gpt_hide_5h {
                 Quota::Missing
             } else {
-                gpt_5h_bar.map_or(Quota::Missing, |bar| quota(bar, updated))
+                gpt_5h_bar.map_or(Quota::Missing, |bar| eval_quota(bar, updated, now, &mut wake, false))
             };
-            let weekly = gpt_7d_bar.map_or(Quota::Missing, |bar| quota(bar, updated));
+            let weekly = gpt_7d_bar.map_or(Quota::Missing, |bar| eval_quota(bar, updated, now, &mut wake, false));
             let gpt_today = snapshot.map_or_else(
                 || "—".into(),
                 |dto| format_today(dto.codex_today_tokens, dto.codex_today_coverage),
@@ -714,7 +724,7 @@ pub(crate) unsafe fn draw_ring_on(
         p.track
     });
     rt.DrawEllipse(&ellipse, brush, stroke, None);
-    if let Quota::Active { remaining_pct, .. } = quota {
+    if let Quota::Active { remaining_pct, .. } | Quota::LastKnown(remaining_pct) = quota {
         set_ink(quota.tone(ink, p));
         let angle = (*remaining_pct as f32 / 100.) * std::f32::consts::TAU;
         let steps = (angle * radius).ceil() as u32;
@@ -1845,6 +1855,7 @@ mod tests {
                 }],
                 codex_plan_type: None,
                 antigravity_plan_type: None,
+                antigravity_cached: false,
                 antigravity: vec![],
                 today_tokens: Some(0),
                 today_coverage: Coverage::Complete,
@@ -1860,6 +1871,18 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn expired_antigravity_reading_keeps_its_percentage_across_repaints() {
+        let mut m = model();
+        let dto = m.snapshot.as_mut().unwrap();
+        dto.antigravity = dto.codex.clone();
+        assert_eq!(m.frame(120_100).0.taskbar_slots[0].headline(Language::ZhCn), "上次 75%");
+        m.snapshot.as_mut().unwrap().antigravity[0].state = QuotaWindowState::AwaitingNewActivity {
+            last_used_pct: Some(25.), expired_at_ms: 120_100,
+        };
+        assert_eq!(m.frame(130_000).0.taskbar_slots[0].headline(Language::ZhCn), "上次 75%");
     }
 
     #[test]

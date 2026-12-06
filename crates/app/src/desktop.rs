@@ -106,14 +106,13 @@ impl Gate {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SyncShared {
     identity_path: PathBuf,
     publish_paused: bool,
     recovery_notice: Option<String>,
     ag_cache_key: Option<String>,
     ag_cache_readable: bool,
-    desktop_key: Option<String>,
     desktop_readable: bool,
     device_id: String,
     device_name: String,
@@ -209,12 +208,19 @@ fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: Dev
             tokenpulse_provider_antigravity::statusline::SCOPE, key.clone()).map_err(err)?,
         _ => Default::default(),
     };
-    let desktop = sync.desktop_key.as_ref().filter(|_| !matches!(scope, DeviceScope::Remote(_)));
-    if let Some(key) = desktop {
+    // The verified window key scopes writes. Display the last committed device-local
+    // reading even when there is no active window to refresh it.
+    let desktop_rows = if matches!(scope, DeviceScope::Remote(_)) {
+        Vec::new()
+    } else {
+        store.latest_quotas(Some(ProviderId::Antigravity), Some(crate::desktop_quota::SCOPE.into())).map_err(err)?
+    };
+    let has_desktop = desktop_rows.iter().any(|q| q.used_pct.is_some());
+    if has_desktop {
         rows.retain(|q| matches!(q.period_kind, QuotaPeriodKind::Unknown(_)));
         for model in &mut rows { model.target_label = format!("CLI · {}", model.target_label); }
         credit = None; // The desktop popup does not establish that the CLI uses the same account.
-        rows.extend(store.local_quota_snapshot(ProviderId::Antigravity, crate::desktop_quota::SCOPE, key.clone()).map_err(err)?.0);
+        rows.extend(desktop_rows);
     }
     let has_quotas = !rows.is_empty();
     for obs in rows {
@@ -225,7 +231,7 @@ fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: Dev
         });
     }
     if has_quotas {
-        let available = if desktop.is_some() { sync.desktop_readable && bars.iter().any(|q| q.target_label == "Gemini Models" && q.observed_at_ms.is_some_and(|at| (0..=60_000).contains(&now.saturating_sub(at)))) } else { sync.ag_cache_readable && !matches!(scope, DeviceScope::Remote(_)) };
+        let available = if has_desktop { sync.desktop_readable && bars.iter().any(|q| q.target_label == "Gemini Models" && q.observed_at_ms.is_some_and(|at| (0..=60_000).contains(&now.saturating_sub(at)))) } else { sync.ag_cache_readable && !matches!(scope, DeviceScope::Remote(_)) };
         return Ok((bars, if available { ProviderAvailability::Available } else { ProviderAvailability::CachedOnly }, credit));
     }
     for (hours, period_kind, window_label) in [(5, QuotaPeriodKind::FiveHour, "5h"), (168, QuotaPeriodKind::Weekly, "7d")] {
@@ -266,7 +272,7 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
     let metrics = today.metrics;
     let prompt =
         u128::from(metrics.non_cached_input_tokens) + u128::from(metrics.cache_read_tokens);
-    let (antigravity, _, ag_credit) = antigravity_bars(store, sync, now, DeviceScope::All)?;
+    let (antigravity, ag_availability, ag_credit) = antigravity_bars(store, sync, now, DeviceScope::All)?;
     let overlay = OverlaySnapshotDto {
         protocol_version: PROTOCOL_VERSION,
         codex_enabled: true,
@@ -288,6 +294,7 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
             .collect(),
         codex_plan_type,
         antigravity,
+        antigravity_cached: ag_availability == ProviderAvailability::CachedOnly,
         antigravity_plan_type: ag_credit.and_then(|c| c.plan_type),
         today_tokens: (today.coverage != Coverage::Unknown).then_some(metrics.total_tokens),
         today_coverage: today.coverage,
@@ -653,7 +660,7 @@ fn read_loop(
                 && !matches!(filter.device_scope(&sync.device_id), DeviceScope::Remote(_)),
             _ => true,
         };
-        if !ag_enabled || gate.ctl.active_token().is_none() { sync.desktop_key = None; }
+        if !ag_enabled || gate.ctl.active_token().is_none() { sync.desktop_readable = false; }
         let mut quota_written = false;
         if ag_enabled && uses_local_quotas {
             // The file is already the producer's local cache. On open or on the
@@ -841,8 +848,7 @@ fn scan_loop(
             let mut quota_result = None;
             let mut shared = sync_shared.lock().unwrap();
             let changed = match change {
-                Change::Clear => { shared.desktop_key = None; shared.desktop_readable=false; true }
-                Change::CachedOnly | Change::Failed => std::mem::take(&mut shared.desktop_readable),
+                Change::Clear | Change::CachedOnly | Change::Failed => std::mem::take(&mut shared.desktop_readable),
                 Change::Unavailable => {
                     quota_result = Some((QuotaStatus::Unavailable, false));
                     std::mem::take(&mut shared.desktop_readable)
@@ -851,11 +857,10 @@ fn scan_loop(
                     let snapshot = tokenpulse_provider_antigravity::statusline::StatusLineSnapshot {
                         quotas: rows, credit: None, context: None, scope_tag: None,
                     };
-                    let saved = crate::pipeline::commit_quota_snapshot(store, snapshot, key.clone(), now_ms(), crate::desktop_quota::SCOPE);
+                    let saved = crate::pipeline::commit_quota_snapshot(store, snapshot, key, now_ms(), crate::desktop_quota::SCOPE);
                     shared.desktop_readable = saved.is_ok();
                     match saved {
                         Ok(written) => {
-                            shared.desktop_key = Some(key);
                             quota_result = Some((QuotaStatus::None, written));
                         }
                         Err(error) => {
@@ -2653,7 +2658,6 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         recovery_notice: state.recovery_notice.clone(),
         ag_cache_key: None,
         ag_cache_readable: false,
-        desktop_key: None,
         desktop_readable: false,
         device_id: state.device_id.clone(),
         device_name: if state.config.folder_sync.device_name.trim().is_empty() {
@@ -2802,6 +2806,44 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
 #[cfg(test)]
 mod refresh_tests {
     use super::*;
+
+    #[test]
+    fn cold_start_displays_last_local_desktop_reading_without_a_live_window() {
+        use crate::desktop_quota::SCOPE;
+        use tokenpulse_provider_antigravity::statusline::StatusLineSnapshot;
+        use tokenpulse_core_domain::quota::QuotaSourceKind;
+
+        let dir = std::env::temp_dir().join(format!("tokenpulse-desktop-restart-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("usage.db");
+        let store = StoreHandle::open(&path).unwrap();
+        let observation = QuotaObservation {
+            provider: ProviderId::Antigravity, scope_id: SCOPE.into(), account_confirmed: false,
+            target_id: "gemini".into(), target_label: "Gemini Models".into(), period_kind: QuotaPeriodKind::Weekly,
+            used_pct: Some(100.), resets_at_ms: Some(9000), event_time_ms: Some(1000),
+            event_time_trusted: true, ingested_at_ms: 1000, source_kind: QuotaSourceKind::CachedSnapshot,
+        };
+        let snapshot = |quotas| StatusLineSnapshot { quotas, credit: None, context: None, scope_tag: None };
+        crate::pipeline::commit_quota_snapshot(&store, snapshot(vec![observation]), "old-window".into(), 1000, SCOPE).unwrap();
+        drop(store);
+
+        let store = StoreHandle::open(&path).unwrap();
+        let sync = SyncShared::default();
+        assert!(!crate::pipeline::commit_quota_snapshot(&store, snapshot(vec![]), "new-window".into(), 2000, SCOPE).unwrap());
+        let frame = cached_frame(&store, &sync, 2000).unwrap().overlay;
+        assert!(frame.antigravity_cached);
+        assert_eq!(frame.antigravity.len(), 1);
+        let bar = &frame.antigravity[0];
+        assert_eq!(bar.observed_at_ms, Some(1000));
+        assert!(matches!(bar.state, QuotaWindowState::Active { remaining_pct: 0., resets_in_ms: Some(7000), .. }));
+        let (bars, status, _) = antigravity_bars(&store, &sync, 9100, DeviceScope::LocalOnly).unwrap();
+        assert_eq!(status, ProviderAvailability::CachedOnly);
+        assert!(matches!(bars[0].state, QuotaWindowState::AwaitingNewActivity { last_used_pct: Some(100.), expired_at_ms: 9000 }));
+        let (remote, _, _) = antigravity_bars(&store, &sync, 2000, DeviceScope::Remote("peer".into())).unwrap();
+        assert!(remote.iter().all(|bar| bar.target_label != "Gemini Models"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn ag_poll_discovers_all_only_without_watcher_paths() {

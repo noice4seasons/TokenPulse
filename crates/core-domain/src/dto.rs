@@ -115,6 +115,8 @@ pub struct OverlaySnapshotDto {
     pub codex_plan_type: Option<String>,
     #[serde(default)]
     pub antigravity_plan_type: Option<String>,
+    #[serde(default)]
+    pub antigravity_cached: bool,
     pub antigravity: Vec<QuotaBarDto>,
     pub today_tokens: Option<u64>,
     pub today_coverage: Coverage,

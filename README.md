@@ -2,7 +2,7 @@
 
 > **Ultra-lightweight, offline-first Windows 11 native AI Token & Quota monitor for OpenAI Codex and Google Antigravity.**
 >
-> 面向 Windows 11 x64 的极致轻量、默认离线的 AI 用量与额度桌面监控工具，原生 Rust 单文件（约 **2.8 MiB**），现已发布 **`v1.4.0`**。
+> 面向 Windows 11 x64 的轻量 AI 用量与额度桌面监控工具，默认离线运行。原生 Rust 单文件约 **2.8 MiB**，可从 [GitHub Releases](https://github.com/noice4seasons/TokenPulse/releases/latest) 下载最新便携版。
 
 ---
 
@@ -52,7 +52,7 @@ TokenPulse 每 5 秒检查窗口状态，不会每 5 秒查询额度。它不启
 
 手动更新本机 Gemini 余额时，点详情页顶部或托盘菜单的「刷新」，再切到 Antigravity 的本地主页或对话窗口，暂停输入几秒。若正在生成回复或其他菜单已打开，采集会等候。多设备面板的「立即同步」用于交换设备快照，不会打开 Antigravity 的额度菜单。
 
-在同一窗口和项目内新建空会话时，任务栏圆环和详情页保留已有额度，无需发送消息。关闭 Antigravity 后，任务栏圆环继续显示最后一次读取的 Gemini 额度，详情页标为缓存。读取时间保持不变，各额度窗口按原定时间到期，之后显示「待新活动」。快照仅保存在本机 SQLite 中，不同步到其他设备。由于菜单没有可核验的账号标识，重启 TokenPulse、检测到新的 Antigravity 窗口、切换项目或进入登录和设置页面后，需重新采集才会展示桌面额度。读取时间不能证明服务器刚更新过余额。当前匹配的是 Windows 桌面版英文原生控件。
+任务栏和详情页会从本机 SQLite 恢复上次成功读取的 Gemini 额度。重启电脑或 TokenPulse、关闭 Antigravity、切换窗口或项目，以及暂时读不到余额时，仍可查看这份快照。悬浮卡片和详情页标明缓存，保留观测时间。窗口到期后继续显示上次的百分比，直到读到新值。桌面菜单没有可核验的账号标识，缓存仅代表本机上次读数。新窗口或项目读到余额后会替换快照，不从旧窗口补齐缺失的额度。桌面快照不会同步到其他设备。当前支持 Windows 桌面版英文原生控件。
 
 ### 可选配置 · Antigravity CLI 剩余额度
 

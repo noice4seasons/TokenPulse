@@ -411,6 +411,9 @@ pub(crate) fn commit_quota_snapshot(
     now: i64,
     scope: &str,
 ) -> Result<bool, String> {
+    if scope == crate::desktop_quota::SCOPE && !snapshot.quotas.iter().any(|q| q.used_pct.is_some()) {
+        return Ok(false);
+    }
     // Hash only projected metadata. Arrival time must not turn an idle poll
     // into a new observation or refresh its age.
     for q in &mut snapshot.quotas {

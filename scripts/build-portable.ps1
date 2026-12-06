@@ -43,7 +43,7 @@ Quick Start:
 Antigravity desktop quota display
 TokenPulse reads Gemini weekly and five-hour balances through the official desktop UI.
 It opens View Usage at startup and refreshes local snapshots on demand.
-Only local snapshots are retained. The native English UI is supported. No CLI setup is required.
+After restart or an unsuccessful read, the last local desktop snapshot remains visible. The native English UI is supported. No CLI setup is required.
 For a manual Gemini reading click Refresh, switch to the Antigravity desktop window and pause typing briefly.
 
 Optional Nutstore WebDAV sync
