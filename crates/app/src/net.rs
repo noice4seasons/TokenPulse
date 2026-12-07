@@ -84,7 +84,7 @@ pub fn https_get(url:&str,policy:&FetchPolicy)->Result<Vec<u8>,String>{
 }
 
 fn get(mut target:Target,policy:FetchPolicy,deadline:Instant)->Result<Vec<u8>,String>{
-    request(&mut target,policy,deadline,"GET",None,&[])
+    request(&mut target,policy,deadline,"GET",None,&[],None)
 }
 
 pub fn webdav(path:&str,method:&str,headers:&str,data:&[u8],limit:usize,deadline:Instant)->Result<Vec<u8>,String> {
@@ -92,13 +92,32 @@ pub fn webdav(path:&str,method:&str,headers:&str,data:&[u8],limit:usize,deadline
     let hosts:&'static [&str]=&["dav.jianguoyun.com"];
     let mut target=parse_and_validate_https_url(&format!("https://{host}{path}"),hosts)?;
     let policy=FetchPolicy{allowed_hosts:hosts,max_bytes:limit,max_redirects:0,timeout_ms:15000,user_agent:"TokenPulse",accept:None};
-    request(&mut target,policy,deadline,method,Some(headers),data)
+    request(&mut target,policy,deadline,method,Some(headers),data,None)
 }
 
-fn request(target:&mut Target,policy:FetchPolicy,deadline:Instant,method:&str,extra:Option<&str>,data:&[u8])->Result<Vec<u8>,String>{
+// The only plaintext transport is this fixed loopback RPC. Never proxy or redirect its token.
+pub fn local_quota(port: u16, token: &str) -> Option<Vec<u8>> {
+    if port == 0 || token.is_empty() || token.len() > 512 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let mut target = ("127.0.0.1".into(),
+        "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary".into());
+    let policy = FetchPolicy { allowed_hosts: &[], max_bytes: 64 * 1024, max_redirects: 0,
+        timeout_ms: 2000, user_agent: "TokenPulse", accept: None };
+    let headers = format!("Content-Type: application/json\r\nConnect-Protocol-Version: 1\r\nx-antigravity-csrf-token: {token}\r\n");
+    request(&mut target, policy, Instant::now() + Duration::from_millis(policy.timeout_ms.into()),
+        "POST", Some(&headers), b"{}", Some(port)).ok()
+}
+
+fn request(target:&mut Target,policy:FetchPolicy,deadline:Instant,method:&str,extra:Option<&str>,data:&[u8],local_port:Option<u16>)->Result<Vec<u8>,String>{
+    let (access,port,flags) = match local_port {
+        Some(p) if target.0 == "127.0.0.1" && policy.max_redirects == 0 => (WINHTTP_ACCESS_TYPE_NO_PROXY,p,WINHTTP_OPEN_REQUEST_FLAGS(0)),
+        Some(_) => return Err("invalid local transport".into()),
+        None => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,443,WINHTTP_FLAG_SECURE),
+    };
     let agent = wide(policy.user_agent);
     let null = PCWSTR::null();
-    let session = Handle::new(unsafe {WinHttpOpen(PCWSTR(agent.as_ptr()),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,null,null,0)})?;
+    let session = Handle::new(unsafe {WinHttpOpen(PCWSTR(agent.as_ptr()),access,null,null,0)})?;
     session.timeout(deadline)?;
     let headers = extra.map(str::to_owned).or_else(||policy.accept.map(|v|format!("Accept: {v}\r\n"))).map(|v|v.encode_utf16().collect::<Vec<_>>());
     let verb=wide(method);
@@ -107,9 +126,9 @@ fn request(target:&mut Target,policy:FetchPolicy,deadline:Instant,method:&str,ex
     for hops in 0..=policy.max_redirects {
         session.timeout(deadline)?;
         let host = wide(&target.0);
-        let conn = Handle::new(unsafe {WinHttpConnect(session.0,PCWSTR(host.as_ptr()),443,0)})?;
+        let conn = Handle::new(unsafe {WinHttpConnect(session.0,PCWSTR(host.as_ptr()),port,0)})?;
         let path = wide(&target.1);
-        let req = Handle::new(unsafe {WinHttpOpenRequest(conn.0,PCWSTR(verb.as_ptr()),PCWSTR(path.as_ptr()),null,null,ptr::null(),WINHTTP_FLAG_SECURE)})?;
+        let req = Handle::new(unsafe {WinHttpOpenRequest(conn.0,PCWSTR(verb.as_ptr()),PCWSTR(path.as_ptr()),null,null,ptr::null(),flags)})?;
         req.option(WINHTTP_OPTION_REDIRECT_POLICY,WINHTTP_OPTION_REDIRECT_POLICY_NEVER)?;
         req.option(WINHTTP_OPTION_DISABLE_FEATURE,WINHTTP_DISABLE_COOKIES|WINHTTP_DISABLE_AUTHENTICATION)?;
         req.option(WINHTTP_OPTION_AUTOLOGON_POLICY,WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH)?;

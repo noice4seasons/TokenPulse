@@ -367,7 +367,7 @@
     },
     updateStatus: {
       state: 'idle',
-      current_version: '1.5.5',
+      current_version: '1.6.0',
       latest_tag: null,
       error: null,
     },
@@ -1515,7 +1515,7 @@
 
   function renderUpdateStatus() {
     const st = uiState.updateStatus || {};
-    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.5.5';
+    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.6.0';
     const verNode = document.getElementById('app-version-label');
     if (verNode) verNode.textContent = `TokenPulse ${curVer}`;
 

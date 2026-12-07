@@ -746,6 +746,7 @@ impl ChangedFiles {
 
 #[derive(Default)]
 struct PendingScan {
+    repriced: bool,
     manual: Option<(CancelToken, RefreshResult)>,
     ag_poll: bool,
     codex: ChangedFiles,
@@ -818,7 +819,7 @@ fn scan_loop(
     let mut queue = DebounceQueue::new(Default::default());
     let mut periodic = Instant::now() + WATCH_HEALTH_INTERVAL;
     let mut pending = PendingScan::default();
-    let mut desktop_monitor = crate::desktop_quota::Monitor::default();
+    let mut desktop_monitor = crate::local_quota::Collector::default();
     let mut manual_quota: Option<CancelToken> = None;
     let mut next_desktop = Instant::now();
     let started_at = now_ms();
@@ -830,6 +831,69 @@ fn scan_loop(
     let mut drive_wake=None;
     let mut drive_completions=HashMap::<String,i64>::new();
     let mut started = false;
+    // Use the same persistence and UI feedback for timer, manual and reply reads.
+    let refresh_quota = |enabled: bool, summary: Option<&mut RefreshResult>,
+                         desktop_monitor: &mut crate::local_quota::Collector,
+                         next_desktop: &mut Instant, manual_quota: &mut Option<CancelToken>| -> AppResult<()> {
+        let token = gate.begin().filter(|_| enabled);
+        let change = if token.is_some() {
+            let change = desktop_monitor.tick(now_ms());
+            *next_desktop = desktop_monitor.wake(Instant::now());
+            change
+        } else {
+            *next_desktop = Instant::now() + Duration::from_secs(5);
+            desktop_monitor.clear()
+        };
+        use crate::desktop_quota::Change;
+        if token.is_none() || manual_quota.as_ref().is_some_and(|r| r.is_cancelled()) {
+            *manual_quota = None;
+        }
+        let mut quota_result = None;
+        let mut shared = sync_shared.lock().unwrap();
+        let changed = match change {
+            Change::Clear | Change::CachedOnly | Change::Failed => std::mem::take(&mut shared.desktop_readable),
+            Change::Unavailable => {
+                quota_result = Some((QuotaStatus::Unavailable, false));
+                std::mem::take(&mut shared.desktop_readable)
+            }
+            Change::Snapshot(key,rows) if token.as_ref().is_some_and(|(t,_)| !t.is_cancelled()) => {
+                let snapshot = tokenpulse_provider_antigravity::statusline::StatusLineSnapshot {
+                    quotas: rows, credit: None, context: None, scope_tag: None,
+                };
+                let saved = crate::pipeline::commit_quota_snapshot(store, snapshot, key, now_ms(), crate::desktop_quota::SCOPE);
+                shared.desktop_readable = saved.is_ok();
+                match saved {
+                    Ok(written) => {
+                        quota_result = Some((QuotaStatus::None, written));
+                    }
+                    Err(error) => {
+                        eprintln!("TokenPulse: could not save desktop quota: {error}");
+                        quota_result = Some((QuotaStatus::SaveFailed, false));
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+        drop(shared);
+        let mut feedback = Feedback::Background;
+        if let Some((status, written)) = quota_result {
+            if manual_quota.take().is_some_and(|request| !request.is_cancelled()) {
+                if let Some(summary) = summary {
+                    summary.quota = status;
+                    summary.updated |= written;
+                } else if matches!(status, QuotaStatus::Unavailable | QuotaStatus::SaveFailed) {
+                    feedback = Feedback::QuotaFailure(status);
+                }
+            }
+        }
+        if changed || matches!(feedback, Feedback::QuotaFailure(_)) {
+            if let Some((t, f)) = token {
+                reads.send(Read::Snapshot(t, f, feedback)).map_err(err)?;
+            }
+        }
+        Ok(())
+    };
     loop {
         let now = Instant::now();
         if drive_wake.is_some_and(|t|now>=t){
@@ -837,58 +901,9 @@ fn scan_loop(
             queue.mark_dirty(DirtyKey::Source(()),now);
         }
         if desktop_capture && now >= next_desktop {
-            next_desktop = now + Duration::from_secs(5);
             let enabled = started && settings.lock().unwrap().antigravity.enabled;
-            let token = gate.begin().filter(|_| enabled);
-            let change = if token.is_some() { desktop_monitor.tick(now_ms()) } else { desktop_monitor.clear() };
-            use crate::desktop_quota::Change;
-            if token.is_none() || manual_quota.as_ref().is_some_and(|r| r.is_cancelled()) {
-                manual_quota = None;
-            }
-            let mut quota_result = None;
-            let mut shared = sync_shared.lock().unwrap();
-            let changed = match change {
-                Change::Clear | Change::CachedOnly | Change::Failed => std::mem::take(&mut shared.desktop_readable),
-                Change::Unavailable => {
-                    quota_result = Some((QuotaStatus::Unavailable, false));
-                    std::mem::take(&mut shared.desktop_readable)
-                }
-                Change::Snapshot(key,rows) if token.as_ref().is_some_and(|(t,_)| !t.is_cancelled()) => {
-                    let snapshot = tokenpulse_provider_antigravity::statusline::StatusLineSnapshot {
-                        quotas: rows, credit: None, context: None, scope_tag: None,
-                    };
-                    let saved = crate::pipeline::commit_quota_snapshot(store, snapshot, key, now_ms(), crate::desktop_quota::SCOPE);
-                    shared.desktop_readable = saved.is_ok();
-                    match saved {
-                        Ok(written) => {
-                            quota_result = Some((QuotaStatus::None, written));
-                        }
-                        Err(error) => {
-                            eprintln!("TokenPulse: could not save desktop quota: {error}");
-                            quota_result = Some((QuotaStatus::SaveFailed, false));
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            };
-            drop(shared);
-            let mut feedback = Feedback::Background;
-            if let Some((status, written)) = quota_result {
-                if manual_quota.take().is_some_and(|request| !request.is_cancelled()) {
-                    if let Some((_, summary)) = pending.manual.as_mut() {
-                        summary.quota = status;
-                        summary.updated |= written;
-                    } else if matches!(status, QuotaStatus::Unavailable | QuotaStatus::SaveFailed) {
-                        feedback = Feedback::QuotaFailure(status);
-                    }
-                }
-            }
-            if changed || matches!(feedback, Feedback::QuotaFailure(_)) {
-                if let Some((t, f)) = token {
-                    reads.send(Read::Snapshot(t, f, feedback)).map_err(err)?;
-                }
-            }
+            refresh_quota(enabled, pending.manual.as_mut().map(|(_, s)| s),
+                &mut desktop_monitor, &mut next_desktop, &mut manual_quota)?;
         }
         if now >= next_ag_poll {
             let ag_config = &settings.lock().unwrap().antigravity;
@@ -934,6 +949,7 @@ fn scan_loop(
                 let publish_now = std::mem::take(&mut force_sync);
                 let drive_mode=desktop_capture && config.folder_sync.enabled && config.folder_sync.webdav_connection.is_some();
                 let mut completed=false;
+                let mut quota_due=false;
                 let mut completion=|id:String,at:i64| {
                     if drive_mode && at>=started_at && at<=now_ms() {
                         let last=drive_completions.entry(id).or_default();
@@ -993,7 +1009,7 @@ fn scan_loop(
                             if let Some(s) = &mut summary { s.record_scan(&ag_scan, ProviderId::Antigravity); }
                             for (id,at) in ag_scan.finished_replies {
                                 completion(format!("ag:{id}"),at);
-                                if desktop_capture && at >= started_at { desktop_monitor.reply(id,at); next_desktop=Instant::now(); }
+                                if desktop_capture && at >= started_at { quota_due |= desktop_monitor.reply(id,at); }
                             }
                         }
                         Ok(())
@@ -1006,18 +1022,29 @@ fn scan_loop(
                     }
                 }
                 if !token.is_cancelled() {
+                    // Coalesce one scan batch and read before potentially slow WebDAV I/O.
+                    if quota_due {
+                        refresh_quota(true, summary.as_mut(), &mut desktop_monitor,
+                            &mut next_desktop, &mut manual_quota)?;
+                    }
                     let sync_now_ms = now_ms();
                     let cache=Path::new(config.folder_sync.sync_dir.as_deref().unwrap_or(""));
                     if drive_mode {drive.select(config.folder_sync.webdav_connection.as_deref().unwrap(),cache,&config.folder_sync.group_id,&sync_runtime.device_id);}
                     else {drive=Default::default();drive_wake=None;}
-                    let drive_due=drive_mode && drive.schedule.due(Instant::now(),completed||publish_now);
+                    // Remember a deferred reply even when no more log events arrive.
+                    if drive_mode {
+                        drive_wake = drive.schedule.defer_until(
+                            Instant::now(), completed || changes.repriced, publish_now,
+                        );
+                    }
+                    let drive_due = drive_mode && drive_wake.is_none();
                     let sync_res = sync_folder_once(
                         &config.folder_sync,
                         &mut sync_runtime,
                         &live,
                         &forbidden_roots,
                         sync_now_ms,
-                        publish_now || drive_due || completed,
+                        publish_now || drive_due || completed || changes.repriced,
                     );
                     let dev_name = if config.folder_sync.device_name.trim().is_empty() {
                         default_device_name()
@@ -1030,11 +1057,11 @@ fn scan_loop(
                                 if let Some(devices)=outcome.active_watch_dir.as_deref(){
                                     {
                                         let mut s=sync_shared.lock().unwrap();
-                                        s.drive_pending=drive.confirmed.is_none_or(|(seq,_)|seq!=sync_runtime.seq);
+                                        s.drive_pending=drive.unconfirmed(sync_runtime.seq);
                                     }
                                     ui.post(Event::DriveStatus);
                                     drive.sync(cache,devices,&config.folder_sync.group_id,&sync_runtime.device_id,sync_runtime.seq,now_ms);
-                                    drive_wake=drive.schedule.retry.or(drive.schedule.next);
+                                    drive_wake = drive.schedule.defer_until(Instant::now(), false, false);
                                     if token.is_cancelled() {continue;}
                                     // Import any validated, downloaded peers without another cloud request.
                                     queue.mark_dirty(DirtyKey::Source(()),Instant::now());
@@ -1045,7 +1072,7 @@ fn scan_loop(
                                 shared.device_name = dev_name;
                                 shared.seq = sync_runtime.seq;
                                 shared.last_published_at_ms = if drive_mode {drive.confirmed.map(|(_,at)|at)}else{outcome.published_at_ms};
-                                shared.drive_pending=drive_mode && (outcome.publication_error.is_some() || drive.confirmed.is_none_or(|(seq,_)|seq!=sync_runtime.seq));
+                                shared.drive_pending=drive_mode && (outcome.publication_error.is_some() || drive.unconfirmed(sync_runtime.seq));
                                 shared.sync_enabled = config.folder_sync.enabled
                                     && config.folder_sync.sync_dir.is_some();
                                 shared.last_error = if outcome.publication_error.is_some() {
@@ -1142,6 +1169,7 @@ fn scan_loop(
                 queue.mark_dirty(DirtyKey::Source(()), Instant::now());
             }
             Ok(Work::Refresh { full: rebuild }) => {
+                next_desktop = Instant::now();
                 pending.reconcile();
                 started = true;
                 full |= rebuild;
@@ -1206,7 +1234,7 @@ fn scan_loop(
                 if let Some(cat) = tokenpulse_core_domain::pricing::active_catalog() {
                     if let Ok(Some(updated)) = store.reprice_entries_if_needed(cat) {
                         if updated > 0 {
-                            force_sync = true;
+                            pending.repriced = true;
                             started = true;
                             queue.reconcile_all(Instant::now());
                         }
@@ -1231,7 +1259,7 @@ fn scan_loop(
             now_ms(),
             true,
         ) {
-            if desktop_capture && final_cfg.webdav_connection.is_some() && outcome.publication_error.is_none() && outcome.published_at_ms.is_some() && drive.confirmed.is_none_or(|(seq,_)|seq!=sync_runtime.seq) {
+            if desktop_capture && final_cfg.webdav_connection.is_some() && outcome.publication_error.is_none() && outcome.published_at_ms.is_some() && drive.unconfirmed(sync_runtime.seq) {
                 if let (Some(cache),Some(devices))=(final_cfg.sync_dir.as_deref(),outcome.active_watch_dir.as_deref()){
                     drive.select(final_cfg.webdav_connection.as_deref().unwrap(),Path::new(cache),&final_cfg.group_id,&sync_runtime.device_id);
                     drive.sync(Path::new(cache),devices,&final_cfg.group_id,&sync_runtime.device_id,sync_runtime.seq,now_ms);

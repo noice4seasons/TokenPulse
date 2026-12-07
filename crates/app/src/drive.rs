@@ -22,7 +22,8 @@ use windows::Win32::{
     Security::Cryptography::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB},
 };
 
-const PERIOD: Duration = Duration::from_secs(15 * 60);
+const MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const IDLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const LIMIT: usize = MAX_SNAPSHOT_BYTES as usize;
 type R<T> = Result<T, String>;
 
@@ -372,24 +373,32 @@ fn exchange(api: &impl Api, devices: &Path, group: &str, me: &str, memo: &mut Me
 }
 #[derive(Default)]
 pub struct Schedule {
-    pub next: Option<Instant>,
-    pub retry: Option<Instant>,
+    earliest: Option<Instant>,
+    next: Option<Instant>,
     failures: u32,
 }
 impl Schedule {
-    pub fn due(&self, now: Instant, event: bool) -> bool {
-        self.retry
-            .map_or_else(|| event || self.next.is_none_or(|t| now >= t), |t| now >= t)
+    // None means run now. Keep the first eligible deadline even if more replies
+    // arrive, or if the local snapshot is temporarily unavailable at that time.
+    pub fn defer_until(&mut self, now: Instant, changed: bool, manual: bool) -> Option<Instant> {
+        if manual {
+            self.next = Some(now);
+        } else if changed {
+            self.next = self.next.min(self.earliest);
+        }
+        self.next.filter(|&deadline| deadline > now)
     }
+
     fn finish(&mut self, now: Instant, ok: bool) {
         if ok {
             self.failures = 0;
-            self.retry = None;
-            self.next = Some(now + PERIOD);
+            self.earliest = Some(now + MIN_INTERVAL);
+            self.next = Some(now + IDLE_INTERVAL);
         } else {
             self.failures = self.failures.saturating_add(1);
-            self.retry =
-                Some(now + Duration::from_secs((30u64 << self.failures.min(5) - 1).min(900)));
+            let retry = now + MIN_INTERVAL * self.failures.min(3);
+            self.earliest = Some(retry);
+            self.next = Some(retry);
         }
     }
 }
@@ -402,6 +411,11 @@ pub struct Drive {
     pub error: Option<String>,
 }
 impl Drive {
+    // Shutdown may flush a pending local revision even during cooldown.
+    pub fn unconfirmed(&self, seq: u64) -> bool {
+        self.confirmed.is_none_or(|(confirmed, _)| confirmed != seq)
+    }
+
     pub fn select(&mut self, binding: &str, cache: &Path, group: &str, me: &str) {
         let scope = (
             binding.to_owned(),
@@ -548,21 +562,64 @@ mod tests {
         }
     }
     #[test]
-    fn triggers_follow_last_success_and_back_off() {
+    fn idle_sync_runs_at_thirty_minutes() {
         let t = Instant::now();
         let mut s = Schedule::default();
-        assert!(s.due(t, false));
+        assert_eq!(s.defer_until(t, false, false), None);
         s.finish(t, true);
-        assert!(!s.due(t + PERIOD - Duration::from_secs(1), false));
-        assert!(s.due(t + PERIOD, false));
-        let turn = t + Duration::from_secs(20);
-        assert!(s.due(turn, true));
-        s.finish(turn, true);
-        assert!(!s.due(t + PERIOD, false));
-        s.finish(turn, false);
-        assert!(!s.due(turn, true));
-        assert!(s.due(turn + Duration::from_secs(30), false));
+        let idle = t + Duration::from_secs(1800);
+        assert_eq!(s.defer_until(idle - Duration::from_millis(1), false, false), Some(idle));
+        assert_eq!(s.defer_until(idle, false, false), None);
+        assert_eq!(s.defer_until(idle, true, false), None);
     }
+
+    #[test]
+    fn replies_coalesce_without_sliding_or_losing_the_deadline() {
+        let t = Instant::now();
+        let mut s = Schedule::default();
+        s.finish(t, true);
+        let due = t + Duration::from_secs(300);
+        for seconds in [1, 90, 299] {
+            assert_eq!(s.defer_until(t + Duration::from_secs(seconds), true, false), Some(due));
+        }
+        assert_eq!(s.defer_until(due, false, false), None);
+        s.finish(due, true);
+        assert_eq!(s.defer_until(due, false, false), Some(due + IDLE_INTERVAL));
+        assert_eq!(s.defer_until(due + Duration::from_secs(301), true, false), None);
+    }
+
+    #[test]
+    fn manual_bypasses_cooldown_and_retry_then_restarts_idle_timer() {
+        let mut t = Instant::now();
+        let mut s = Schedule::default();
+        s.finish(t, true);
+        assert_eq!(s.defer_until(t, false, true), None);
+        for seconds in [300, 600, 900, 900] {
+            s.finish(t, false);
+            let retry = t + Duration::from_secs(seconds);
+            assert_eq!(s.defer_until(t, true, false), Some(retry));
+            assert_eq!(s.defer_until(retry, false, false), None);
+            t = retry;
+        }
+        s.finish(t, false);
+        assert_eq!(s.defer_until(t, false, true), None);
+        s.finish(t, true);
+        assert_eq!(s.defer_until(t, false, false), Some(t + IDLE_INTERVAL));
+        assert_eq!(s.defer_until(t, true, false), Some(t + MIN_INTERVAL));
+    }
+
+    #[test]
+    fn shutdown_flushes_only_unconfirmed_revisions_even_during_cooldown() {
+        let t = Instant::now();
+        let mut d = Drive::default();
+        assert!(d.unconfirmed(1));
+        d.confirmed = Some((1, 0));
+        d.schedule.finish(t, true);
+        assert!(d.schedule.defer_until(t, true, false).is_some());
+        assert!(!d.unconfirmed(1));
+        assert!(d.unconfirmed(2));
+    }
+
     #[test]
     fn two_devices_exchange_without_reuploading_or_redownloading_unchanged_data() {
         let a = Dir::new();
@@ -625,6 +682,6 @@ mod tests {
         assert!(d.confirmed.is_some());
         d.select("binding", Path::new("two"), "g", "pc");
         assert!(d.confirmed.is_none() && d.memo.is_empty());
-        assert!(d.schedule.due(Instant::now(), false));
+        assert_eq!(d.schedule.defer_until(Instant::now(), false, false), None);
     }
 }

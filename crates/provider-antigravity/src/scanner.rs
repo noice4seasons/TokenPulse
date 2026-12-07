@@ -57,7 +57,7 @@ fn tool_calls_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D:
     d.deserialize_any(Calls)
 }
 
-pub(crate) fn timestamp(raw: &str) -> Option<i64> {
+pub fn timestamp(raw: &str) -> Option<i64> {
     let bytes = raw.as_bytes();
     let number = |start: usize, length: usize| -> Option<i64> {
         bytes

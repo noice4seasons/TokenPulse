@@ -24,6 +24,7 @@ use windows::{
 };
 
 pub const SCOPE: &str = "antigravity:desktop-usage";
+const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 type El = IUIAutomationElement;
 
 fn reset_delta(text: &str) -> Option<i64> {
@@ -516,6 +517,7 @@ pub struct Monitor {
     startup: bool,
     attempts: u8,
     retry: Option<Instant>,
+    next_refresh: Option<Instant>,
     observed: bool,
     pending: VecDeque<(String, i64)>,
     handled: VecDeque<(String, i64)>,
@@ -540,9 +542,17 @@ impl Monitor {
     fn next_entry(&self, ready: Option<i64>) -> Option<Entry> {
         if self.startup {
             Some(Entry::Usage)
+        } else if ready.is_some() || self.next_refresh.is_some_and(|due| Instant::now() >= due) {
+            Some(Entry::Ring)
         } else {
-            ready.map(|_| Entry::Ring)
+            None
         }
+    }
+    fn finish_cycle(&mut self, chat: Option<&String>, ready: Option<i64>) {
+        self.startup = false;
+        self.attempts = 0;
+        self.next_refresh = Some(Instant::now() + REFRESH_INTERVAL);
+        self.consume(chat, ready);
     }
     pub fn reply(&mut self, id: String, at: i64) {
         if self.handled.iter().any(|(c, t)| c == &id && *t >= at) {
@@ -569,6 +579,7 @@ impl Monitor {
     }
     fn detach_window(&mut self) {
         self.owner = None;
+        self.next_refresh = None;
         self.doc = None;
         self.startup = false;
         self.pending.clear();
@@ -639,9 +650,7 @@ impl Monitor {
         if self.attempts < 3 {
             return Change::Failed;
         }
-        self.startup = false;
-        self.attempts = 0;
-        self.consume(chat, ready);
+        self.finish_cycle(chat, ready);
         Change::Unavailable
     }
     unsafe fn sample(&mut self, at: i64) -> Change {
@@ -746,11 +755,9 @@ impl Monitor {
                     }
                     Err(error) => return self.document_error(h, id, error),
                 }
-                self.startup = false;
                 self.observed = true;
-                self.attempts = 0;
                 self.retry = None;
-                self.consume(route.chat.as_ref(), ready);
+                self.finish_cycle(route.chat.as_ref(), ready);
                 Change::Snapshot(self.key.clone(), rows)
             }
             Capture::Unavailable => self.unavailable(route.chat.as_ref(), ready),
@@ -957,6 +964,27 @@ mod tests {
         m.unavailable(None, None);
         m.visit(h, 1, &empty, 2);
         assert_eq!(m.attempts, 1);
+    }
+    #[test]
+    fn periodic_read_recovers_missed_replies_and_stops_on_detach() {
+        let mut m = Monitor::default();
+        m.request_usage();
+        m.finish_cycle(None, None);
+        assert!(m.next_refresh.is_some());
+        assert_eq!(m.next_entry(None), None);
+        assert_eq!(m.next_entry(Some(1)), Some(Entry::Ring));
+        m.next_refresh = Some(Instant::now());
+        assert_eq!(m.next_entry(None), Some(Entry::Ring));
+        m.request_usage();
+        assert_eq!(m.next_entry(None), Some(Entry::Usage));
+        for _ in 0..3 {
+            m.unavailable(None, None);
+        }
+        assert_eq!(m.next_entry(None), None);
+        assert!(m.next_refresh.is_some());
+        m.next_refresh = Some(Instant::now());
+        m.detach_window();
+        assert_eq!(m.next_entry(None), None);
     }
     #[test]
     fn manual_refresh_rearms_usage_after_a_previous_read_or_exhausted_retries() {

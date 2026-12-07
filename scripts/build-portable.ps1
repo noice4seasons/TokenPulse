@@ -41,10 +41,10 @@ Quick Start:
    Closing the detail window immediately destroys its dedicated WebView2 browser process.
 
 Antigravity desktop quota display
-TokenPulse reads Gemini weekly and five-hour balances through the official desktop UI.
-It opens View Usage at startup and refreshes local snapshots on demand.
-After restart or an unsuccessful read, the last local desktop snapshot remains visible. The native English UI is supported. No CLI setup is required.
-For a manual Gemini reading click Refresh, switch to the Antigravity desktop window and pause typing briefly.
+TokenPulse reads Gemini weekly and five-hour balances from the local Antigravity desktop service every minute, after detected replies, and on manual refresh.
+It verifies the loopback listener and uses the local daemon CSRF token in memory only. No focus change or CLI setup is needed.
+If the service is unavailable, the last local snapshot stays visible. Switching to the English Antigravity window and pausing input allows the UI fallback to briefly open the quota menu.
+Desktop quota snapshots stay on this device.
 
 Optional Nutstore WebDAV sync
 Open Settings > Multi-device sync > Connect Nutstore WebDAV. See JIANGUOYUN_WEBDAV.md.
