@@ -1,4 +1,5 @@
 use crate::{
+    accounts::account_matches_provider,
     models::{ProviderId, UsageMetrics},
     quota::{CreditState, QuotaPeriodKind, QuotaSourceKind},
 };
@@ -6,9 +7,12 @@ use serde::{Deserialize, Serialize};
 
 pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 pub const MAX_SYNC_BUCKETS: usize = 16_384;
-pub const MAX_SYNC_QUOTAS: usize = 32;
-pub const MAX_SYNC_CREDITS: usize = 8;
-pub const MAX_SYNC_CACHE_CANDIDATES: usize = 8;
+pub const SYNC_SNAPSHOT_VERSION_V2: u32 = 2;
+pub const MAX_SYNC_ACCOUNTS: usize = 32;
+pub const MAX_SYNC_QUOTAS: usize = 64;
+pub const MAX_SYNC_CREDITS: usize = 32;
+pub const MAX_SYNC_CACHE_CANDIDATES: usize = MAX_SYNC_ACCOUNTS + 2;
+pub type SyncAccountProfile = crate::accounts::AccountProfile;
 pub const MAX_SYNC_WINDOW_DAYS: i64 = 35;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -17,6 +21,8 @@ const DAY_MS: i64 = 86_400_000;
 #[serde(deny_unknown_fields)]
 pub struct SyncHourlyBucket {
     pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub display_model: String,
     pub bucket_start_ms: i64,
     pub metrics: UsageMetrics,
@@ -26,6 +32,8 @@ pub struct SyncHourlyBucket {
 #[serde(deny_unknown_fields)]
 pub struct SyncQuotaObservation {
     pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub target_id: String,
     pub target_label: String,
     pub period_kind: QuotaPeriodKind,
@@ -42,6 +50,8 @@ pub struct SyncQuotaObservation {
 #[serde(deny_unknown_fields)]
 pub struct SyncCreditObservation {
     pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub event_time_ms: Option<i64>,
     pub ingested_at_ms: i64,
     pub plan_type: Option<String>,
@@ -54,6 +64,8 @@ pub struct SyncCreditObservation {
 #[serde(deny_unknown_fields)]
 pub struct SyncCacheCandidate {
     pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub timestamp_ms: i64,
     pub non_cached_input_tokens: u64,
     pub cache_read_tokens: u64,
@@ -77,6 +89,8 @@ pub struct SyncSnapshotPayload {
     pub quotas: Vec<SyncQuotaObservation>,
     pub credits: Vec<SyncCreditObservation>,
     pub latest_cache_candidates: Vec<SyncCacheCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<SyncAccountProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +120,9 @@ pub fn is_valid_device_id(id: &str) -> bool {
 
 impl SyncQuotaObservation {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.account_id.as_deref().is_some_and(|id| !account_matches_provider(id, self.provider)) {
+            return Err("invalid quota account");
+        }
         if !is_safe_id(&self.target_id, 48) || !is_safe_label(&self.target_label, 48) {
             return Err("invalid quota target metadata");
         }
@@ -118,7 +135,7 @@ impl SyncQuotaObservation {
 
 impl SyncSnapshotPayload {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.schema_version != SYNC_SNAPSHOT_VERSION {
+        if !matches!(self.schema_version, SYNC_SNAPSHOT_VERSION | SYNC_SNAPSHOT_VERSION_V2) {
             return Err("unsupported sync snapshot version");
         }
         if !is_safe_id(&self.group_id, 48) {
@@ -143,12 +160,34 @@ impl SyncSnapshotPayload {
         if span > MAX_SYNC_WINDOW_DAYS * DAY_MS {
             return Err("sync window exceeds maximum allowed span");
         }
-        if self.hourly_buckets.len() > MAX_SYNC_BUCKETS
+        if self.accounts.len() > MAX_SYNC_ACCOUNTS
+            || self.hourly_buckets.len() > MAX_SYNC_BUCKETS
             || self.quotas.len() > MAX_SYNC_QUOTAS
             || self.credits.len() > MAX_SYNC_CREDITS
             || self.latest_cache_candidates.len() > MAX_SYNC_CACHE_CANDIDATES
         {
             return Err("sync snapshot exceeds element limits");
+        }
+        let account_links = self.hourly_buckets.iter().map(|b| (b.account_id.as_deref(), b.provider))
+            .chain(self.quotas.iter().map(|q| (q.account_id.as_deref(), q.provider)))
+            .chain(self.credits.iter().map(|c| (c.account_id.as_deref(), c.provider)))
+            .chain(self.latest_cache_candidates.iter().map(|c| (c.account_id.as_deref(), c.provider)));
+        let mut profiles = std::collections::HashSet::new();
+        for profile in &self.accounts {
+            profile.validate()?;
+            if !profiles.insert(profile.account_id.as_str()) {
+                return Err("duplicate account profile");
+            }
+        }
+        if self.schema_version == SYNC_SNAPSHOT_VERSION && !self.accounts.is_empty() {
+            return Err("account profiles require sync version 2");
+        }
+        for (id, provider) in account_links {
+            if let Some(id) = id {
+                if self.schema_version != SYNC_SNAPSHOT_VERSION_V2 || !account_matches_provider(id, provider) {
+                    return Err("invalid sync account reference");
+                }
+            }
         }
         for b in &self.hourly_buckets {
             if !is_safe_label(&b.display_model, 96) {

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod accounts;
 pub mod export;
 pub mod query;
 mod schema;
@@ -77,7 +78,7 @@ mod tests {
             single_request_evidence: true,
         }
     }
-    fn batch(store: &StoreHandle, id: &str, entries: Vec<UsageEntry>) -> CommitBatch {
+    pub(crate) fn batch(store: &StoreHandle, id: &str, entries: Vec<UsageEntry>) -> CommitBatch {
         let old = store.source_state(id).unwrap();
         let expected = old
             .as_ref()
@@ -87,6 +88,8 @@ mod tests {
         CommitBatch {
             expected,
             source: SourceState {
+                account_id: None,
+                account_bound_from_ms: None,
                 source_id: id.into(),
                 provider: ProviderId::Codex,
                 current_path_hash: "old".into(),
@@ -127,6 +130,49 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
     }
+    #[test]
+    fn account_queries_preserve_history_and_bound_sources_across_switches() {
+        use tokenpulse_core_domain::accounts::AccountProfile;
+        let store = StoreHandle::open_in_memory().unwrap();
+        let day = 86_400_000;
+        let first = "codex:0123456789abcdef";
+        let second = "codex:fedcba9876543210";
+        committed(&store, batch(&store, "older", vec![entry("unassigned", day + 1)]));
+        store.upsert_active_account(AccountProfile::observed(first.into(), None, None, day + 2).unwrap()).unwrap();
+        let mut first_batch = batch(&store, "older", vec![entry("bound", day + 3)]);
+        first_batch.source.account_id = Some(first.into());
+        first_batch.source.account_bound_from_ms = Some(day + 2);
+        committed(&store, first_batch);
+        store.upsert_active_account(AccountProfile::observed(second.into(), None, None, day + 4).unwrap()).unwrap();
+
+        let mut appended = batch(&store, "older", vec![entry("still-first", day + 5)]);
+        appended.source.account_id = Some(second.into());
+        committed(&store, appended);
+
+        let mut second_batch = batch(&store, "newer", vec![entry("newly-bound", day + 6)]);
+        second_batch.source.account_id = Some(second.into());
+        second_batch.source.account_bound_from_ms = Some(day + 4);
+        committed(&store, second_batch);
+        assert_eq!(store.active_account(ProviderId::Codex).unwrap().unwrap().0, second);
+        for (account, n) in [(None, 4), (Some(first), 2), (Some(second), 1), (Some(""), 1)] {
+            for end in [day + 100, day + 3_600_000] {
+                let range = store.query_exact_range_for_account(day, end, None, account).unwrap();
+                assert_eq!(range.aggregate.metrics.request_count, n);
+            }
+        }
+        let tz = TimeZoneSpec::FixedOffset { offset_minutes: 0 };
+        let heat = store.query_daily_heatmap_for_account(day + 100, 1, tz, None, Some(first)).unwrap();
+        assert_eq!(heat[0].request_count, 2);
+        let source = store.source_state("older").unwrap().unwrap();
+        assert_eq!(source.account_id.as_deref(), Some(first));
+        let series = store.query_series_for_account(UsageQueryRequest {
+            protocol_version: PROTOCOL_VERSION, from_ms: day, to_ms: day + 100,
+            granularity: QueryGranularity::Hour, limit: 10, offset: 0,
+        }, Some(second)).unwrap();
+        assert_eq!(series.rows[0].metrics.request_count, 1);
+        assert_eq!(store.latest_turn_cache_hit_ratio_for_account(None, Some(first)).unwrap(), Some(6.0 / 11.0));
+    }
+
     #[test]
     fn rebuild_needs_set_difference_and_proof() {
         let s = StoreHandle::open_in_memory().unwrap();

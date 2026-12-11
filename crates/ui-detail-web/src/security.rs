@@ -5,7 +5,10 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
-use tokenpulse_core_domain::{config::AppConfig, dto::PROTOCOL_VERSION};
+use tokenpulse_core_domain::{
+    accounts::{account_matches_provider, is_valid_account_id, is_valid_alias},
+    config::AppConfig, dto::PROTOCOL_VERSION, models::ProviderId,
+};
 use tokenpulse_core_domain::sync::is_valid_device_id;
 
 pub fn is_allowed_top_level_navigation(url: &str) -> bool {
@@ -20,6 +23,7 @@ pub enum HostCommand {
         provider: String,
         range: String,
         device_id: Option<String>,
+        account_id: Option<String>,
     },
     UpdateConfig(AppConfig),
     ExportJson,
@@ -29,6 +33,7 @@ pub enum HostCommand {
     ConnectDrive,
     SyncNow,
     DeviceAction(DeviceAction, String),
+    AccountAction(AccountAction, String),
     OpenRepository,
     CheckUpdate,
     ApplyUpdate,
@@ -40,6 +45,27 @@ pub enum DeviceAction {
     RetireDevice,
     RestoreDevice,
     ClaimDevice,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccountAction {
+    Rename(Option<String>),
+    Archive,
+    Restore,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountTarget {
+    account_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountRename {
+    account_id: String,
+    alias: String,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +128,8 @@ struct Filter {
     range: String,
     #[serde(default)]
     device_id: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 pub fn validate_incoming_message(
@@ -137,6 +165,7 @@ pub fn validate_incoming_message(
                 provider,
                 range,
                 device_id,
+                account_id,
             } = payload::<Filter>(raw_json, msg.payload.as_ref())?;
             if !matches!(provider.as_str(), "all" | "codex" | "antigravity") {
                 return Err(InvalidProvider);
@@ -150,11 +179,16 @@ pub fn validate_incoming_message(
                 Some(id) if is_valid_device_id(id) => Some(id.to_owned()),
                 _ => return Err(InvalidPayload),
             };
-            Ok(HostCommand::Filter {
-                provider,
-                range,
-                device_id,
-            })
+            if account_id.as_deref().is_some_and(|id| {
+                !is_valid_account_id(id) || match provider.as_str() {
+                    "codex" => !account_matches_provider(id, ProviderId::Codex),
+                    "antigravity" => !account_matches_provider(id, ProviderId::Antigravity),
+                    _ => false,
+                }
+            }) {
+                return Err(InvalidPayload);
+            }
+            Ok(HostCommand::Filter { provider, range, device_id, account_id })
         }
         "update_config" => Ok(HostCommand::UpdateConfig(
             payload::<AppConfig>(raw_json, msg.payload.as_ref())?.sanitized(),
@@ -162,6 +196,25 @@ pub fn validate_incoming_message(
         "retire_device" => device_command(DeviceAction::RetireDevice, raw_json, &msg),
         "restore_device" => device_command(DeviceAction::RestoreDevice, raw_json, &msg),
         "claim_device" => device_command(DeviceAction::ClaimDevice, raw_json, &msg),
+        "rename_account" => {
+            let AccountRename { account_id, alias } = payload(raw_json, msg.payload.as_ref())?;
+            if !is_valid_account_id(&account_id) || (!alias.is_empty() && !is_valid_alias(&alias)) {
+                return Err(InvalidPayload);
+            }
+            Ok(HostCommand::AccountAction(AccountAction::Rename((!alias.is_empty()).then_some(alias)), account_id))
+        }
+        "archive_account" | "restore_account" | "delete_account" => {
+            let AccountTarget { account_id } = payload(raw_json, msg.payload.as_ref())?;
+            if !is_valid_account_id(&account_id) {
+                return Err(InvalidPayload);
+            }
+            let action = match msg.command.as_str() {
+                "archive_account" => AccountAction::Archive,
+                "restore_account" => AccountAction::Restore,
+                _ => AccountAction::Delete,
+            };
+            Ok(HostCommand::AccountAction(action, account_id))
+        }
         name => {
             let command = match name {
                 "ready" => HostCommand::Ready,

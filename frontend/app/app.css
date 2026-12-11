@@ -216,3 +216,29 @@ table.device-table tbody tr{cursor:pointer}table.device-table tbody tr.device-ro
 @media (max-width: 640px) {
   .kpi-grid { grid-template-columns: 1fr; }
 }
+
+.account-filter{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+#account-filter-chip{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+#accounts-title{margin:0}
+.account-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:10px}
+.account-card{min-width:0;padding:12px;border:1px solid var(--border-subtle);border-radius:var(--r-md);cursor:pointer}
+.account-card.account-selected{border-color:var(--accent-ag);background:var(--accent-ag-soft)}
+.account-select{display:grid;gap:3px;width:100%;padding:0;border:0;background:transparent;color:var(--text-primary);text-align:left;font:inherit;cursor:pointer}
+.account-label,.account-quota-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.account-label{justify-content:flex-start;flex-wrap:wrap;overflow-wrap:anywhere}
+.account-select small,.account-reset,.account-credits,.account-quota-grid>small{color:var(--text-secondary);overflow-wrap:anywhere}
+.account-select .account-active{color:var(--accent-ag)}
+.account-quota-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,115px),1fr));gap:8px;margin-top:9px}
+.account-quota{min-width:0;padding:6px 0;border-top:1px solid var(--divider);font-size:11.5px}
+.account-quota-head{align-items:baseline;flex-wrap:wrap}
+.account-quota-meter{display:block;width:100%;height:7px;margin:4px 0}
+.account-quota-meter[hidden]{display:none}
+.account-usage{margin:8px 0;color:var(--text-primary)}
+#archived-accounts .account-grid{margin-top:8px}
+.account-dialog{width:min(420px,calc(100% - 32px));padding:20px;border:1px solid var(--border-strong);border-radius:var(--r-lg);background:var(--bg-surface);color:var(--text-primary);font:13px/1.5 var(--font-ui)}
+.account-dialog::backdrop{background:rgba(15,23,42,0.42)}
+.account-dialog h2{margin:0;font-size:15.5px}
+.account-dialog p{overflow-wrap:anywhere}
+.account-dialog input{display:block;width:100%;box-sizing:border-box;margin:6px 0 12px;padding:7px 9px;border:1px solid var(--border-strong);border-radius:var(--r-md);background:var(--bg-surface);color:inherit;font:inherit}
+.account-dialog .device-actions{justify-content:flex-end}
+#account-alias-error{color:var(--danger)}

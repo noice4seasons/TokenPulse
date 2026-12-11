@@ -9,8 +9,9 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokenpulse_core_domain::{
+    accounts::{account_from_scope, account_scope, derive_ag_account_id, AccountProfile},
     dto::DashboardSnapshotDto,
-    models::{ProviderId, UsageMetrics},
+    models::{ProviderId, UsageEntry, UsageMetrics},
     quota::{CreditObservation, QuotaObservation},
 };
 use tokenpulse_provider_antigravity::{
@@ -122,6 +123,31 @@ fn unchanged_tail(batch: &CommitBatch, old: Option<&SourceState>) -> bool {
                 && s.checkpoint_json == batch.source.checkpoint_json
                 && s.resume_state_json == batch.source.resume_state_json
         })
+}
+
+fn usage_account(
+    store: &StoreHandle,
+    provider: ProviderId,
+    old: Option<&SourceState>,
+    entries: &[UsageEntry],
+    mode: &CommitMode,
+    now_ms: i64,
+) -> Result<(Option<String>, Option<i64>), String> {
+    if let Some(source) = old.filter(|source| source.account_id.is_some()) {
+        return Ok((source.account_id.clone(), source.account_bound_from_ms));
+    }
+    // A rebuild of an existing source can discover historical requests.
+    if entries.is_empty() || (old.is_some() && !matches!(mode, CommitMode::Tail)) {
+        return Ok((None, None));
+    }
+    let active = store.active_account(provider).map_err(err)?;
+    let Some((id, since)) = active else { return Ok((None, None)) };
+    let since = since.max(now_ms.saturating_sub(120_000));
+    if entries.iter().any(|e| (since..=now_ms).contains(&e.timestamp_ms)) {
+        Ok((Some(id), Some(since)))
+    } else {
+        Ok((None, None))
+    }
 }
 
 pub fn sync_codex_once(
@@ -298,9 +324,14 @@ pub fn sync_codex_once(
             summary.skipped_stale += 1;
             continue;
         }
+        let (account_id, account_bound_from_ms) = usage_account(
+            store, ProviderId::Codex, old.as_ref(), &scan.entries, &mode, now_ms,
+        )?;
         let batch = CommitBatch {
             expected,
             source: SourceState {
+                account_id,
+                account_bound_from_ms,
                 source_id: id.to_owned(),
                 provider: ProviderId::Codex,
                 current_path_hash: path_hash.clone(),
@@ -351,6 +382,7 @@ pub(crate) struct StatusLineCache {
     stamp: Option<SnapshotStamp>,
     invalid_stamp: bool,
     pub(crate) key: Option<String>,
+    pub(crate) quota_scope: Option<String>,
     pub(crate) readable: bool,
     pub(crate) observed_at_ms: Option<i64>,
     pub(crate) context: Option<tokenpulse_provider_antigravity::AntigravityContextSnapshot>,
@@ -368,6 +400,7 @@ impl StatusLineCache {
     pub(crate) fn refresh(&mut self, store: &StoreHandle, path: &Path, now: i64) -> Result<bool, String> {
         if self.path.as_deref() != Some(path) {
             *self = Self { path: Some(path.into()), ..Self::default() };
+            store.clear_active_account(ProviderId::Antigravity).map_err(err)?;
         }
         self.readable = false;
         let (stamp, snapshot) = statusline::read_changed(path, now, self.stamp.as_ref()).map_err(|error| {
@@ -376,6 +409,8 @@ impl StatusLineCache {
                     let key = Self::cache_key(path, Some(tag));
                     if self.key.as_ref() != Some(&key) {
                         self.key = Some(key);
+                        self.quota_scope = None;
+                        let _ = store.clear_active_account(ProviderId::Antigravity);
                         self.observed_at_ms = None;
                         self.context = None;
                     }
@@ -390,9 +425,16 @@ impl StatusLineCache {
             self.stamp = None;
             let key = Self::cache_key(path, snapshot.scope_tag.as_deref());
             self.key = Some(key.clone());
+            let scope = snapshot.scope_tag.as_deref().and_then(derive_ag_account_id)
+                .as_deref().and_then(account_scope).unwrap_or_else(|| statusline::SCOPE.into());
+            if self.quota_scope.as_deref().is_some_and(|prev| prev != scope.as_str()) {
+                store.clear_active_account(ProviderId::Antigravity).map_err(err)?;
+            }
+            self.quota_scope = None;
             self.context = snapshot.context.take();
             self.observed_at_ms = snapshot.quotas.first().and_then(|q| q.event_time_ms);
             let written = commit_quota_snapshot(store, snapshot, key, now, statusline::SCOPE)?;
+            self.quota_scope = Some(scope);
             self.stamp = Some(stamp);
             self.invalid_stamp = false;
             self.readable = true;
@@ -411,8 +453,28 @@ pub(crate) fn commit_quota_snapshot(
     now: i64,
     scope: &str,
 ) -> Result<bool, String> {
-    if scope == crate::desktop_quota::SCOPE && !snapshot.quotas.iter().any(|q| q.used_pct.is_some()) {
+    let desktop = scope == crate::desktop_quota::SCOPE || scope.ends_with("/desktop");
+    if desktop && !snapshot.quotas.iter().any(|q| q.used_pct.is_some()) {
         return Ok(false);
+    }
+    let profile = if scope == statusline::SCOPE {
+        snapshot.scope_tag.as_deref().and_then(derive_ag_account_id).and_then(|id| {
+            AccountProfile::observed(id, None, snapshot.credit.as_ref().and_then(|c| c.plan_type.clone()), now)
+        })
+    } else {
+        None
+    };
+    if scope == statusline::SCOPE && profile.is_none() {
+        store.clear_active_account(ProviderId::Antigravity).map_err(err)?;
+    }
+    let account_scope = profile.as_ref().and_then(|p| account_scope(&p.account_id));
+    let scope = account_scope.as_deref().unwrap_or(scope);
+    let account_id = account_from_scope(scope).map(str::to_owned);
+    for q in &mut snapshot.quotas {
+        q.scope_id = scope.to_owned();
+    }
+    if let Some(c) = &mut snapshot.credit {
+        c.scope_id = scope.to_owned();
     }
     // Hash only projected metadata. Arrival time must not turn an idle poll
     // into a new observation or refresh its age.
@@ -424,7 +486,15 @@ pub(crate) fn commit_quota_snapshot(
     }
     let revision = digest(&serde_json::to_vec(&(&cache_key, &snapshot.quotas, &snapshot.credit)).map_err(err)?);
     let old = store.source_state(scope).map_err(err)?;
-    if old.as_ref().is_some_and(|s| s.version_token == revision) { return Ok(false) }
+    if old.as_ref().is_some_and(|s| s.version_token == revision) {
+        if let Some(profile) = profile {
+            let switched = store.active_account(profile.provider).map_err(err)?
+                .is_none_or(|(id, _)| id != profile.account_id);
+            store.upsert_active_account(profile).map_err(err)?;
+            return Ok(switched);
+        }
+        return Ok(false);
+    }
     for q in &mut snapshot.quotas {
         q.ingested_at_ms = if q.event_time_trusted {
             now
@@ -435,14 +505,13 @@ pub(crate) fn commit_quota_snapshot(
     if let Some(c) = &mut snapshot.credit {
         c.ingested_at_ms = now;
     }
-    if scope == crate::desktop_quota::SCOPE
-        && old.as_ref().is_some_and(|s| s.current_path_hash == cache_key)
+    if desktop && old.as_ref().is_some_and(|s| s.current_path_hash == cache_key)
     {
         // A reply can finish while only one of the two UIA balances has loaded.
         // Keep the other period's actual observation, including both timestamps
         // and its original deadline. A new window/project key never inherits it.
         let (previous, _) = store.local_quota_snapshot(
-            ProviderId::Antigravity, crate::desktop_quota::SCOPE, cache_key.clone(),
+            ProviderId::Antigravity, scope, cache_key.clone(),
         ).map_err(err)?;
         for prior in previous.into_iter().filter(|q| q.used_pct.is_some()) {
             match snapshot.quotas.iter_mut().find(|q|
@@ -458,6 +527,8 @@ pub(crate) fn commit_quota_snapshot(
     let batch = CommitBatch {
         expected,
         source: SourceState {
+            account_id,
+            account_bound_from_ms: None,
             source_id: scope.into(), provider: ProviderId::Antigravity,
             current_path_hash: cache_key,
             volume_serial: String::new(), file_index: String::new(), creation_time_100ns: None,
@@ -469,9 +540,105 @@ pub(crate) fn commit_quota_snapshot(
         quotas: snapshot.quotas,
         credits: snapshot.credit.into_iter().collect(),
     };
-    match store.commit(batch).map_err(err)? {
+    let outcome = match profile {
+        Some(profile) => store.commit_account_snapshot(batch, profile),
+        None => store.commit(batch),
+    }.map_err(err)?;
+    match outcome {
         CommitOutcome::Committed(_) => Ok(true),
         CommitOutcome::StaleConflict => Err("Superseded statusLine snapshot".into()),
+    }
+}
+
+pub(crate) fn commit_codex_rpc_snapshot(
+    store: &StoreHandle,
+    mut quotas: Vec<QuotaObservation>,
+    mut credit: Option<CreditObservation>,
+    cache_key: String,
+    now: i64,
+    profile: Option<AccountProfile>,
+) -> Result<bool, String> {
+    let account_id = profile.as_ref().map(|p| p.account_id.clone());
+    let scope = account_id.as_deref().and_then(account_scope)
+        .unwrap_or_else(|| crate::codex_quota::SCOPE.into());
+    if profile.is_none() {
+        store.clear_active_account(ProviderId::Codex).map_err(err)?;
+    }
+    for q in &mut quotas {
+        q.scope_id.clone_from(&scope);
+    }
+    if let Some(c) = &mut credit {
+        c.scope_id.clone_from(&scope);
+    }
+    let mut hash_quotas = quotas.clone();
+    for q in &mut hash_quotas {
+        q.event_time_ms = None;
+        q.ingested_at_ms = 0;
+    }
+    let mut hash_credit = credit.clone();
+    if let Some(c) = &mut hash_credit {
+        c.event_time_ms = None;
+        c.ingested_at_ms = 0;
+    }
+    let revision = digest(
+        &serde_json::to_vec(&(&cache_key, &hash_quotas, &hash_credit)).map_err(err)?,
+    );
+    let old = store.source_state(&scope).map_err(err)?;
+    if old.as_ref().is_some_and(|s| s.version_token == revision) {
+        if let Some(profile) = profile {
+            let switched = store.active_account(profile.provider).map_err(err)?
+                .is_none_or(|(id, _)| id != profile.account_id);
+            store.upsert_active_account(profile).map_err(err)?;
+            return Ok(switched);
+        }
+        return Ok(false);
+    }
+    for q in &mut quotas {
+        q.event_time_ms = Some(now);
+        q.event_time_trusted = true;
+        q.ingested_at_ms = now;
+    }
+    if let Some(c) = &mut credit {
+        c.event_time_ms = Some(now);
+        c.ingested_at_ms = now;
+    }
+    let expected = old
+        .as_ref()
+        .map(SourceState::expected_version)
+        .unwrap_or_default();
+    let batch = CommitBatch {
+        expected,
+        source: SourceState {
+            account_id,
+            account_bound_from_ms: None,
+            source_id: scope,
+            provider: ProviderId::Codex,
+            current_path_hash: cache_key,
+            volume_serial: String::new(),
+            file_index: String::new(),
+            creation_time_100ns: None,
+            generation: 0,
+            committed_offset: 0,
+            version_token: revision,
+            checkpoint_json: "{}".into(),
+            resume_state_json: "{}".into(),
+            sealed_before_ms: None,
+            updated_at_ms: now,
+        },
+        mode: CommitMode::ReplaceQuotaSnapshot,
+        entries: vec![],
+        identity_links: vec![],
+        identity_seeds: vec![],
+        quotas,
+        credits: credit.into_iter().collect(),
+    };
+    let outcome = match profile {
+        Some(profile) => store.commit_account_snapshot(batch, profile),
+        None => store.commit(batch),
+    }.map_err(err)?;
+    match outcome {
+        CommitOutcome::Committed(_) => Ok(true),
+        CommitOutcome::StaleConflict => Err("Superseded Codex RPC snapshot".into()),
     }
 }
 
@@ -582,9 +749,14 @@ pub fn sync_antigravity_once(
             Some(s) => s.generation,
             None => cp.generation,
         };
+        let (account_id, account_bound_from_ms) = usage_account(
+            store, ProviderId::Antigravity, old.as_ref(), &scan.entries, &mode, now_ms,
+        )?;
         let batch = CommitBatch {
             expected,
             source: SourceState {
+                account_id,
+                account_bound_from_ms,
                 source_id: id,
                 provider: ProviderId::Antigravity,
                 current_path_hash: path_hash,
@@ -837,6 +1009,8 @@ mod tests {
         let batch = CommitBatch {
             expected: Default::default(),
             source: SourceState {
+                account_id: None,
+                account_bound_from_ms: None,
                 source_id: path_hash.clone(), provider: ProviderId::Codex,
                 current_path_hash: path_hash, volume_serial: String::new(), file_index: String::new(),
                 creation_time_100ns: None, generation: 0, committed_offset: 0,
@@ -938,46 +1112,47 @@ mod tests {
 
     #[test]
     fn statusline_failure_switch_and_empty_snapshot_never_fill_from_history() {
-        use tokenpulse_provider_antigravity::statusline::SCOPE;
         let dir = std::env::temp_dir().join(format!("tokenpulse-quota-switch-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let fixture = Fixture(dir);
         let path = fixture.0.join("quota.json");
         let store = StoreHandle::open(fixture.0.join("usage.db")).unwrap();
         let mut cache = StatusLineCache::default();
-        let query = |key: &String| store.local_quota_snapshot(ProviderId::Antigravity, SCOPE, key.clone()).unwrap();
+        let scope_a = account_scope("ag:aaaaaaaaaaaaaaaa").unwrap();
+        let scope_b = account_scope("ag:bbbbbbbbbbbbbbbb").unwrap();
+        let query = |scope: &str, key: &String| store.local_quota_snapshot(ProviderId::Antigravity, scope, key.clone()).unwrap();
         let write = |account: char, quota: Value| fs::write(&path, json!({
             "scope_tag": account.to_string().repeat(64), "timestamp_ms":1000, "quota":quota
         }).to_string()).unwrap();
         write('a', json!({"gemini_5hr":{"remaining_fraction":0.4}, "claude_week":{"remaining_fraction":0.5}}));
         assert!(cache.refresh(&store, &path, 1001).unwrap());
         let a = cache.key.clone().unwrap();
-        assert_eq!(query(&a).0.len(), 2);
+        assert_eq!(query(&scope_a, &a).0.len(), 2);
         fs::write(&path, "{bad").unwrap();
         assert!(cache.refresh(&store, &path, 2000).is_err());
         assert!(!cache.readable);
         assert_eq!(cache.key.as_ref(), Some(&a));
-        assert!(query(&a).0.iter().all(|q| q.event_time_ms == Some(1000)));
+        assert!(query(&scope_a, &a).0.iter().all(|q| q.event_time_ms == Some(1000)));
         assert!(!cache.refresh(&store, &path, 2001).unwrap()); // Same malformed file is not reparsed.
         assert!(!cache.readable);
         write('b', json!("invalid quota section"));
         assert!(cache.refresh(&store, &path, 2002).is_err());
         let pending = cache.key.clone().unwrap();
         assert_ne!(a, pending);
-        assert!(query(&pending).0.is_empty());
+        assert!(query(&scope_b, &pending).0.is_empty());
         write('b', json!({"claude_week":{"remaining_fraction":0}}));
         assert!(cache.refresh(&store, &path, 3000).unwrap());
         let b = cache.key.clone().unwrap();
         assert_eq!(b, pending);
         assert_ne!(a, b);
-        assert!(query(&a).0.is_empty());
-        let (rows, credit) = query(&b);
+        assert_eq!(query(&scope_a, &a).0.len(), 2);
+        let (rows, credit) = query(&scope_b, &b);
         assert!(credit.is_none());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].used_pct, Some(100.));
         write('b', json!({}));
         assert!(cache.refresh(&store, &path, 4000).unwrap());
-        assert!(query(&b).0.is_empty());
+        assert!(query(&scope_b, &b).0.is_empty());
         assert!(cache.refresh(&store, &fixture.0.join("other.json"), 5000).is_err());
         assert!(cache.key.is_none());
     }
@@ -1072,5 +1247,104 @@ mod tests {
         assert_eq!(after.round1_all_metrics, report.round1_all_metrics);
         assert_eq!(after.round1.total_payload_bytes_read, 0);
         assert_eq!(after.round1.committed_entries, 0);
+    }
+
+    #[test]
+    fn codex_rpc_snapshot_replaces_and_supersedes_old_log_plan() {
+        use tokenpulse_core_domain::quota::{CreditState, QuotaPeriodKind, QuotaSourceKind};
+        let store = StoreHandle::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "tokenpulse-codex-rpc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let roots = CodexRoots::new(fixture.0.join("home"));
+        let [active, _, _] = roots.scan_roots();
+        fs::create_dir_all(&active).unwrap();
+        rows(
+            &active.join("old.jsonl"),
+            &[json!({"timestamp":"2024-03-01T00:00:01Z","payload":{"rate_limits":{
+                "primary":{"window_minutes":10080,"used_percent":89,"resets_at":1900000000},
+                "credits":{"has_credits":false,"unlimited":false},
+                "plan_type":"prolite"
+            }}})],
+        );
+        sync_codex_once(&roots, &store, 1_709_251_202_000, false, ScanScope::all()).unwrap();
+        assert_eq!(
+            store
+                .query_merged_credit(ProviderId::Codex, 1_709_251_203_000)
+                .unwrap()
+                .unwrap()
+                .plan_type
+                .as_deref(),
+            Some("prolite")
+        );
+
+        let quotas = vec![QuotaObservation {
+            provider: ProviderId::Codex,
+            scope_id: crate::codex_quota::SCOPE.into(),
+            account_confirmed: true,
+            target_id: "primary".into(),
+            target_label: "Primary".into(),
+            period_kind: QuotaPeriodKind::Unknown(Some(43_200)),
+            used_pct: Some(0.0),
+            resets_at_ms: Some(1_950_000_000_000),
+            event_time_ms: Some(1_709_251_203_000),
+            event_time_trusted: true,
+            ingested_at_ms: 1_709_251_203_000,
+            source_kind: QuotaSourceKind::LocalRpcVerified,
+        }];
+        let credit = Some(CreditObservation {
+            provider: ProviderId::Codex,
+            scope_id: crate::codex_quota::SCOPE.into(),
+            event_time_ms: Some(1_709_251_203_000),
+            ingested_at_ms: 1_709_251_203_000,
+            plan_type: Some("free".into()),
+            service_tier: None,
+            state: CreditState::None,
+            account_confirmed: true,
+        });
+        assert!(commit_codex_rpc_snapshot(
+            &store,
+            quotas.clone(),
+            credit.clone(),
+            "key1".into(),
+            1_709_251_203_000,
+            None,
+        )
+        .unwrap());
+        // Unchanged re-poll should be a no-op.
+        assert!(!commit_codex_rpc_snapshot(
+            &store,
+            quotas,
+            credit,
+            "key1".into(),
+            1_709_251_204_000,
+            None,
+        )
+        .unwrap());
+
+        let merged_quotas = store
+            .query_merged_quotas(Some(ProviderId::Codex), "local", 1_709_251_204_000)
+            .unwrap();
+        assert_eq!(merged_quotas.len(), 1);
+        assert_eq!(
+            merged_quotas[0].observation.period_kind,
+            QuotaPeriodKind::Unknown(Some(43_200))
+        );
+        assert_eq!(
+            store
+                .query_merged_credit(ProviderId::Codex, 1_709_251_204_000)
+                .unwrap()
+                .unwrap()
+                .plan_type
+                .as_deref(),
+            Some("free")
+        );
     }
 }

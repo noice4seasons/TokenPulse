@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod accounts;
 pub mod config;
 pub mod dto;
 pub mod models;
@@ -241,6 +242,18 @@ mod tests {
         }
         assert_eq!(QuotaPeriodKind::from(Some(10080)), QuotaPeriodKind::Weekly);
         assert_eq!(QuotaPeriodKind::from(Some(300)), QuotaPeriodKind::FiveHour);
+        assert_eq!(QuotaPeriodKind::FiveHour.duration_minutes(), Some(300));
+        assert_eq!(QuotaPeriodKind::Weekly.duration_minutes(), Some(10080));
+        assert_eq!(QuotaPeriodKind::Unknown(Some(43200)).duration_minutes(), Some(43200));
+        assert_eq!(QuotaPeriodKind::Unknown(None).duration_minutes(), None);
+        assert_eq!(QuotaPeriodKind::FiveHour.short_tag().as_deref(), Some("5h"));
+        assert_eq!(QuotaPeriodKind::Weekly.short_tag().as_deref(), Some("7d"));
+        assert_eq!(QuotaPeriodKind::Unknown(Some(43200)).short_tag().as_deref(), Some("30d"));
+        assert_eq!(QuotaPeriodKind::Unknown(Some(1440)).short_tag().as_deref(), Some("1d"));
+        assert_eq!(QuotaPeriodKind::Unknown(Some(120)).short_tag().as_deref(), Some("2h"));
+        assert_eq!(QuotaPeriodKind::Unknown(Some(45)).short_tag().as_deref(), Some("45m"));
+        assert_eq!(QuotaPeriodKind::Unknown(Some(0)).short_tag(), None);
+        assert_eq!(QuotaPeriodKind::Unknown(None).short_tag(), None);
     }
     #[test]
     fn credit_states_round_trip_exact_text() {

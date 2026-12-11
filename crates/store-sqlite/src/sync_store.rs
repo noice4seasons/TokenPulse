@@ -12,15 +12,17 @@ use std::{
     sync::atomic::Ordering::Relaxed,
 };
 use tokenpulse_core_domain::{
+    accounts::{account_scope, AccountSummaryDto},
     dto::{
-        AggregateDto, Coverage, DailyHeatmapCellDto, DailyTokenBreakdownDto, DeviceSyncStatus, DeviceSyncSummaryDto,
+        CreditCardDto, QuotaBarDto, AggregateDto, Coverage, DailyHeatmapCellDto, DailyTokenBreakdownDto, DeviceSyncStatus, DeviceSyncSummaryDto,
         ModelUsageDto, QueryGranularity,
     },
     models::{ProviderId, UsageMetrics},
     quota::{CreditObservation, CreditState, QuotaObservation, QuotaPeriodKind},
     sync::{
         DeviceRetirement, DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation, SyncHourlyBucket,
-        SyncQuotaObservation, SyncSnapshotPayload, MAX_SYNC_QUOTAS, SYNC_SNAPSHOT_VERSION,
+        SyncQuotaObservation, SyncSnapshotPayload, MAX_SYNC_ACCOUNTS, MAX_SYNC_CREDITS,
+        MAX_SYNC_QUOTAS, SYNC_SNAPSHOT_VERSION, SYNC_SNAPSHOT_VERSION_V2,
     },
 };
 
@@ -59,6 +61,7 @@ pub enum DeviceScope {
 pub struct ResolvedQuota {
     pub observation: QuotaObservation,
     pub source_device_name: Option<String>,
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -218,8 +221,94 @@ impl StoreHandle {
         provider_filter: Option<ProviderId>,
         device_scope: DeviceScope,
     ) -> Result<ExactRange> {
+        self.query_merged_exact_range_for_account(from_ms, to_ms, provider_filter, device_scope, None)
+    }
+
+    pub fn query_merged_exact_range_for_account(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        provider_filter: Option<ProviderId>,
+        device_scope: DeviceScope,
+        account_id: Option<&str>,
+    ) -> Result<ExactRange> {
+        let account_id = account_id.map(str::to_owned);
         snapshot(self, move |db| {
-            merged_exact(db, from_ms, to_ms, provider_filter, &device_scope)
+            merged_exact(db, from_ms, to_ms, provider_filter, &device_scope, account_id.as_deref())
+        })
+    }
+
+    pub fn query_merged_accounts(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        now_ms: i64,
+        local_device_name: Option<&str>,
+        scope: DeviceScope,
+    ) -> Result<Vec<AccountSummaryDto>> {
+        let local_device_name = local_device_name.map(str::to_owned);
+        snapshot(self, move |db| {
+            let mut profiles = crate::accounts::merged_profiles(db, local_device_name.as_deref(), &scope)?;
+            if scope != DeviceScope::All {
+                // Device filters narrow observations and totals. Account edits are shared.
+                let group_profiles: BTreeMap<_, _> = crate::accounts::merged_profiles(
+                    db, local_device_name.as_deref(), &DeviceScope::All,
+                )?.into_iter().map(|(profile, _)| (profile.account_id.clone(), profile)).collect();
+                for (profile, _) in &mut profiles {
+                    if let Some(shared) = group_profiles.get(&profile.account_id) {
+                        profile.alias.clone_from(&shared.alias);
+                        profile.alias_updated_at_ms = shared.alias_updated_at_ms;
+                        profile.archived = shared.archived;
+                        profile.deleted_at_ms = shared.deleted_at_ms;
+                        profile.last_seen_ms = shared.last_seen_ms;
+                    }
+                }
+            }
+            let mut accounts = Vec::new();
+            for (profile, source_device_name) in profiles {
+                if profile.deleted_at_ms > 0 && profile.deleted_at_ms >= profile.last_seen_ms {
+                    continue;
+                }
+                let id = Some(profile.account_id.as_str());
+                let quotas = resolve_quotas(db, Some(profile.provider), local_device_name.as_deref(), now_ms, &scope, id)?
+                    .into_iter().map(|resolved| {
+                        let q = resolved.observation;
+                        QuotaBarDto {
+                            state: q.window_state(now_ms),
+                            observed_at_ms: Some(trusted_quota_time(&q).unwrap_or(q.ingested_at_ms)),
+                            period_kind: q.period_kind,
+                            target_label: q.target_label,
+                            account_confirmed: q.account_confirmed,
+                            source_device_name: resolved.source_device_name,
+                        }
+                    }).collect();
+                let credits = resolve_credit(db, profile.provider, now_ms, &scope, id)?.map(|c| CreditCardDto {
+                    state: c.state, plan_type: c.plan_type, service_tier: c.service_tier,
+                    event_time_ms: c.event_time_ms, ingested_at_ms: c.ingested_at_ms,
+                    account_confirmed: c.account_confirmed,
+                });
+                let metrics = merged_exact(db, from_ms, to_ms, Some(profile.provider), &scope, id)?.aggregate.metrics;
+                accounts.push(AccountSummaryDto {
+                    display_label: profile.display_label().to_owned(),
+                    account_id: profile.account_id,
+                    provider: profile.provider,
+                    short_id: profile.short_id,
+                    masked_identity: profile.masked_identity,
+                    alias: profile.alias,
+                    plan_type: profile.plan_type,
+                    first_seen_ms: profile.first_seen_ms,
+                    last_seen_ms: profile.last_seen_ms,
+                    is_active: profile.is_active,
+                    archived: profile.archived,
+                    alias_updated_at_ms: profile.alias_updated_at_ms,
+                    quotas, credits, source_device_name,
+                    range_tokens: metrics.total_tokens,
+                    range_requests: metrics.request_count,
+                    range_cost_micro_usd: metrics.cost_micro_usd,
+                });
+            }
+            accounts.sort_by_key(|a| (a.archived, !a.is_active, std::cmp::Reverse(a.last_seen_ms)));
+            Ok(accounts)
         })
     }
 
@@ -229,9 +318,17 @@ impl StoreHandle {
         local_device_name: &str,
         now_ms: i64,
     ) -> Result<Vec<ResolvedQuota>> {
-        let local_device_name = local_device_name.to_owned();
+        self.query_quotas_for_account(provider_filter, Some(local_device_name), now_ms, DeviceScope::All, None)
+    }
+
+    pub fn query_quotas_for_account(
+        &self, p: Option<ProviderId>, local_device_name: Option<&str>, now_ms: i64,
+        scope: DeviceScope, account_id: Option<&str>,
+    ) -> Result<Vec<ResolvedQuota>> {
+        let local_device_name = local_device_name.map(str::to_owned);
+        let account_id = account_id.map(str::to_owned);
         snapshot(self, move |db| {
-            resolve_quotas(db, provider_filter, Some(&local_device_name), now_ms, &DeviceScope::All)
+            resolve_quotas(db, p, local_device_name.as_deref(), now_ms, &scope, account_id.as_deref())
         })
     }
 
@@ -240,17 +337,22 @@ impl StoreHandle {
         provider_filter: ProviderId,
         now_ms: i64,
     ) -> Result<Option<CreditObservation>> {
-        snapshot(self, move |db| {
-            resolve_credit(db, provider_filter, now_ms, &DeviceScope::All)
-        })
+        self.query_credit_for_account(provider_filter, now_ms, DeviceScope::All, None)
+    }
+
+    pub fn query_credit_for_account(
+        &self, p: ProviderId, now_ms: i64, scope: DeviceScope, account_id: Option<&str>,
+    ) -> Result<Option<CreditObservation>> {
+        let account_id = account_id.map(str::to_owned);
+        snapshot(self, move |db| resolve_credit(db, p, now_ms, &scope, account_id.as_deref()))
     }
 
     pub fn remote_quota_snapshot(&self, p: ProviderId, id: &str, now: i64)
         -> Result<(Vec<QuotaObservation>, Option<CreditObservation>)> {
         let scope = DeviceScope::Remote(id.to_owned());
         snapshot(self, move |db| Ok((
-            resolve_quotas(db, Some(p), None, now, &scope)?.into_iter().map(|r| r.observation).collect(),
-            resolve_credit(db, p, now, &scope)?,
+            resolve_quotas(db, Some(p), None, now, &scope, Some(""))?.into_iter().map(|r| r.observation).collect(),
+            resolve_credit(db, p, now, &scope, Some(""))?,
         )))
     }
 
@@ -260,18 +362,27 @@ impl StoreHandle {
         device_scope: DeviceScope,
         now_ms: i64,
     ) -> Result<Option<f64>> {
+        self.query_merged_latest_turn_cache_ratio_for_account(provider_filter, device_scope, now_ms, None)
+    }
+
+    pub fn query_merged_latest_turn_cache_ratio_for_account(
+        &self, provider_filter: Option<ProviderId>, device_scope: DeviceScope, now_ms: i64,
+        account_id: Option<&str>,
+    ) -> Result<Option<f64>> {
+        let account_id = account_id.map(str::to_owned);
         snapshot(self, move |db| {
             let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
+            let account = account_id.as_deref();
             let local = if matches!(device_scope, DeviceScope::Remote(_)) {
                 None
             } else {
-                local_cache_candidate(db, provider_filter, cutoff)?
+                local_cache_candidate(db, provider_filter, cutoff, account)?
             };
             let remote = match &device_scope {
                 DeviceScope::LocalOnly => None,
-                DeviceScope::All => remote_cache_candidate(db, provider_filter, cutoff, None)?,
+                DeviceScope::All => remote_cache_candidate(db, provider_filter, cutoff, None, account)?,
                 DeviceScope::Remote(id) => {
-                    remote_cache_candidate(db, provider_filter, cutoff, Some(id))?
+                    remote_cache_candidate(db, provider_filter, cutoff, Some(id), account)?
                 }
             };
             let winner = match (local, remote) {
@@ -296,8 +407,16 @@ impl StoreHandle {
         provider_filter: Option<ProviderId>,
         device_scope: DeviceScope,
     ) -> Result<Vec<DailyHeatmapCellDto>> {
+        self.query_merged_daily_heatmap_for_account(now_ms, days, tz, provider_filter, device_scope, None)
+    }
+
+    pub fn query_merged_daily_heatmap_for_account(
+        &self, now_ms: i64, days: u32, tz: TimeZoneSpec, provider_filter: Option<ProviderId>,
+        device_scope: DeviceScope, account_id: Option<&str>,
+    ) -> Result<Vec<DailyHeatmapCellDto>> {
+        let account_id = account_id.map(str::to_owned);
         snapshot(self, move |db| {
-            daily_heatmap(db, now_ms, days, tz, provider_filter, &device_scope)
+            daily_heatmap(db, now_ms, days, tz, provider_filter, &device_scope, account_id.as_deref())
         })
     }
 
@@ -312,17 +431,29 @@ impl StoreHandle {
         provider_filter: Option<ProviderId>,
         local: LocalDeviceMeta,
     ) -> Result<Vec<DeviceSyncSummaryDto>> {
+        self.query_device_summaries_for_account(now_ms, range_from_ms, range_to_ms, today_from_ms,
+            today_to_ms, provider_filter, local, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_device_summaries_for_account(
+        &self, now_ms: i64, range_from_ms: i64, range_to_ms: i64, today_from_ms: i64,
+        today_to_ms: i64, provider_filter: Option<ProviderId>, local: LocalDeviceMeta,
+        account_id: Option<&str>,
+    ) -> Result<Vec<DeviceSyncSummaryDto>> {
+        let account_id = account_id.map(str::to_owned);
         snapshot(self, move |db| {
+            let account = account_id.as_deref();
             let usage = |scope: &DeviceScope| -> Result<(UsageMetrics, UsageMetrics)> {
-                let range = merged_exact(db, range_from_ms, range_to_ms, provider_filter, scope)?;
-                let today = merged_exact(db, today_from_ms, today_to_ms, provider_filter, scope)?;
+                let range = merged_exact(db, range_from_ms, range_to_ms, provider_filter, scope, account)?;
+                let today = merged_exact(db, today_from_ms, today_to_ms, provider_filter, scope, account)?;
                 Ok((range.aggregate.metrics, today.aggregate.metrics))
             };
             let (range, today) = usage(&DeviceScope::LocalOnly)?;
             let local_totals: (u64,u64,u64,i64) = db.query_row(
                 "SELECT count(*),coalesce(sum(tokens),0),coalesce(sum(requests),0),coalesce(sum(cost),0)
                  FROM (SELECT sum(total_tokens) tokens,sum(request_count) requests,sum(cost_micro_usd) cost
-                 FROM usage_bucket WHERE bucket_kind='hour' GROUP BY provider,display_model,bucket_start_ms)",
+                 FROM usage_bucket WHERE bucket_kind='hour' GROUP BY provider,display_model,bucket_start_ms,account_id)",
                 [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             let mut summaries = vec![DeviceSyncSummaryDto {
                 short_id: short_id(&local.device_id),
@@ -461,27 +592,44 @@ fn export_local(db: &Connection, params: ExportSyncParams) -> Result<SyncSnapsho
         .checked_sub(i64::from(params.window_days.clamp(1, 34)) * DAY_MS)
         .ok_or(StoreError::Invalid("sync window overflow"))?;
     let sql = format!(
-        "SELECT provider,display_model,bucket_start_ms,{METRIC_SUMS}
+        "SELECT provider,display_model,bucket_start_ms,account_id,{METRIC_SUMS}
          FROM usage_bucket WHERE bucket_kind='hour' AND bucket_start_ms>=?1 AND bucket_start_ms<?2
-         GROUP BY provider,display_model,bucket_start_ms HAVING sum(request_count)>0
-         ORDER BY provider,display_model,bucket_start_ms"
+         GROUP BY provider,display_model,bucket_start_ms,account_id HAVING sum(request_count)>0
+         ORDER BY provider,display_model,bucket_start_ms,account_id"
     );
     let mut stmt = db.prepare_cached(&sql)?;
     let hourly_buckets = stmt
         .query_map(params![window_from_ms, window_to_ms], |row| {
             Ok(SyncHourlyBucket {
+                account_id: crate::writer::nonempty(row.get(3)?),
                 provider: parse_provider(&row.get::<_, String>(0)?)?,
                 display_model: row.get(1)?,
                 bucket_start_ms: row.get(2)?,
-                metrics: read_metrics(row, 3)?,
+                metrics: read_metrics(row, 4)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut quotas: Vec<_> = resolve_quotas(db, None, None, params.now_ms, &DeviceScope::LocalOnly)?
-        .into_iter()
-        .map(|resolved| {
-            let q = resolved.observation;
-            SyncQuotaObservation {
+    let mut accounts = crate::accounts::local_profiles(db)?;
+    accounts.sort_by_key(|p| (!p.is_active, std::cmp::Reverse(p.last_seen_ms.max(p.deleted_at_ms))));
+    accounts.truncate(MAX_SYNC_ACCOUNTS);
+    if !params.include_credits {
+        for account in &mut accounts {
+            account.plan_type = None;
+        }
+    }
+    let mut quotas = Vec::new();
+    let mut credits = Vec::new();
+    let mut latest_cache_candidates = Vec::new();
+    let local = DeviceScope::LocalOnly;
+    let sources = accounts.iter()
+        .filter(|p| p.deleted_at_ms == 0)
+        .map(|p| (p.provider, p.account_id.as_str()))
+        .chain(PROVIDERS.into_iter().map(|provider| (provider, "")));
+    for (provider, id) in sources {
+        for row in resolve_quotas(db, Some(provider), None, params.now_ms, &local, Some(id))? {
+            let q = row.observation;
+            let row = SyncQuotaObservation {
+                account_id: row.account_id,
                 provider: q.provider,
                 target_id: q.target_id,
                 target_label: q.target_label,
@@ -493,24 +641,15 @@ fn export_local(db: &Connection, params: ExportSyncParams) -> Result<SyncSnapsho
                 ingested_at_ms: q.ingested_at_ms,
                 source_kind: q.source_kind,
                 account_confirmed: q.account_confirmed,
+            };
+            if row.validate().is_ok() {
+                quotas.push(row);
             }
-        })
-        .filter(|q| q.provider != ProviderId::Antigravity || q.validate().is_ok())
-        .collect();
-    // Local groups and model labels can exceed the v1 sync protocol's limits.
-    // Keep Codex intact; spend remaining slots on known AG windows before models.
-    if quotas.len() > MAX_SYNC_QUOTAS {
-        quotas.sort_by_key(|q| (q.provider == ProviderId::Antigravity,
-            matches!(q.period_kind, QuotaPeriodKind::Unknown(_))));
-        let codex_count = quotas.iter().take_while(|q| q.provider == ProviderId::Codex).count();
-        quotas.truncate(MAX_SYNC_QUOTAS.max(codex_count));
-    }
-    let mut credits = Vec::new();
-    let mut latest_cache_candidates = Vec::new();
-    for p in PROVIDERS {
+        }
         if params.include_credits {
-            if let Some(c) = resolve_credit(db, p, params.now_ms, &DeviceScope::LocalOnly)? {
+            if let Some(c) = resolve_credit(db, provider, params.now_ms, &local, Some(id))? {
                 credits.push(SyncCreditObservation {
+                    account_id: (!id.is_empty()).then(|| id.to_owned()),
                     provider: c.provider,
                     event_time_ms: c.event_time_ms,
                     ingested_at_ms: c.ingested_at_ms,
@@ -521,12 +660,23 @@ fn export_local(db: &Connection, params: ExportSyncParams) -> Result<SyncSnapsho
                 });
             }
         }
-        if let Some(candidate) = local_cache_candidate(db, Some(p), i64::MAX)? {
+        if let Some(candidate) = local_cache_candidate(db, Some(provider), i64::MAX, Some(id))? {
             latest_cache_candidates.push(candidate);
         }
     }
+    let is_v2 = !accounts.is_empty() || hourly_buckets.iter().any(|b| b.account_id.is_some());
+    let quota_limit = if is_v2 { MAX_SYNC_QUOTAS } else { 32 };
+    if quotas.len() > quota_limit {
+        // Prefer standard windows over model-specific quotas at the protocol limit.
+        quotas.sort_by_key(|q| (q.provider == ProviderId::Antigravity,
+            matches!(q.period_kind, QuotaPeriodKind::Unknown(_))));
+        quotas.truncate(quota_limit);
+    }
+    credits.truncate(MAX_SYNC_CREDITS);
+    accounts.sort_by(|a, b| a.account_id.cmp(&b.account_id));
     let payload = SyncSnapshotPayload {
-        schema_version: SYNC_SNAPSHOT_VERSION,
+        accounts,
+        schema_version: if is_v2 { SYNC_SNAPSHOT_VERSION_V2 } else { SYNC_SNAPSHOT_VERSION },
         group_id: params.group_id,
         device_id: params.device_id,
         device_name: params.device_name,
@@ -603,12 +753,17 @@ fn import_remote(
         "DELETE FROM remote_quota_observation WHERE device_id=?1",
         "DELETE FROM remote_credit_observation WHERE device_id=?1",
         "DELETE FROM remote_cache_candidate WHERE device_id=?1",
+        "DELETE FROM remote_ai_account WHERE device_id=?1",
     ] {
         db.execute(sql, [id])?;
     }
+    for profile in &payload.accounts {
+        db.execute("INSERT INTO remote_ai_account VALUES(?1,?2,?3)",
+            params![id, profile.account_id, serde_json::to_string(profile)?])?;
+    }
     let mut buckets = db.prepare_cached(&format!(
         "INSERT INTO remote_usage_bucket (device_id,provider,display_model,bucket_start_ms,
-            {METRIC_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
+            {METRIC_COLUMNS},account_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
     ))?;
     for b in payload.hourly_buckets {
         let m = b.metrics;
@@ -617,13 +772,13 @@ fn import_remote(
             m.input_tokens, m.non_cached_input_tokens, m.cache_read_tokens,
             m.cache_creation_tokens, m.output_tokens, m.reasoning_output_tokens, m.total_tokens,
             m.priced_request_count, m.unpriced_request_count, m.priced_tokens, m.cost_micro_usd,
-            m.cache_savings_micro_usd,
+            m.cache_savings_micro_usd, b.account_id.as_deref().unwrap_or(""),
         ])?;
     }
     let mut quotas = db.prepare_cached(
         "INSERT INTO remote_quota_observation (device_id,provider,target_id,period_kind,
-            effective_ms,event_time_ms,resets_at_ms,ingested_at_ms,observation_json)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            effective_ms,event_time_ms,resets_at_ms,ingested_at_ms,observation_json,account_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
     )?;
     for q in payload.quotas {
         let effective = q
@@ -633,38 +788,41 @@ fn import_remote(
         quotas.execute(params![
             id, provider(q.provider), q.target_id, serde_json::to_string(&q.period_kind)?,
             effective, q.event_time_ms, q.resets_at_ms, q.ingested_at_ms, serde_json::to_string(&q)?,
+            q.account_id.as_deref().unwrap_or(""),
         ])?;
     }
     let mut credits = db.prepare_cached(
         "INSERT INTO remote_credit_observation (device_id,provider,effective_ms,event_time_ms,
-            ingested_at_ms,plan_type,service_tier,state_json,account_confirmed)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            ingested_at_ms,plan_type,service_tier,state_json,account_confirmed,account_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
     )?;
     for c in payload.credits {
         credits.execute(params![
             id, provider(c.provider), c.event_time_ms.unwrap_or(c.ingested_at_ms), c.event_time_ms,
             c.ingested_at_ms, c.plan_type, c.service_tier, serde_json::to_string(&c.state)?,
-            c.account_confirmed,
+            c.account_confirmed, c.account_id.as_deref().unwrap_or(""),
         ])?;
     }
     let mut cache = db.prepare_cached(
         "INSERT INTO remote_cache_candidate (device_id,provider,timestamp_ms,
-            non_cached_input_tokens,cache_read_tokens) VALUES (?1,?2,?3,?4,?5)",
+            non_cached_input_tokens,cache_read_tokens,account_id) VALUES (?1,?2,?3,?4,?5,?6)",
     )?;
     for c in payload.latest_cache_candidates {
         cache.execute(params![
             id, provider(c.provider), c.timestamp_ms, c.non_cached_input_tokens, c.cache_read_tokens,
+            c.account_id.as_deref().unwrap_or(""),
         ])?;
     }
     Ok(RemoteImportOutcome::Imported)
 }
 
-fn merged_exact(
+pub(crate) fn merged_exact(
     db: &Connection,
     from: i64,
     to: i64,
     p: Option<ProviderId>,
     scope: &DeviceScope,
+    account_id: Option<&str>,
 ) -> Result<ExactRange> {
     if from >= to {
         return Err(StoreError::Invalid("empty time range"));
@@ -675,7 +833,7 @@ fn merged_exact(
     let detail = |lo: &str, hi: &str| {
         format!(
             "SELECT provider,display_model,{METRIC_COLUMNS} FROM entry_metrics
-             WHERE timestamp_ms>={lo} AND timestamp_ms<{hi} AND (?3 IS NULL OR provider=?3)"
+             WHERE timestamp_ms>={lo} AND timestamp_ms<{hi} AND (?3 IS NULL OR provider=?3) AND (?7 IS NULL OR account_id=?7)"
         )
     };
     let remote_id = match scope {
@@ -688,7 +846,7 @@ fn merged_exact(
             parts.push(format!(
                 "SELECT provider,display_model,{METRIC_COLUMNS} FROM usage_bucket
                  WHERE bucket_kind='hour' AND bucket_start_ms>=?4 AND bucket_start_ms<?5
-                 AND (?3 IS NULL OR provider=?3)"
+                 AND (?3 IS NULL OR provider=?3) AND (?7 IS NULL OR account_id=?7)"
             ));
             if from < a {
                 parts.push(detail("?1", "?4"));
@@ -709,7 +867,7 @@ fn merged_exact(
         };
         parts.push(format!(
             "SELECT provider,display_model,{METRIC_COLUMNS} FROM remote_usage_bucket
-             WHERE bucket_start_ms>=?4 AND bucket_start_ms<?5 AND (?3 IS NULL OR provider=?3)
+             WHERE bucket_start_ms>=?4 AND bucket_start_ms<?5 AND (?3 IS NULL OR provider=?3) AND (?7 IS NULL OR account_id=?7)
              AND device_id IN (SELECT device_id FROM active_sync_peer) {device_filter}"
         ));
     }
@@ -724,11 +882,8 @@ fn merged_exact(
         );
         let mut stmt = db.prepare_cached(&sql)?;
         let filter = p.map(provider);
-        let mut rows = match (interior, remote_id) {
-            (Some((a, b)), Some(id)) => stmt.query(params![from, to, filter, a, b, id])?,
-            (Some((a, b)), None) => stmt.query(params![from, to, filter, a, b])?,
-            (None, _) => stmt.query(params![from, to, filter])?,
-        };
+        let (a, b) = interior.unwrap_or_default();
+        let mut rows = stmt.query(params![from, to, filter, a, b, remote_id, account_id])?;
         while let Some(row) = rows.next()? {
             let part = read_metrics(row, 2)?;
             metrics = metrics
@@ -742,7 +897,7 @@ fn merged_exact(
         }
     }
     let partial = remote_id.is_none() && from < retained(db)?;
-    let coverage = exact_coverage(db, partial, p, scope)?;
+    let coverage = exact_coverage(db, partial, p, scope, account_id)?;
     Ok(ExactRange {
         aggregate: AggregateDto {
             from_ms: from,
@@ -759,11 +914,12 @@ fn merged_exact(
     })
 }
 
-fn exact_coverage(
+pub(crate) fn exact_coverage(
     db: &Connection,
     partial: bool,
     p: Option<ProviderId>,
     scope: &DeviceScope,
+    account_id: Option<&str>,
 ) -> Result<Coverage> {
     if let DeviceScope::Remote(id) = scope {
         let status: Option<String> =
@@ -779,8 +935,8 @@ fn exact_coverage(
         return Ok(Coverage::Partial);
     }
     let gaps: Option<bool> = db.query_row(
-        "SELECT max(scan_incomplete) FROM usage_source WHERE ?1 IS NULL OR provider=?1",
-        [p.map(provider)],
+        "SELECT max(scan_incomplete) FROM usage_source WHERE (?1 IS NULL OR provider=?1) AND (?2 IS NULL OR account_id=?2)",
+        params![p.map(provider), account_id],
         |row| row.get(0),
     )?;
     Ok(match gaps {
@@ -802,6 +958,46 @@ fn exact_coverage(
     })
 }
 
+fn normalized_plan(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn codex_plan_cutoff_ms(db: &Connection, cutoff: i64, scope: &DeviceScope, account: &str) -> Result<Option<i64>> {
+    const LOCAL: &str = "SELECT plan_type,effective_ms,ingested_at_ms,0 AS is_remote,scope_id \
+        FROM credit_observation WHERE ?3 IS NULL AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2) AND account_id=?4";
+    const REMOTE: &str = "SELECT plan_type,effective_ms,ingested_at_ms,1 AS is_remote,device_id \
+        FROM remote_credit_observation \
+        WHERE (?3 IS NULL OR device_id=?3) AND device_id IN (SELECT device_id FROM active_sync_peer) AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2) AND account_id=?4";
+    const ORDER: &str = "ORDER BY effective_ms DESC,ingested_at_ms DESC,is_remote,scope_id";
+    let sql = if *scope != DeviceScope::LocalOnly {
+        format!("{LOCAL} UNION ALL {REMOTE} {ORDER}")
+    } else {
+        format!("{LOCAL} {ORDER}")
+    };
+    let mut stmt = db.prepare_cached(&sql)?;
+    let remote_id = match scope {
+        DeviceScope::Remote(id) => Some(id.as_str()),
+        _ => None,
+    };
+    let mut rows = stmt.query(params![provider(ProviderId::Codex), cutoff, remote_id, account])?;
+    let mut current_plan: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let plan: Option<String> = row.get(0)?;
+        let Some(norm) = normalized_plan(plan.as_deref()) else {
+            continue;
+        };
+        let effective_ms: i64 = row.get(1)?;
+        match &current_plan {
+            None => current_plan = Some(norm),
+            Some(active) if active != &norm => return Ok(Some(effective_ms)),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 fn trusted_quota_time(q: &QuotaObservation) -> Option<i64> {
     q.event_time_ms.filter(|_| q.event_time_trusted)
 }
@@ -812,6 +1008,11 @@ fn quota_order(candidate: &QuotaObservation, current: &QuotaObservation) -> Orde
     let trust_order = candidate_time.is_some().cmp(&current_time.is_some());
     if trust_order != Ordering::Equal {
         return trust_order;
+    }
+    if let (Some(ct), Some(cur_t)) = (candidate_time, current_time) {
+        if ct.abs_diff(cur_t) > FUTURE_TOLERANCE_MS as u64 {
+            return ct.cmp(&cur_t);
+        }
     }
     if let (Some(a), Some(b)) = (candidate.resets_at_ms, current.resets_at_ms) {
         if a.abs_diff(b) > RESET_TOLERANCE_MS {
@@ -851,13 +1052,27 @@ fn resolve_quotas(
     local_device_name: Option<&str>,
     now_ms: i64,
     scope: &DeviceScope,
+    account: Option<&str>,
 ) -> Result<Vec<ResolvedQuota>> {
     let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
+    let codex_plan_cutoff = if p.is_none() || p == Some(ProviderId::Codex) {
+        codex_plan_cutoff_ms(db, cutoff, scope, account.unwrap_or(""))?
+    } else {
+        None
+    };
     let mut winners = BTreeMap::new();
-    let mut consider = |observation: QuotaObservation, source_device_name: Option<String>| {
+    let mut consider = |observation: QuotaObservation, source_device_name: Option<String>, account_id: Option<String>| {
+        if observation.provider == ProviderId::Codex {
+            let obs_ms = trusted_quota_time(&observation).unwrap_or(observation.ingested_at_ms);
+            if account_id.as_deref().unwrap_or("") == account.unwrap_or("")
+                && codex_plan_cutoff.is_some_and(|cut| obs_ms <= cut) {
+                return;
+            }
+        }
         let (period_rank, minutes) = period_key(observation.period_kind);
         let key = (
             provider(observation.provider),
+            account_id.clone(),
             period_rank,
             quota_slot_target_id(&observation),
             minutes,
@@ -865,6 +1080,7 @@ fn resolve_quotas(
         let candidate = ResolvedQuota {
             observation,
             source_device_name,
+            account_id,
         };
         match winners.entry(key) {
             Entry::Vacant(entry) => {
@@ -880,32 +1096,33 @@ fn resolve_quotas(
     // Reset tolerance is pairwise. Traverse records in a reproducible order.
     let remote_id = match scope { DeviceScope::Remote(id) => Some(id), _ => None };
     let mut local = db.prepare_cached(
-        "SELECT observation_json FROM quota_observation
+        "SELECT observation_json,account_id FROM quota_observation
          WHERE ?3 IS NULL AND scope_id != 'antigravity:desktop-usage'
            AND (?1 IS NULL OR provider=?1) AND (event_time_ms IS NULL OR event_time_ms<=?2)
+           AND (?4 IS NULL OR account_id=?4)
          ORDER BY provider,scope_id,target_id,period_kind,effective_ms",
     )?;
-    let mut rows = local.query(params![p.map(provider), cutoff, remote_id])?;
+    let mut rows = local.query(params![p.map(provider), cutoff, remote_id, account])?;
     while let Some(row) = rows.next()? {
         let observation = serde_json::from_str(&row.get::<_, String>(0)?).map_err(json_column)?;
-        consider(observation, local_device_name.map(str::to_owned));
+        consider(observation, local_device_name.map(str::to_owned), crate::writer::nonempty(row.get(1)?));
     }
     if *scope != DeviceScope::LocalOnly {
         let mut remote = db.prepare_cached(
             "SELECT q.observation_json,q.device_id,p.device_name FROM remote_quota_observation q
              JOIN active_sync_peer p ON p.device_id=q.device_id
              WHERE (?1 IS NULL OR q.provider=?1) AND (q.event_time_ms IS NULL OR q.event_time_ms<=?2)
-             AND (?3 IS NULL OR q.device_id=?3)
+             AND (?3 IS NULL OR q.device_id=?3) AND (?4 IS NULL OR q.account_id=?4)
              ORDER BY q.device_id,q.provider,q.target_id,q.period_kind",
         )?;
-        let mut rows = remote.query(params![p.map(provider), cutoff, remote_id])?;
+        let mut rows = remote.query(params![p.map(provider), cutoff, remote_id, account])?;
         while let Some(row) = rows.next()? {
             let q: SyncQuotaObservation =
                 serde_json::from_str(&row.get::<_, String>(0)?).map_err(json_column)?;
             consider(
                 QuotaObservation {
                     provider: q.provider,
-                    scope_id: row.get(1)?,
+                    scope_id: q.account_id.as_deref().and_then(account_scope).unwrap_or(row.get(1)?),
                     account_confirmed: q.account_confirmed,
                     target_id: q.target_id,
                     target_label: q.target_label,
@@ -917,10 +1134,24 @@ fn resolve_quotas(
                     ingested_at_ms: q.ingested_at_ms,
                     source_kind: q.source_kind,
                 },
-                Some(row.get(2)?),
+                Some(row.get(2)?), q.account_id,
             );
         }
     }
+    let mut latest_by_account = BTreeMap::new();
+    for quota in winners.values().filter(|rq| rq.observation.provider == ProviderId::Codex) {
+        if let Some(time) = trusted_quota_time(&quota.observation) {
+            let latest = latest_by_account.entry(quota.account_id.clone()).or_insert(time);
+            *latest = (*latest).max(time);
+        }
+    }
+    winners.retain(|_, rq| {
+        rq.observation.provider != ProviderId::Codex
+            || latest_by_account.get(&rq.account_id).is_none_or(|latest| {
+                trusted_quota_time(&rq.observation)
+                    .is_some_and(|t| latest.saturating_sub(t) <= FUTURE_TOLERANCE_MS)
+            })
+    });
     Ok(winners.into_values().collect())
 }
 
@@ -929,16 +1160,17 @@ fn resolve_credit(
     p: ProviderId,
     now_ms: i64,
     scope: &DeviceScope,
+    account: Option<&str>,
 ) -> Result<Option<CreditObservation>> {
     const LOCAL: &str =
         "SELECT scope_id,event_time_ms,ingested_at_ms,plan_type,service_tier,state_json,
-            account_confirmed,effective_ms,0 AS is_remote
-         FROM credit_observation WHERE ?3 IS NULL AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
+            account_confirmed,effective_ms,0 AS is_remote,account_id
+         FROM credit_observation WHERE ?3 IS NULL AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2) AND (?4 IS NULL OR account_id=?4)";
     const REMOTE: &str =
         "SELECT device_id,event_time_ms,ingested_at_ms,plan_type,service_tier,state_json,
-            account_confirmed,effective_ms,1 AS is_remote
+            account_confirmed,effective_ms,1 AS is_remote,account_id
          FROM remote_credit_observation
-         WHERE (?3 IS NULL OR device_id=?3) AND device_id IN (SELECT device_id FROM active_sync_peer) AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2)";
+         WHERE (?3 IS NULL OR device_id=?3) AND device_id IN (SELECT device_id FROM active_sync_peer) AND provider=?1 AND (event_time_ms IS NULL OR event_time_ms<=?2) AND (?4 IS NULL OR account_id=?4)";
     const ORDER: &str = "ORDER BY effective_ms DESC,ingested_at_ms DESC,is_remote,scope_id";
     let sql = if *scope != DeviceScope::LocalOnly {
         format!("{LOCAL} UNION ALL {REMOTE} {ORDER}")
@@ -948,14 +1180,28 @@ fn resolve_credit(
     let mut stmt = db.prepare_cached(&sql)?;
     let cutoff = now_ms.saturating_add(FUTURE_TOLERANCE_MS);
     let remote_id = match scope { DeviceScope::Remote(id) => Some(id), _ => None };
-    let mut rows = stmt.query(params![provider(p), cutoff, remote_id])?;
+    let mut rows = stmt.query(params![provider(p), cutoff, remote_id, account])?;
     let mut latest = None;
     let mut state = None;
     let mut plan = None;
+    let mut plan_norm: Option<String> = None;
     let mut tier = None;
+    let mut winner_account: Option<String> = None;
     while let Some(row) = rows.next()? {
+        let row_account: String = row.get(9)?;
+        if winner_account.get_or_insert_with(|| row_account.clone()) != &row_account {
+            continue;
+        }
+        let row_plan: Option<String> = row.get(3)?;
+        if let Some(norm) = normalized_plan(row_plan.as_deref()) {
+            match &plan_norm {
+                None => plan_norm = Some(norm),
+                Some(active) if active != &norm => break,
+                _ => {}
+            }
+        }
         if plan.is_none() {
-            plan = row.get(3)?;
+            plan = row_plan.filter(|s| !s.trim().is_empty());
         }
         if tier.is_none() {
             tier = row.get(4)?;
@@ -963,7 +1209,7 @@ fn resolve_credit(
         if state.is_none() {
             let observation = CreditObservation {
                 provider: p,
-                scope_id: row.get(0)?,
+                scope_id: account_scope(&row_account).unwrap_or(row.get(0)?),
                 event_time_ms: row.get(1)?,
                 ingested_at_ms: row.get(2)?,
                 plan_type: None,
@@ -991,6 +1237,7 @@ fn resolve_credit(
 
 fn read_cache_candidate(row: &Row<'_>) -> rusqlite::Result<SyncCacheCandidate> {
     Ok(SyncCacheCandidate {
+        account_id: crate::writer::nonempty(row.get(4)?),
         provider: parse_provider(&row.get::<_, String>(0)?)?,
         timestamp_ms: row.get(1)?,
         non_cached_input_tokens: row.get(2)?,
@@ -1002,15 +1249,16 @@ fn local_cache_candidate(
     db: &Connection,
     p: Option<ProviderId>,
     cutoff: i64,
+    account: Option<&str>,
 ) -> Result<Option<SyncCacheCandidate>> {
     let mut stmt = db.prepare_cached(
-        "SELECT provider,timestamp_ms,non_cached_input_tokens,cache_read_tokens FROM usage_entry
+        "SELECT provider,timestamp_ms,non_cached_input_tokens,cache_read_tokens,account_id FROM usage_entry
          WHERE (?1 IS NULL OR provider=?1) AND timestamp_ms<=?2
-         AND (non_cached_input_tokens+cache_read_tokens)>0
+         AND (?3 IS NULL OR account_id=?3) AND (non_cached_input_tokens+cache_read_tokens)>0
          ORDER BY timestamp_ms DESC,rowid DESC LIMIT 1",
     )?;
     Ok(stmt
-        .query_row(params![p.map(provider), cutoff], read_cache_candidate)
+        .query_row(params![p.map(provider), cutoff, account], read_cache_candidate)
         .optional()?)
 }
 
@@ -1019,15 +1267,16 @@ fn remote_cache_candidate(
     p: Option<ProviderId>,
     cutoff: i64,
     device_id: Option<&str>,
+    account: Option<&str>,
 ) -> Result<Option<SyncCacheCandidate>> {
     let mut stmt = db.prepare_cached(
-        "SELECT provider,timestamp_ms,non_cached_input_tokens,cache_read_tokens
+        "SELECT provider,timestamp_ms,non_cached_input_tokens,cache_read_tokens,account_id
          FROM remote_cache_candidate WHERE device_id IN (SELECT device_id FROM active_sync_peer) AND (?1 IS NULL OR provider=?1) AND timestamp_ms<=?2
-         AND (?3 IS NULL OR device_id=?3) AND (non_cached_input_tokens+cache_read_tokens)>0
+         AND (?3 IS NULL OR device_id=?3) AND (?4 IS NULL OR account_id=?4) AND (non_cached_input_tokens+cache_read_tokens)>0
          ORDER BY timestamp_ms DESC,device_id,provider LIMIT 1",
     )?;
     Ok(stmt
-        .query_row(params![p.map(provider), cutoff, device_id], read_cache_candidate)
+        .query_row(params![p.map(provider), cutoff, device_id, account], read_cache_candidate)
         .optional()?)
 }
 
@@ -1038,6 +1287,7 @@ pub(crate) fn daily_heatmap(
     tz: TimeZoneSpec,
     provider_filter: Option<ProviderId>,
     device_scope: &DeviceScope,
+    account_id: Option<&str>,
 ) -> Result<Vec<DailyHeatmapCellDto>> {
     let bounds = daily_bounds_utc(now_ms, days, tz)?;
     // Whole hours survive local detail compaction. For fractional-hour
@@ -1079,19 +1329,19 @@ pub(crate) fn daily_heatmap(
          ), parts AS (
             SELECT day,{columns} FROM days CROSS JOIN usage_bucket
               ON bucket_kind='hour' AND bucket_start_ms>=lo AND bucket_start_ms<hi
-              WHERE ?2 AND (?3 IS NULL OR provider=?3)
+              WHERE ?2 AND (?3 IS NULL OR provider=?3) AND (?6 IS NULL OR account_id=?6)
             UNION ALL
             SELECT day,{columns} FROM days CROSS JOIN remote_usage_bucket
               ON bucket_start_ms>=lo AND bucket_start_ms<hi
-              WHERE ?4 AND device_id IN (SELECT device_id FROM active_sync_peer) AND (?5 IS NULL OR device_id=?5) AND (?3 IS NULL OR provider=?3)
+              WHERE ?4 AND device_id IN (SELECT device_id FROM active_sync_peer) AND (?5 IS NULL OR device_id=?5) AND (?3 IS NULL OR provider=?3) AND (?6 IS NULL OR account_id=?6)
             UNION ALL
             SELECT day,{columns} FROM days CROSS JOIN entry_metrics
               ON timestamp_ms>=start AND timestamp_ms<lo
-              WHERE ?2 AND start<lo AND (?3 IS NULL OR provider=?3)
+              WHERE ?2 AND start<lo AND (?3 IS NULL OR provider=?3) AND (?6 IS NULL OR account_id=?6)
             UNION ALL
             SELECT day,{columns} FROM days CROSS JOIN entry_metrics
               ON timestamp_ms>=hi AND timestamp_ms<end
-              WHERE ?2 AND hi<end AND (?3 IS NULL OR provider=?3)
+              WHERE ?2 AND hi<end AND (?3 IS NULL OR provider=?3) AND (?6 IS NULL OR account_id=?6)
          ) SELECT day,provider,sum(cache_read_tokens),sum(non_cached_input_tokens),
                   sum(cache_creation_tokens),sum(output_tokens),sum(reasoning_output_tokens),
                   sum(total_tokens),sum(request_count) FROM parts GROUP BY day,provider"
@@ -1101,7 +1351,8 @@ pub(crate) fn daily_heatmap(
         include_local,
         provider_filter.map(provider),
         include_remote,
-        remote_id
+        remote_id,
+        account_id
     ])?;
     let mut max_tokens = 0;
     while let Some(row) = rows.next()? {
@@ -1175,6 +1426,7 @@ mod tests {
         let mut hourly_buckets = Vec::new();
         if token_count != 0 {
             hourly_buckets.push(SyncHourlyBucket {
+                account_id: None,
                 provider: CODEX,
                 display_model: "GPT".into(),
                 bucket_start_ms: HOUR_MS,
@@ -1192,6 +1444,7 @@ mod tests {
         }
         DeviceSyncSnapshot {
             payload: SyncSnapshotPayload {
+                accounts: Vec::new(),
                 schema_version: SYNC_SNAPSHOT_VERSION,
                 group_id: "group".into(),
                 device_id: id.into(),
@@ -1212,6 +1465,7 @@ mod tests {
 
     fn quota(period: QuotaPeriodKind, event: i64, reset: i64, used_pct: f64) -> SyncQuotaObservation {
         SyncQuotaObservation {
+            account_id: None,
             provider: CODEX,
             target_id: "main".into(),
             target_label: "Main".into(),
@@ -1277,6 +1531,8 @@ mod tests {
         let outcome = store.commit(CommitBatch {
             expected: Default::default(),
             source: SourceState {
+                account_id: None,
+                account_bound_from_ms: None,
                 source_id: source_id.into(),
                 provider: entries.first().map_or(CODEX, |e| e.provider),
                 current_path_hash: "hash".into(),
@@ -1315,6 +1571,71 @@ mod tests {
     }
 
     #[test]
+    fn version_two_preserves_same_device_accounts_and_merges_alias_edits() {
+        use tokenpulse_core_domain::accounts::AccountProfile;
+        let store = StoreHandle::open_in_memory().unwrap();
+        let receiver = StoreHandle::open_in_memory().unwrap();
+        let v1 = store.export_local_sync_payload(export_params(true)).unwrap();
+        let old_json = serde_json::to_string(&v1).unwrap();
+        assert_eq!(v1.schema_version, SYNC_SNAPSHOT_VERSION);
+        assert!(!old_json.contains("accounts"));
+        receiver.upsert_remote_sync_snapshot(DeviceSyncSnapshot {
+            payload: serde_json::from_str(&old_json).unwrap(), payload_sha256: "1".repeat(64),
+        }, NOW).unwrap();
+
+        let first = "codex:aaaaaaaaaaaaaaaa";
+        let second = "codex:bbbbbbbbbbbbbbbb";
+        for (idx, (id, used, balance)) in [(first, 25., "12"), (second, 75., "34")].into_iter().enumerate() {
+            let at = NOW - 100 + idx as i64;
+            let scope = account_scope(id).unwrap();
+            let plan = if idx == 0 { "plus" } else { "pro" };
+            let profile = AccountProfile::observed(id.into(), Some("a***@example.com".into()), Some(plan.into()), at).unwrap();
+            let mut c = credit(at, CreditState::Limited { balance_text: Some(balance.into()) }, Some(plan), None);
+            c.scope_id.clone_from(&scope);
+            let mut batch = crate::tests::batch(&store, &scope, vec![]);
+            batch.source.account_id = Some(id.into());
+            batch.mode = CommitMode::ReplaceQuotaSnapshot;
+            batch.quotas.push(local_quota(quota(QuotaPeriodKind::FiveHour, at, NOW + DAY_MS, used), &scope));
+            batch.credits.push(c);
+            assert!(matches!(store.commit_account_snapshot(batch, profile).unwrap(), CommitOutcome::Committed(_)));
+            let mut batch = crate::tests::batch(&store, &format!("usage-{idx}"), vec![turn(&format!("turn-{idx}"), NOW)]);
+            batch.source.account_id = Some(id.into());
+            store.commit(batch).unwrap();
+        }
+        store.set_account_alias(first.into(), Some("Main".into()), NOW).unwrap();
+        let mut params = export_params(true);
+        params.seq += 1;
+        let payload = store.export_local_sync_payload(params).unwrap();
+        assert_eq!(payload.schema_version, SYNC_SNAPSHOT_VERSION_V2);
+        assert_eq!((payload.accounts.len(), payload.hourly_buckets.len(), payload.quotas.len(), payload.credits.len()), (2, 2, 2, 2));
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(!json.contains("alice@example.com"));
+        let snapshot = DeviceSyncSnapshot {
+            payload: serde_json::from_str(&json).unwrap(), payload_sha256: "2".repeat(64),
+        };
+        assert_eq!(receiver.upsert_remote_sync_snapshot(snapshot, NOW).unwrap(), RemoteImportOutcome::Imported);
+        let compare = || receiver.query_merged_accounts(0, NOW + HOUR_MS, NOW, Some("Receiver"), DeviceScope::All).unwrap();
+        let accounts = compare();
+        for (id, used, balance) in [(first, 25., "12"), (second, 75., "34")] {
+            let a = accounts.iter().find(|a| a.account_id == id).unwrap();
+            assert_eq!(a.range_requests, 1);
+            assert!(matches!(a.quotas[0].state, tokenpulse_core_domain::quota::QuotaWindowState::Active { used_pct, .. } if used_pct == used));
+            assert_eq!(a.credits.as_ref().unwrap().state, CreditState::Limited { balance_text: Some(balance.into()) });
+        }
+        receiver.set_account_alias(first.into(), Some("Newer alias".into()), NOW + 1).unwrap();
+        let a = compare().into_iter().find(|a| a.account_id == first).unwrap();
+        assert_eq!(a.display_label, "Newer alias");
+        receiver.set_account_archived(first.into(), true, NOW + 2).unwrap();
+        assert!(compare().iter().find(|a| a.account_id == first).unwrap().archived);
+        receiver.set_account_archived(first.into(), false, NOW + 3).unwrap();
+        assert!(!compare().iter().find(|a| a.account_id == first).unwrap().archived);
+        receiver.delete_account(first.into(), NOW + 4).unwrap();
+        assert!(compare().iter().all(|a| a.account_id != first));
+        assert_eq!(receiver.query_merged_exact_range_for_account(0, NOW + HOUR_MS, None, DeviceScope::All, Some(first))
+            .unwrap().aggregate.metrics.request_count, 1);
+    }
+
+    #[test]
     fn antigravity_export_limits_preserve_usage_codex_and_known_windows() {
         use ProviderId::Antigravity;
         use QuotaPeriodKind::{FiveHour, Weekly, Unknown};
@@ -1333,7 +1654,7 @@ mod tests {
         let payload = store.export_local_sync_payload(export_params(false)).unwrap();
         assert!(payload.validate().is_ok());
         assert_eq!(payload.hourly_buckets[0].metrics.total_tokens, 8);
-        assert_eq!(payload.quotas.len(), MAX_SYNC_QUOTAS);
+        assert_eq!(payload.quotas.len(), 32);
         assert!(payload.quotas.contains(&codex));
         let known: Vec<_> = payload.quotas.iter()
             .filter(|q| q.provider == Antigravity && !matches!(q.period_kind, Unknown(_)))
@@ -1353,7 +1674,7 @@ mod tests {
         for (id, used) in [("one", 10.), ("two", 20.)] {
             let mut peer = remote(id, 0);
             peer.payload.quotas.push(SyncQuotaObservation { used_pct: Some(used), ..base.clone() });
-            peer.payload.credits.push(SyncCreditObservation { provider: ag, event_time_ms: Some(NOW),
+            peer.payload.credits.push(SyncCreditObservation { account_id: None, provider: ag, event_time_ms: Some(NOW),
                 ingested_at_ms: NOW, plan_type: Some(id.into()), service_tier: None,
                 state: CreditState::Unknown, account_confirmed: false });
             store.upsert_remote_sync_snapshot(peer, NOW).unwrap();
@@ -1392,6 +1713,7 @@ mod tests {
         let mut peer = remote("remote", 200);
         peer.payload.quotas.push(quota(QuotaPeriodKind::Weekly, NOW, NOW + 7 * DAY_MS, 40.0));
         peer.payload.credits.push(SyncCreditObservation {
+            account_id: None,
             provider: CODEX,
             event_time_ms: Some(NOW),
             ingested_at_ms: NOW,
@@ -1401,6 +1723,7 @@ mod tests {
             account_confirmed: false,
         });
         peer.payload.latest_cache_candidates.push(SyncCacheCandidate {
+            account_id: None,
             provider: CODEX,
             timestamp_ms: NOW + 2 * HOUR_MS,
             non_cached_input_tokens: 1,
@@ -1689,6 +2012,7 @@ mod tests {
         edge.bucket_start_ms = 0;
         one.payload.hourly_buckets.push(edge);
         one.payload.latest_cache_candidates.push(SyncCacheCandidate {
+            account_id: None,
             provider: CODEX,
             timestamp_ms: 3 * HOUR_MS,
             non_cached_input_tokens: 1,
@@ -1736,6 +2060,7 @@ mod tests {
             .quotas
             .push(quota(QuotaPeriodKind::Weekly, NOW, NOW + DAY_MS, 44.0));
         peer.payload.credits.push(SyncCreditObservation {
+            account_id: None,
             provider: CODEX,
             event_time_ms: Some(NOW),
             ingested_at_ms: NOW,
@@ -1747,6 +2072,7 @@ mod tests {
         peer.payload
             .latest_cache_candidates
             .push(SyncCacheCandidate {
+                account_id: None,
                 provider: CODEX,
                 timestamp_ms: NOW,
                 non_cached_input_tokens: 1,
@@ -1888,6 +2214,147 @@ mod tests {
         assert_eq!(store.clear_remote_peers().unwrap(), 0);
         assert_eq!(summaries().len(), 1);
         assert!(store.query_merged_exact_range(0, DAY_MS, None, DeviceScope::All).unwrap().models.is_empty());
+    }
+
+    #[test]
+    fn codex_plan_downgrade_drops_old_local_and_remote_windows() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        let monthly = QuotaPeriodKind::Unknown(Some(43_200));
+        commit_local(
+            &store,
+            "old-plus",
+            Vec::new(),
+            vec![local_quota(
+                quota(QuotaPeriodKind::FiveHour, NOW - 20 * DAY_MS, NOW - 19 * DAY_MS, 10.0),
+                "s-plus",
+            )],
+            vec![credit(NOW - 20 * DAY_MS, CreditState::Limited { balance_text: Some("5".into()) }, Some("plus"), Some("old-tier"))],
+        );
+        commit_local(
+            &store,
+            "old-prolite",
+            Vec::new(),
+            vec![local_quota(
+                quota(QuotaPeriodKind::Weekly, NOW - 2 * HOUR_MS, NOW + 3 * DAY_MS, 89.0),
+                "s-prolite",
+            )],
+            vec![credit(NOW - 2 * HOUR_MS, CreditState::None, Some("prolite"), Some("fast"))],
+        );
+        let mut peer = remote("peer", 0);
+        peer.payload.quotas = vec![quota(QuotaPeriodKind::Weekly, NOW - HOUR_MS, NOW + 3 * DAY_MS, 87.0)];
+        peer.payload.credits = vec![SyncCreditObservation {
+            account_id: None,
+            provider: CODEX,
+            event_time_ms: Some(NOW - HOUR_MS),
+            ingested_at_ms: NOW,
+            plan_type: Some("prolite".into()),
+            service_tier: Some("fast".into()),
+            state: CreditState::None,
+            account_confirmed: true,
+        }];
+        store.upsert_remote_sync_snapshot(peer, NOW).unwrap();
+
+        commit_local(
+            &store,
+            "new-free",
+            Vec::new(),
+            vec![local_quota(
+                quota(monthly, NOW - 1_000, NOW + 30 * DAY_MS, 0.0),
+                "s-free",
+            )],
+            vec![credit(NOW - 1_000, CreditState::None, Some("free"), None)],
+        );
+
+        let quotas = store.query_merged_quotas(Some(CODEX), "This PC", NOW).unwrap();
+        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas[0].observation.period_kind, monthly);
+        assert_eq!(quotas[0].observation.used_pct, Some(0.0));
+
+        let merged_credit = store.query_merged_credit(CODEX, NOW).unwrap().unwrap();
+        assert_eq!(merged_credit.plan_type.as_deref(), Some("free"));
+        assert_eq!(merged_credit.service_tier, None);
+    }
+
+    #[test]
+    fn codex_plan_upgrade_drops_longer_reset_free_window() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        let monthly = QuotaPeriodKind::Unknown(Some(43_200));
+        commit_local(
+            &store,
+            "old-free",
+            Vec::new(),
+            vec![local_quota(
+                quota(monthly, NOW - 2 * HOUR_MS, NOW + 30 * DAY_MS, 50.0),
+                "s-free",
+            )],
+            vec![credit(NOW - 2 * HOUR_MS, CreditState::None, Some("free"), None)],
+        );
+        commit_local(
+            &store,
+            "new-prolite",
+            Vec::new(),
+            vec![local_quota(
+                quota(QuotaPeriodKind::Weekly, NOW - 1_000, NOW + 7 * DAY_MS, 5.0),
+                "s-prolite",
+            )],
+            vec![credit(NOW - 1_000, CreditState::None, Some("prolite"), None)],
+        );
+        let quotas = store.query_merged_quotas(Some(CODEX), "This PC", NOW).unwrap();
+        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas[0].observation.period_kind, QuotaPeriodKind::Weekly);
+        assert_eq!(quotas[0].observation.used_pct, Some(5.0));
+    }
+
+    #[test]
+    fn codex_newer_observation_beyond_skew_beats_later_reset() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        commit_local(
+            &store,
+            "older-later-reset",
+            Vec::new(),
+            vec![local_quota(
+                quota(QuotaPeriodKind::Weekly, NOW - 2 * HOUR_MS, NOW + 6 * DAY_MS, 80.0),
+                "s-1",
+            )],
+            Vec::new(),
+        );
+        commit_local(
+            &store,
+            "newer-earlier-reset",
+            Vec::new(),
+            vec![local_quota(
+                quota(QuotaPeriodKind::Weekly, NOW - 1_000, NOW + 2 * DAY_MS, 15.0),
+                "s-2",
+            )],
+            Vec::new(),
+        );
+        let quotas = store.query_merged_quotas(Some(CODEX), "This PC", NOW).unwrap();
+        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas[0].observation.used_pct, Some(15.0));
+    }
+
+    #[test]
+    fn codex_plan_change_with_no_windows_clears_previous_quotas() {
+        let store = StoreHandle::open_in_memory().unwrap();
+        commit_local(
+            &store,
+            "old-prolite",
+            Vec::new(),
+            vec![local_quota(
+                quota(QuotaPeriodKind::Weekly, NOW - 2 * HOUR_MS, NOW + 3 * DAY_MS, 89.0),
+                "s-prolite",
+            )],
+            vec![credit(NOW - 2 * HOUR_MS, CreditState::None, Some("prolite"), None)],
+        );
+        commit_local(
+            &store,
+            "new-free-empty",
+            Vec::new(),
+            Vec::new(),
+            vec![credit(NOW - 1_000, CreditState::None, Some("free"), None)],
+        );
+        let quotas = store.query_merged_quotas(Some(CODEX), "This PC", NOW).unwrap();
+        assert!(quotas.is_empty());
     }
 }
 

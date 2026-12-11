@@ -446,23 +446,33 @@ impl Model {
                         )
                 })
             });
-            let gpt_7d_bar = snapshot.and_then(|dto| {
-                dto.codex.iter().find(|bar| {
-                    bar.period_kind == QuotaPeriodKind::Weekly
-                        && !matches!(
-                            bar.state,
-                            QuotaWindowState::NoData | QuotaWindowState::PlanRestricted { .. }
-                        )
-                })
+            let gpt_long_bar = snapshot.and_then(|dto| {
+                let valid = |bar: &&tokenpulse_core_domain::dto::QuotaBarDto| {
+                    !matches!(
+                        bar.state,
+                        QuotaWindowState::NoData | QuotaWindowState::PlanRestricted { .. }
+                    )
+                };
+                dto.codex
+                    .iter()
+                    .find(|bar| bar.period_kind == QuotaPeriodKind::Weekly && valid(bar))
+                    .or_else(|| {
+                        dto.codex
+                            .iter()
+                            .filter(|bar| {
+                                matches!(bar.period_kind, QuotaPeriodKind::Unknown(_)) && valid(bar)
+                            })
+                            .max_by_key(|bar| bar.period_kind.duration_minutes().unwrap_or(0))
+                    })
             });
             let gpt_hide_5h = is_pro_plan(snapshot.and_then(|dto| dto.codex_plan_type.as_deref()))
-                || (gpt_5h_bar.is_none() && gpt_7d_bar.is_some());
+                || (gpt_5h_bar.is_none() && gpt_long_bar.is_some());
             let five_hour = if gpt_hide_5h {
                 Quota::Missing
             } else {
                 gpt_5h_bar.map_or(Quota::Missing, |bar| eval_quota(bar, updated, now, &mut wake, false))
             };
-            let weekly = gpt_7d_bar.map_or(Quota::Missing, |bar| eval_quota(bar, updated, now, &mut wake, false));
+            let weekly = gpt_long_bar.map_or(Quota::Missing, |bar| eval_quota(bar, updated, now, &mut wake, false));
             let gpt_today = snapshot.map_or_else(
                 || "—".into(),
                 |dto| format_today(dto.codex_today_tokens, dto.codex_today_coverage),
@@ -1838,6 +1848,8 @@ mod tests {
     fn model() -> Model {
         Model {
             snapshot: Some(OverlaySnapshotDto {
+                codex_account_label: None,
+                antigravity_account_label: None,
                 protocol_version: 1,
                 codex_enabled: true,
                 antigravity_enabled: true,
@@ -1926,6 +1938,31 @@ mod tests {
         assert!(is_pro_plan(Some("pro")));
         assert!(is_pro_plan(Some("prolite")));
         assert!(!is_pro_plan(Some("plus")));
+    }
+
+    #[test]
+    fn free_plan_monthly_window_renders_single_ring() {
+        let mut model = model();
+        let snap = model.snapshot.as_mut().unwrap();
+        snap.codex_plan_type = Some("free".into());
+        snap.codex = vec![QuotaBarDto {
+            target_label: "Primary".into(),
+            period_kind: QuotaPeriodKind::Unknown(Some(43_200)),
+            state: QuotaWindowState::Active {
+                used_pct: 0.,
+                remaining_pct: 100.,
+                resets_in_ms: Some(30 * DAY_MS),
+            },
+            observed_at_ms: Some(100),
+            account_confirmed: true,
+            source_device_name: None,
+        }];
+        let (frame, _) = model.frame(100);
+        let gpt = &frame.taskbar_slots[1];
+        assert!(gpt.hide_five_hour);
+        assert_eq!(gpt.five_hour, Quota::Missing);
+        assert_eq!(gpt.headline(Language::ZhCn), "100% · 30天");
+        assert_eq!(gpt.headline(Language::EnUs), "100% · 30d");
     }
 
     #[test]

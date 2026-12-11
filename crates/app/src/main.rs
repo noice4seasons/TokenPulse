@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use tokenpulse::{config_store, folder_sync};
+mod codex_quota;
 mod desktop;
 mod desktop_quota;
 mod local_quota;

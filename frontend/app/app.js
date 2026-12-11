@@ -52,6 +52,8 @@
       creditsLabel: 'Credits / 套餐',
       quota5h: '5 小时额度',
       quota7d: '每周额度',
+      quota30d: '每月额度',
+      quota1d: '每日额度',
       tableTitle: '模型使用分布',
       colModel: '模型',
       colProvider: '平台',
@@ -84,6 +86,21 @@
       resetsIn: '重置倒计时',
       observedAt: '观测于',
       updatedPrefix: '更新于 ',
+      accountsTitle: '多账号管理与额度对比',
+      allAccounts: '全部账号',
+      accountFilter: name => '仅看账号：' + name,
+      accountEmpty: '尚未从本机或同步设备识别到账号。',
+      accountActive: '当前登录',
+      accountSeen: relative => '上次观测于 ' + relative,
+      archivedAccounts: n => '已归档账号（' + n + '）',
+      renameAccount: '编辑备注',
+      accountAlias: '备注名（留空可清除）',
+      accountAliasError: '请输入不超过 48 字的备注名，可使用字母、数字、空格及常见连接符。请勿填写邮箱或客户端账号 ID。',
+      saveAccount: '保存',
+      archiveAccount: '归档',
+      restoreAccount: '恢复',
+      deleteAccount: '删除',
+      switchBeforeDelete: '切换到其他账号后再删除。',
       devicesTitle: '设备列表与同步状态',
       allDevices: '全部设备',
       recoveryTitle: '配置恢复与设备身份保护',
@@ -212,6 +229,8 @@
       creditsLabel: 'Credits / Plan',
       quota5h: '5h limit',
       quota7d: 'Weekly limit',
+      quota30d: 'Monthly limit',
+      quota1d: 'Daily limit',
       tableTitle: 'Model Distribution',
       colModel: 'Model',
       colProvider: 'Provider',
@@ -244,6 +263,21 @@
       resetsIn: 'Resets in',
       observedAt: 'Observed',
       updatedPrefix: 'Updated ',
+      accountsTitle: 'Accounts & Quota Comparison',
+      allAccounts: 'All Accounts',
+      accountFilter: name => 'Account: ' + name,
+      accountEmpty: 'No accounts detected locally or on synced devices.',
+      accountActive: 'Signed in',
+      accountSeen: relative => 'Last seen ' + relative,
+      archivedAccounts: n => 'Archived accounts (' + n + ')',
+      renameAccount: 'Edit alias',
+      accountAlias: 'Alias (leave blank to clear)',
+      accountAliasError: 'Use up to 48 letters, numbers, spaces or common separators. Keep emails and client account IDs out of aliases.',
+      saveAccount: 'Save',
+      archiveAccount: 'Archive',
+      restoreAccount: 'Restore',
+      deleteAccount: 'Delete',
+      switchBeforeDelete: 'Switch accounts before deleting this profile.',
       devicesTitle: 'Devices & Sync Status',
       allDevices: 'All Devices',
       recoveryTitle: 'Configuration recovery and device identity protection',
@@ -345,6 +379,7 @@
     calMonth: null,
     calSelectedDate: null,
     deviceId: null,
+    accountId: null,
     config: {
       theme: 'Light',
       language: 'ZhCn',
@@ -367,7 +402,7 @@
     },
     updateStatus: {
       state: 'idle',
-      current_version: '1.6.0',
+      current_version: '1.7.0',
       latest_tag: null,
       error: null,
     },
@@ -460,9 +495,25 @@
     return planType.trim().toLowerCase().startsWith('pro');
   }
 
+  function periodMinutes(kind) {
+    if (kind === 'FiveHour') return 300;
+    if (kind === 'Weekly') return 10080;
+    const m = kind && typeof kind === 'object' ? kind.Unknown : null;
+    return Number.isFinite(m) && m > 0 ? m : 0;
+  }
+
   function periodLabel(q) {
     if (q.period_kind === 'FiveHour') return t('quota5h');
     if (q.period_kind === 'Weekly') return t('quota7d');
+    const mins = q.period_kind && typeof q.period_kind === 'object' ? q.period_kind.Unknown : null;
+    if (Number.isFinite(mins) && mins > 0) {
+      const zh = uiState.config.language !== 'EnUs';
+      if (mins >= 40320 && mins <= 44640) return t('quota30d');
+      if (mins === 1440) return t('quota1d');
+      if (mins % 1440 === 0) return zh ? `${mins / 1440} 天额度` : `${mins / 1440}d limit`;
+      if (mins % 60 === 0) return zh ? `${mins / 60} 小时额度` : `${mins / 60}h limit`;
+      return zh ? `${mins} 分钟额度` : `${mins}m limit`;
+    }
     return String(q.target_label || '');
   }
 
@@ -1040,7 +1091,7 @@
       for (const [group, rawRows] of entries) {
         if (group) section.append(el('h4', '', group));
         const rows = codex
-          ? rawRows.slice().sort((a, b) => (a.period_kind === 'Weekly' ? 0 : 1) - (b.period_kind === 'Weekly' ? 0 : 1))
+          ? rawRows.slice().sort((a, b) => periodMinutes(b.period_kind) - periodMinutes(a.period_kind))
           : rawRows;
         const latestReading = rows.reduce((at, q) => Math.max(at, q.observed_at_ms ?? 0), 0);
         for (const q of rows) {
@@ -1108,7 +1159,151 @@
       provider: uiState.provider,
       range: uiState.range,
       device_id: uiState.deviceId,
+      account_id: uiState.accountId,
     });
+  }
+
+  let editingAccount = null;
+
+  function accountButton(label, action) {
+    const button = el('button', 'action-btn action-btn-sm', t(label));
+    button.type = 'button';
+    button.addEventListener('click', action);
+    return button;
+  }
+
+  function accountQuota(q, provider, updatedAt) {
+    const active = q.state?.Active;
+    const group = el('div', 'account-quota');
+    const title = [periodLabel(q), provider === 'antigravity' ? q.target_label : '']
+      .filter((part, index, all) => part && all.indexOf(part) === index).join(' · ');
+    const header = el('div', 'account-quota-head');
+    const value = el('span', 'tnum', active
+      ? t('remaining') + ' ' + fmtPct(active.remaining_pct / 100)
+      : t(q.state?.AwaitingNewActivity ? 'awaitingReset' : 'noData'));
+    header.append(el('span', '', title), value);
+    group.append(header);
+    if (active) {
+      const progress = el('progress', 'account-quota-meter');
+      progress.max = 100;
+      progress.value = Math.min(100, Math.max(0, active.remaining_pct));
+      progress.setAttribute('aria-label', title);
+      progress.style.accentColor = quotaColor(100 - progress.value, provider);
+      group.append(progress);
+      if (active.resets_in_ms != null) {
+        group.dataset.accountResets = String(updatedAt + active.resets_in_ms);
+        group.append(el('small', 'account-reset'));
+      }
+    }
+    return group;
+  }
+
+  function updateAccountTimes() {
+    const now = Date.now();
+    document.querySelectorAll('[data-account-last-seen]').forEach(node => {
+      node.textContent = t('accountSeen')(fmtRelativeTime(Number(node.dataset.accountLastSeen), now));
+    });
+    document.querySelectorAll('[data-account-resets]').forEach(group => {
+      const remaining = Number(group.dataset.accountResets) - now;
+      group.querySelector('.account-reset').textContent = remaining > 0 ? fmtResetTarget(remaining, now) : '';
+      if (remaining <= 0) {
+        group.querySelector('progress').hidden = true;
+        group.querySelector('.tnum').textContent = t('awaitingReset');
+      }
+    });
+  }
+
+  function accountCard(account, updatedAt) {
+    const selected = uiState.accountId === account.account_id;
+    const card = el('article', 'account-card');
+    card.classList.toggle('account-selected', selected);
+    const select = el('button', 'account-select');
+    select.type = 'button';
+    select.setAttribute('aria-pressed', String(selected));
+    const provider = account.provider === 'codex' ? 'Codex' : 'Antigravity';
+    const title = el('span', 'account-label');
+    const dot = el('i', 'provider-dot ' + (account.provider === 'codex' ? 'dot-codex' : 'dot-ag'));
+    dot.setAttribute('aria-hidden', 'true');
+    title.append(dot, el('strong', '', account.display_label));
+    const plan = account.plan_type || account.credits?.plan_type;
+    if (plan) title.append(el('span', 'badge badge-neutral', plan));
+    const identity = [provider, account.masked_identity, account.short_id].filter(Boolean).join(' · ');
+    const status = el('small', account.is_active ? 'account-active' : '',
+      account.is_active ? t('accountActive') : '');
+    if (!account.is_active) status.dataset.accountLastSeen = String(account.last_seen_ms);
+    select.append(title, el('small', '', identity), status);
+    if (account.source_device_name) select.append(el('small', '', account.source_device_name));
+    const chooseAccount = () => {
+      uiState.accountId = selected ? null : account.account_id;
+      if (!selected && uiState.provider !== 'all' && uiState.provider !== account.provider) {
+        uiState.provider = 'all';
+      }
+      postFilter();
+      render();
+    };
+    select.addEventListener('click', chooseAccount);
+    card.addEventListener('click', event => {
+      if (!event.target.closest('button')) chooseAccount();
+    });
+    card.append(select);
+
+    const bars = el('div', 'account-quota-grid');
+    for (const q of account.quotas || []) bars.append(accountQuota(q, account.provider, updatedAt));
+    if (!bars.children.length) bars.append(el('small', '', t('noData')));
+    card.append(bars);
+    if (account.credits) {
+      card.append(el('small', 'account-credits', [t('creditsLabel'),
+        formatCreditState(account.credits.state)].filter(Boolean).join(' · ')));
+    }
+    const count = Number(account.range_requests || 0).toLocaleString();
+    const usage = fmtTokens(account.range_tokens) + ' Token · ' + count + ' ' + t('requests');
+    card.append(el('div', 'account-usage tnum', usage));
+
+    const actions = el('div', 'device-actions');
+    actions.append(accountButton('renameAccount', () => {
+      const dialog = document.getElementById('account-alias-dialog');
+      const input = document.getElementById('account-alias-input');
+      editingAccount = account.account_id;
+      document.getElementById('account-alias-target').textContent = identity;
+      document.getElementById('account-alias-error').classList.add('hidden');
+      input.setAttribute('aria-invalid', 'false');
+      input.value = account.alias || '';
+      dialog.showModal();
+      input.select();
+    }));
+    actions.append(accountButton(account.archived ? 'restoreAccount' : 'archiveAccount', () => {
+      postToHost(account.archived ? 'restore_account' : 'archive_account', { account_id: account.account_id });
+    }));
+    const remove = accountButton('deleteAccount', () => {
+      postToHost('delete_account', { account_id: account.account_id });
+    });
+    remove.disabled = account.is_active;
+    if (remove.disabled) remove.title = t('switchBeforeDelete');
+    actions.append(remove);
+    card.append(actions);
+    return card;
+  }
+
+  function renderAccounts(snap) {
+    const accounts = snap.accounts || [];
+    const selected = accounts.find(a => a.account_id === uiState.accountId);
+    const filter = document.getElementById('account-filter');
+    filter.classList.toggle('hidden', !uiState.accountId);
+    document.getElementById('account-filter-chip').textContent = uiState.accountId
+      ? t('accountFilter')(selected?.display_label || '#' + uiState.accountId.split(':').pop().slice(0, 8))
+      : '';
+    const list = document.getElementById('account-list');
+    const archive = document.getElementById('archived-account-list');
+    list.replaceChildren();
+    archive.replaceChildren();
+    for (const account of accounts) {
+      const target = account.archived ? archive : list;
+      target.append(accountCard(account, snap.updated_at_ms));
+    }
+    if (!accounts.length) list.append(el('div', 'empty-state', t('accountEmpty')));
+    document.getElementById('archived-accounts').classList.toggle('hidden', !archive.children.length);
+    document.getElementById('archived-accounts-label').textContent = t('archivedAccounts')(archive.children.length);
+    updateAccountTimes();
   }
 
   let dismissedNotice = null;
@@ -1295,6 +1490,7 @@
       if (isSelected) tr.classList.add('device-row-active');
 
       tr.addEventListener('click', () => {
+        uiState.accountId = null;
         if (isSelected) {
           uiState.deviceId = null;
         } else {
@@ -1509,13 +1705,14 @@
     if (uiState.page === 'overview') renderTrend(snap.daily_heatmap);
     else renderCalendar(snap.daily_heatmap);
     renderQuotas(snap.providers, snap);
+    renderAccounts(snap);
     renderDevices(snap);
     renderModels(snap.model_distribution);
   }
 
   function renderUpdateStatus() {
     const st = uiState.updateStatus || {};
-    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.6.0';
+    const curVer = st.current_version ? `v${String(st.current_version).replace(/^v/i, '')}` : 'v1.7.0';
     const verNode = document.getElementById('app-version-label');
     if (verNode) verNode.textContent = `TokenPulse ${curVer}`;
 
@@ -1617,6 +1814,32 @@
       dismissedNotice = uiState.snapshot?.config_recovery_notice;
       renderRecovery(dismissedNotice);
     });
+    const accountDialog = document.getElementById('account-alias-dialog');
+    accountDialog.addEventListener('close', () => { editingAccount = null; });
+    document.getElementById('cancel-account-alias').addEventListener('click', () => accountDialog.close());
+    document.getElementById('account-alias-form').addEventListener('submit', event => {
+      event.preventDefault();
+      if (!editingAccount) return;
+      const input = document.getElementById('account-alias-input');
+      const alias = input.value.trim();
+      const valid = Array.from(alias).length <= 48 && !alias.includes('..')
+        && /^[\p{L}\p{N} _().·（）-]*$/u.test(alias)
+        && !/(?:acct|account|user)[_-]/i.test(alias);
+      input.setAttribute('aria-invalid', String(!valid));
+      document.getElementById('account-alias-error').classList.toggle('hidden', valid);
+      if (!valid) {
+        input.focus();
+        return;
+      }
+      postToHost('rename_account', { account_id: editingAccount, alias });
+      accountDialog.close();
+    });
+    document.getElementById('btn-account-all').addEventListener('click', () => {
+      uiState.accountId = null;
+      postFilter();
+      render();
+    });
+    window.setInterval(updateAccountTimes, 15_000);
     const dialog = document.getElementById('device-dialog');
     document.getElementById('cancel-device').addEventListener('click', () => dialog.close());
     dialog.addEventListener('close', () => { confirmation = null; });
@@ -1642,6 +1865,8 @@
     document.querySelectorAll('[data-filter]').forEach(btn => {
       btn.addEventListener('click', () => {
         uiState.provider = btn.getAttribute('data-filter');
+        const account = uiState.snapshot?.accounts?.find(a => a.account_id === uiState.accountId);
+        if (uiState.provider !== 'all' && account?.provider !== uiState.provider) uiState.accountId = null;
         postFilter();
         render();
       });
@@ -1775,7 +2000,8 @@
         if (msg.type === 'command_busy') {
           let rejected;
           try { rejected = JSON.parse(msg.request); } catch { return; }
-          if (rejected?.command === 'refresh' || rejected?.command === 'sync_now') {
+          if (['refresh', 'sync_now', 'rename_account', 'archive_account', 'restore_account', 'delete_account']
+              .includes(rejected?.command)) {
             showToast(t('hostBusy'));
             return;
           }
@@ -1787,6 +2013,7 @@
           if (pendingDevice?.finished) pendingDevice = null;
           uiState.snapshot = msg.snapshot;
           uiState.deviceId = msg.snapshot.selected_device_id ?? null;
+          uiState.accountId = msg.snapshot.selected_account_id ?? null;
           if (msg.config) {
             uiState.config = {
               ...uiState.config,
@@ -1822,7 +2049,7 @@
   }
 
   if (typeof module === 'object' && module.exports) {
-    module.exports = { quotaGroups, antigravityQuota };
+    module.exports = { quotaGroups, antigravityQuota, periodLabel };
     return;
   }
   bindUi();

@@ -1,4 +1,4 @@
-use crate::{provider, schema, timezone::*, Result, StoreError, StoreHandle};
+use crate::{provider, schema, sync_store::merged_exact, timezone::*, DeviceScope, Result, StoreError, StoreHandle};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::sync::{
@@ -57,7 +57,12 @@ impl StoreHandle {
         to_ms: i64,
         provider_filter: Option<ProviderId>,
     ) -> Result<ExactRange> {
-        self.snapshot(move |db| exact(db, from_ms, to_ms, provider_filter))
+        self.query_exact_range_for_account(from_ms, to_ms, provider_filter, None)
+    }
+    pub fn query_exact_range_for_account(
+        &self, from_ms: i64, to_ms: i64, provider_filter: Option<ProviderId>, account_id: Option<&str>,
+    ) -> Result<ExactRange> {
+        self.query_merged_exact_range_for_account(from_ms, to_ms, provider_filter, DeviceScope::LocalOnly, account_id)
     }
     pub fn model_distribution(
         &self,
@@ -65,9 +70,18 @@ impl StoreHandle {
         to: i64,
         p: Option<ProviderId>,
     ) -> Result<ExactRange> {
-        self.query_exact_range(from, to, p)
+        self.model_distribution_for_account(from, to, p, None)
+    }
+    pub fn model_distribution_for_account(
+        &self, from: i64, to: i64, p: Option<ProviderId>, account_id: Option<&str>,
+    ) -> Result<ExactRange> {
+        self.query_exact_range_for_account(from, to, p, account_id)
     }
     pub fn query_series(&self, request: UsageQueryRequest) -> Result<UsageQueryResponse> {
+        self.query_series_for_account(request, None)
+    }
+    pub fn query_series_for_account(&self, request: UsageQueryRequest, account_id: Option<&str>) -> Result<UsageQueryResponse> {
+        let account_id = account_id.map(str::to_owned);
         request
             .validate()
             .map_err(|_| StoreError::Invalid("invalid series request"))?;
@@ -107,7 +121,7 @@ impl StoreHandle {
             let mut rows = Vec::new();
             for bounds in page {
                 let (a, b) = bounds?;
-                rows.push(exact(db, a, b, None)?.aggregate);
+                rows.push(merged_exact(db, a, b, None, &DeviceScope::LocalOnly, account_id.as_deref())?.aggregate);
             }
             let end = request.offset + rows.len() as u32;
             Ok(UsageQueryResponse {
@@ -116,7 +130,7 @@ impl StoreHandle {
                 request,
                 rows,
                 available_granularity: g,
-                coverage: coverage(db, partial, None)?,
+                coverage: crate::sync_store::exact_coverage(db, partial, None, &DeviceScope::LocalOnly, account_id.as_deref())?,
             })
         })
     }
@@ -137,19 +151,23 @@ impl StoreHandle {
     /// Read one complete local snapshot. A different bridge path (or an old
     /// pre-snapshot cache) cannot supply rows for the currently selected source.
     pub fn local_quota_snapshot(
-        &self, p: ProviderId, scope: &'static str, path_hash: String,
+        &self, p: ProviderId, scope: &str, path_hash: String,
     ) -> Result<(Vec<QuotaObservation>, Option<CreditObservation>)> {
+        let scope = scope.to_owned();
         self.snapshot(move |db| {
             let current: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM usage_source WHERE source_id=? AND provider=? AND current_path_hash=?)",
                 params![scope, provider(p), path_hash], |row| row.get(0),
             )?;
             if !current { return Ok((vec![], None)); }
-            Ok((quotas(db, Some(p), Some(scope))?, credits(db, Some(p), Some(scope))?.pop()))
+            Ok((quotas(db, Some(p), Some(&scope))?, credits(db, Some(p), Some(&scope))?.pop()))
         })
     }
     pub fn latest_turn_cache_hit_ratio(&self, p: Option<ProviderId>) -> Result<Option<f64>> {
-        self.snapshot(move |db| latest_turn_cache_ratio(db, p))
+        self.latest_turn_cache_hit_ratio_for_account(p, None)
+    }
+    pub fn latest_turn_cache_hit_ratio_for_account(&self, p: Option<ProviderId>, account_id: Option<&str>) -> Result<Option<f64>> {
+        self.query_merged_latest_turn_cache_ratio_for_account(p, DeviceScope::LocalOnly, i64::MAX, account_id)
     }
     pub fn query_daily_heatmap(
         &self,
@@ -158,7 +176,12 @@ impl StoreHandle {
         tz: TimeZoneSpec,
         p: Option<ProviderId>,
     ) -> Result<Vec<DailyHeatmapCellDto>> {
-        self.snapshot(move |db| daily_heatmap(db, now_ms, days, tz, p))
+        self.query_daily_heatmap_for_account(now_ms, days, tz, p, None)
+    }
+    pub fn query_daily_heatmap_for_account(
+        &self, now_ms: i64, days: u32, tz: TimeZoneSpec, p: Option<ProviderId>, account_id: Option<&str>,
+    ) -> Result<Vec<DailyHeatmapCellDto>> {
+        self.query_merged_daily_heatmap_for_account(now_ms, days, tz, p, DeviceScope::LocalOnly, account_id)
     }
     /// Scope selects one adapter instance/session. Without a selected scope,
     /// provider cards contain no account data.
@@ -171,7 +194,7 @@ impl StoreHandle {
         self.snapshot(move |db| {
             let range = |days| -> Result<ExactRange> {
                 let (a, b) = last_n_days_bounds_utc(now, days, tz)?;
-                exact(db, a, b, None)
+                merged_exact(db, a, b, None, &DeviceScope::LocalOnly, None)
             };
             let today = range(1)?;
             let mut providers = vec![];
@@ -213,8 +236,10 @@ impl StoreHandle {
                 });
             }
             let latest_turn_cache_hit_ratio = latest_turn_cache_ratio(db, None)?;
-            let daily_heatmap = daily_heatmap(db, now, 30, tz, None)?;
+            let daily_heatmap = crate::sync_store::daily_heatmap(db, now, 30, tz, None, &DeviceScope::LocalOnly, None)?;
             Ok(DashboardSnapshotDto {
+                accounts: Vec::new(),
+                selected_account_id: None,
                 protocol_version: PROTOCOL_VERSION,
                 priced_token_coverage_ratio: today.aggregate.metrics.priced_token_coverage_ratio(),
                 latest_turn_cache_hit_ratio,
@@ -235,100 +260,6 @@ impl StoreHandle {
             })
         })
     }
-}
-fn coverage(
-    db: &Connection,
-    partial: bool,
-    provider_filter: Option<ProviderId>,
-) -> Result<Coverage> {
-    if partial {
-        return Ok(Coverage::Partial);
-    }
-    let gaps: Option<bool> = db.query_row(
-        "SELECT max(scan_incomplete) FROM usage_source WHERE ?1 IS NULL OR provider=?1",
-        [provider_filter.map(provider)],
-        |row| row.get(0),
-    )?;
-    Ok(match gaps {
-        None => Coverage::Unknown,
-        Some(true) => Coverage::Partial,
-        Some(false) => Coverage::Complete,
-    })
-}
-const COLUMNS:&str="request_count,input_tokens,non_cached_input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,reasoning_output_tokens,total_tokens,priced_request_count,unpriced_request_count,priced_tokens,cost_micro_usd,cache_savings_micro_usd";
-const TOTALS:&str="sum(request_count),sum(input_tokens),sum(non_cached_input_tokens),sum(cache_read_tokens),sum(cache_creation_tokens),sum(output_tokens),sum(reasoning_output_tokens),sum(total_tokens),sum(priced_request_count),sum(unpriced_request_count),sum(priced_tokens),sum(cost_micro_usd),sum(cache_savings_micro_usd)";
-fn exact(db: &Connection, from: i64, to: i64, p: Option<ProviderId>) -> Result<ExactRange> {
-    if from >= to {
-        return Err(StoreError::Invalid("empty time range"));
-    }
-    let left = from.checked_add((HOUR_MS - from.rem_euclid(HOUR_MS)) % HOUR_MS);
-    let right = to.checked_sub(to.rem_euclid(HOUR_MS));
-    let interior = left.zip(right).filter(|(a, b)| a < b);
-    let detail = |lo: &str, hi: &str| {
-        format!("SELECT provider,display_model,{COLUMNS} FROM entry_metrics WHERE timestamp_ms>={lo} AND timestamp_ms<{hi} AND (?3 IS NULL OR provider=?3)")
-    };
-    let mut parts = vec![];
-    if let Some((a, b)) = interior {
-        parts.push(format!("SELECT provider,display_model,{COLUMNS} FROM usage_bucket WHERE bucket_kind='hour' AND bucket_start_ms>=?4 AND bucket_start_ms<?5 AND (?3 IS NULL OR provider=?3)"));
-        if from < a {
-            parts.push(detail("?1", "?4"))
-        }
-        if b < to {
-            parts.push(detail("?5", "?2"))
-        }
-    } else {
-        parts.push(detail("?1", "?2"))
-    }
-    let sql=format!("SELECT provider,display_model,{TOTALS} FROM ({}) GROUP BY provider,display_model ORDER BY sum(total_tokens) DESC,provider,display_model",parts.join(" UNION ALL "));
-    let mut stmt = db.prepare_cached(&sql)?;
-    let filter = p.map(provider);
-    let mut rows = if let Some((a, b)) = interior {
-        stmt.query(params![from, to, filter, a, b])?
-    } else {
-        stmt.query(params![from, to, filter])?
-    };
-    let mut metrics = UsageMetrics::default();
-    let mut models = vec![];
-    while let Some(r) = rows.next()? {
-        let part = UsageMetrics {
-            request_count: r.get(2)?,
-            input_tokens: r.get(3)?,
-            non_cached_input_tokens: r.get(4)?,
-            cache_read_tokens: r.get(5)?,
-            cache_creation_tokens: r.get(6)?,
-            output_tokens: r.get(7)?,
-            reasoning_output_tokens: r.get(8)?,
-            total_tokens: r.get(9)?,
-            priced_request_count: r.get(10)?,
-            unpriced_request_count: r.get(11)?,
-            priced_tokens: r.get(12)?,
-            cost_micro_usd: r.get(13)?,
-            cache_savings_micro_usd: r.get(14)?,
-        };
-        metrics = metrics
-            .checked_add(&part)
-            .ok_or(StoreError::Invalid("aggregate overflow"))?;
-        models.push(ModelUsageDto {
-            provider: crate::parse_provider(&r.get::<_, String>(0)?)?,
-            display_model: r.get(1)?,
-            metrics: part,
-        });
-    }
-    let partial = from < schema::retained(db)?;
-    Ok(ExactRange {
-        aggregate: AggregateDto {
-            from_ms: from,
-            to_ms: to,
-            metrics,
-            coverage: coverage(db, partial, p)?,
-        },
-        models,
-        available_granularity: if partial {
-            QueryGranularity::Day
-        } else {
-            QueryGranularity::Hour
-        },
-    })
 }
 fn quotas(
     db: &Connection,
@@ -376,13 +307,4 @@ fn latest_turn_cache_ratio(db: &Connection, p: Option<ProviderId>) -> Result<Opt
         let total = u128::from(nc) + u128::from(cr);
         (total > 0).then(|| cr as f64 / total as f64)
     }))
-}
-fn daily_heatmap(
-    db: &Connection,
-    now_ms: i64,
-    days: u32,
-    tz: TimeZoneSpec,
-    p: Option<ProviderId>,
-) -> Result<Vec<DailyHeatmapCellDto>> {
-    crate::sync_store::daily_heatmap(db, now_ms, days, tz, p, &crate::DeviceScope::LocalOnly)
 }

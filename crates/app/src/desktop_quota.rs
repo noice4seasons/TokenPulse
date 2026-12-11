@@ -506,6 +506,12 @@ pub enum Change {
     Failed,
     Unavailable,
     Snapshot(String, Vec<QuotaObservation>),
+    AccountSnapshot {
+        key: String,
+        rows: Vec<QuotaObservation>,
+        account_id: String,
+        masked_identity: Option<String>,
+    },
 }
 #[derive(Default)]
 pub struct Monitor {

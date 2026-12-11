@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokenpulse_core_domain::{
+    accounts::{derive_ag_account_id, mask_email},
     models::ProviderId,
     quota::{QuotaObservation, QuotaPeriodKind, QuotaSourceKind},
 };
@@ -120,9 +121,14 @@ fn descriptor(pid: u32, port: u16) -> Option<Hub> {
     (hub.pid == pid && hub.http_port == port).then_some(hub)
 }
 
+#[cfg(test)]
 fn parse(bytes: &[u8], at: i64) -> Option<Vec<QuotaObservation>> {
     let root: Value = serde_json::from_slice(bytes).ok()?;
-    let mut groups = root["response"]["groups"]
+    parse_rows(&root["response"], at)
+}
+
+fn parse_rows(response: &Value, at: i64) -> Option<Vec<QuotaObservation>> {
+    let mut groups = response["groups"]
         .as_array()?
         .iter()
         .filter(|g| g["displayName"] == "Gemini Models");
@@ -167,6 +173,28 @@ fn parse(bytes: &[u8], at: i64) -> Option<Vec<QuotaObservation>> {
     (!rows.is_empty()).then_some(rows)
 }
 
+struct ProjectedIdentity {
+    account_id: Option<String>,
+    masked_email: Option<String>,
+    digest: Option<[u8; 32]>,
+}
+
+fn project_identity(response: &Value) -> ProjectedIdentity {
+    let user = response.get("user").unwrap_or(&response["userInfo"]);
+    let account_id = response.get("scopeTag").or_else(|| response.get("scope_tag"))
+        .or_else(|| user.get("scopeTag")).or_else(|| user.get("scope_tag"))
+        .and_then(Value::as_str).and_then(derive_ag_account_id);
+    let email = response.get("email").or_else(|| response.get("userEmail"))
+        .or_else(|| user.get("email")).or_else(|| response.get("user"))
+        .and_then(Value::as_str);
+    let masked_email = email.and_then(mask_email);
+    let identity = email.filter(|_| masked_email.is_some()).map(|s| s.trim().to_ascii_lowercase())
+        .or_else(|| user.get("id").or_else(|| response.get("userId")).or_else(|| response.get("user_id"))
+            .unwrap_or(user).as_str().map(|s| s.trim().to_owned()));
+    let digest = identity.filter(|id| !id.is_empty()).map(|id| Sha256::digest(id.as_bytes()).into());
+    ProjectedIdentity { account_id, masked_email, digest }
+}
+
 fn read(at: i64) -> Option<Change> {
     let mut hubs = listeners()?
         .into_iter()
@@ -176,12 +204,23 @@ fn read(at: i64) -> Option<Change> {
         return None;
     } // Ambiguous account. Let the foreground window decide.
     let bytes = crate::net::local_quota(hub.http_port, &hub.csrf_token)?;
-    let rows = parse(&bytes, at)?;
-    let key = hex::encode(Sha256::digest(format!(
-        "local:{}:{}",
-        hub.pid, hub.http_port
-    )));
-    Some(Change::Snapshot(key, rows))
+    let root: Value = serde_json::from_slice(&bytes).ok()?;
+    let response = &root["response"];
+    let rows = parse_rows(response, at)?;
+    let identity = project_identity(response);
+    let mut key = Sha256::new();
+    key.update(format!("local:{}:{}", hub.pid, hub.http_port));
+    if let Some(digest) = identity.digest {
+        // Invalidate partial-window inheritance when the loopback identity changes.
+        key.update(digest);
+    }
+    let key = hex::encode(key.finalize());
+    match identity.account_id {
+        Some(account_id) => Some(Change::AccountSnapshot {
+            key, rows, account_id, masked_identity: identity.masked_email,
+        }),
+        None => Some(Change::Snapshot(key, rows)),
+    }
 }
 
 #[derive(Default)]
@@ -277,6 +316,17 @@ mod tests {
         assert!(parse(br#"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":2},{"window":"5h"}]}]}}"#,0).is_none());
     }
     #[test]
+    fn projects_only_masked_identity_and_valid_scope() {
+        let raw = serde_json::json!({"user":{"email":"alice@example.com","scopeTag":"a".repeat(64)}});
+        let identity = project_identity(&raw);
+        assert_eq!(identity.account_id.as_deref(), Some("ag:aaaaaaaaaaaaaaaa"));
+        assert_eq!(identity.masked_email.as_deref(), Some("a***@example.com"));
+        assert!(identity.digest.is_some());
+        let raw = serde_json::json!({"email":"alice@example.com","scopeTag":"unverified"});
+        assert!(project_identity(&raw).account_id.is_none());
+    }
+
+    #[test]
     fn silent_until_due_except_for_new_replies_and_manual_refresh() {
         let mut c = Collector::default();
         let t = Instant::now();
@@ -315,6 +365,6 @@ mod tests {
     #[test]
     #[ignore = "requires a running official Antigravity desktop daemon"]
     fn live_loopback() {
-        assert!(matches!(read(1),Some(Change::Snapshot(_,rows)) if !rows.is_empty()));
+        assert!(matches!(read(1), Some(Change::Snapshot(_, rows) | Change::AccountSnapshot { rows, .. }) if !rows.is_empty()));
     }
 }

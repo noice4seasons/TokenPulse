@@ -30,6 +30,7 @@
 | 路径 | 访问方式 | 用途 |
 |---|---|---|
 | `%CODEX_HOME%\sessions`、`archived_sessions`、`session-cleanup-archive`（默认 `%USERPROFILE%\.codex\...`） | **只读**（共享读打开，拒绝 UNC/远程卷/重解析点） | 增量采集 Codex Token、离线 `rate_limits` 与 `credits` |
+| 本机官方 `codex.exe app-server --stdio` | **本地只读 JSON-RPC**（仅调用 `account/rateLimits/read`，不读取 `auth.json`） | 当本地日志尚未产生新对话时，实时同步最新 Codex 套餐与额度（零模型 Token 消耗；仅在本地哈希账户标识用于区分快照，绝不落盘原始账户 ID 或邮箱） |
 | `%CODEX_HOME%\.codex-global-state.json` | **只读**（体积上限 8 MiB） | 仅读取 `electron-persisted-atom-state.default-service-tier` |
 | `%USERPROFILE%\.gemini\antigravity\brain\<cid>\.system_generated\logs\transcript.jsonl` | **只读**（仅反序列化 7 个数值/模型字段，跳过正文） | 增量采集 Antigravity 离线 Token、模型分布与缓存命中率 |
 | `%LOCALAPPDATA%\TokenPulse\antigravity-statusline-quota.json` | 用户配置的 CLI 状态行脚本原子写入，TokenPulse 只读，文件上限 64 KiB | 保存客户端提供的额度分组、窗口数值与重置时间、单模型额度、上下文计数、观测时间，以及可用的本机账号与项目标签 |

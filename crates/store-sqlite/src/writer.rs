@@ -6,7 +6,10 @@ use std::{
     sync::{mpsc, Arc, Mutex},
     thread,
 };
-use tokenpulse_core_domain::{models::*, pricing::PricingCatalog, quota::*};
+use tokenpulse_core_domain::{
+    accounts::{account_from_scope, account_matches_provider, AccountProfile},
+    models::*, pricing::PricingCatalog, quota::*,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExpectedVersion {
@@ -146,6 +149,8 @@ enum ValidatedResumeState {
 /// JSON fields retain the scanner's exact encoding of Checkpoint and ResumeState.
 #[derive(Clone, Debug)]
 pub struct SourceState {
+    pub account_id: Option<String>,
+    pub account_bound_from_ms: Option<i64>,
     pub source_id: String,
     pub provider: ProviderId,
     pub current_path_hash: String,
@@ -315,7 +320,10 @@ impl StoreHandle {
         }
     }
     pub fn commit(&self, batch: CommitBatch) -> Result<CommitOutcome> {
-        self.queued(move |db| commit(db, batch))
+        self.queued(move |db| commit(db, batch, None))
+    }
+    pub fn commit_account_snapshot(&self, batch: CommitBatch, profile: AccountProfile) -> Result<CommitOutcome> {
+        self.queued(move |db| commit(db, batch, Some(profile)))
     }
     pub fn source_state(&self, id: &str) -> Result<Option<SourceState>> {
         let id = id.to_owned();
@@ -385,11 +393,13 @@ impl StoreHandle {
     }
 }
 fn load_source(db: &Connection, id: &str) -> Result<Option<SourceState>> {
-    let sql="SELECT source_id,provider,current_path_hash,volume_serial,file_index,creation_time_100ns,generation,committed_offset,version_token,checkpoint_json,resume_state_json,sealed_before_ms,updated_at_ms FROM usage_source WHERE source_id=?";
+    let sql="SELECT source_id,provider,current_path_hash,volume_serial,file_index,creation_time_100ns,generation,committed_offset,version_token,checkpoint_json,resume_state_json,sealed_before_ms,updated_at_ms,account_id,account_bound_from_ms FROM usage_source WHERE source_id=?";
     Ok(db
         .prepare_cached(sql)?
         .query_row([id], |r| {
             Ok(SourceState {
+                account_id: nonempty(r.get(13)?),
+                account_bound_from_ms: r.get(14)?,
                 source_id: r.get(0)?,
                 provider: crate::parse_provider(&r.get::<_, String>(1)?)?,
                 current_path_hash: r.get(2)?,
@@ -407,10 +417,14 @@ fn load_source(db: &Connection, id: &str) -> Result<Option<SourceState>> {
         })
         .optional()?)
 }
-fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
+pub(crate) fn nonempty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn commit(db: &mut Connection, mut b: CommitBatch, profile: Option<AccountProfile>) -> Result<CommitOutcome> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let s = &b.source;
-    let before = load_source(&tx, &s.source_id)?;
+    let before = load_source(&tx, &b.source.source_id)?;
+    let s = &mut b.source;
     if before
         .as_ref()
         .map(SourceState::expected_version)
@@ -444,12 +458,38 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
         || b.credits.iter().any(|c| c.provider != s.provider || c.scope_id != s.source_id)) {
         return Err(StoreError::Invalid("quota snapshot contains a different source"));
     }
-    tx.execute("INSERT INTO usage_source(source_id,provider,current_path_hash,volume_serial,file_index,creation_time_100ns,generation,committed_offset,version_token,checkpoint_json,resume_state_json,sealed_before_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET
-      current_path_hash=CASE WHEN NOT ?14 AND usage_source.volume_serial=excluded.volume_serial AND usage_source.file_index=excluded.file_index THEN usage_source.current_path_hash ELSE excluded.current_path_hash END,
+    if let Some(profile) = &profile {
+        if !replace_snapshot || account_from_scope(&s.source_id) != Some(profile.account_id.as_str())
+            || s.provider != profile.provider
+        {
+            return Err(StoreError::Invalid("account snapshot source mismatch"));
+        }
+        crate::accounts::upsert_active(&tx, profile)?;
+    }
+    if let Some(bound) = before.as_ref().and_then(|v| v.account_id.as_ref()) {
+        s.account_id = Some(bound.clone());
+        s.account_bound_from_ms = before.as_ref().and_then(|v| v.account_bound_from_ms);
+    } else if !replace_snapshot {
+        if let Some(id) = s.account_id.as_deref() {
+            let still_active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_account WHERE account_id=?1 AND provider=?2 AND is_active=1)",
+                params![id, provider(s.provider)], |row| row.get(0),
+            )?;
+            if !still_active {
+                s.account_id = None;
+                s.account_bound_from_ms = None;
+            }
+        }
+    }
+    if s.account_id.as_deref().is_some_and(|id| !account_matches_provider(id, s.provider)) {
+        return Err(StoreError::Invalid("invalid source account"));
+    }
+    tx.execute("INSERT INTO usage_source(source_id,provider,current_path_hash,volume_serial,file_index,creation_time_100ns,generation,committed_offset,version_token,checkpoint_json,resume_state_json,sealed_before_ms,updated_at_ms,account_id,account_bound_from_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET
+      current_path_hash=CASE WHEN NOT ?16 AND usage_source.volume_serial=excluded.volume_serial AND usage_source.file_index=excluded.file_index THEN usage_source.current_path_hash ELSE excluded.current_path_hash END,
       volume_serial=excluded.volume_serial,file_index=excluded.file_index,creation_time_100ns=excluded.creation_time_100ns,
       generation=excluded.generation,committed_offset=excluded.committed_offset,version_token=excluded.version_token,
-      checkpoint_json=excluded.checkpoint_json,resume_state_json=excluded.resume_state_json,sealed_before_ms=excluded.sealed_before_ms,updated_at_ms=excluded.updated_at_ms",
-      params![s.source_id,provider(s.provider),s.current_path_hash,s.volume_serial,s.file_index,s.creation_time_100ns,s.generation,s.committed_offset,s.version_token,s.checkpoint_json,s.resume_state_json,s.sealed_before_ms,s.updated_at_ms,replace_snapshot])?;
+      checkpoint_json=excluded.checkpoint_json,resume_state_json=excluded.resume_state_json,sealed_before_ms=excluded.sealed_before_ms,updated_at_ms=excluded.updated_at_ms,account_id=excluded.account_id,account_bound_from_ms=excluded.account_bound_from_ms",
+      params![s.source_id,provider(s.provider),s.current_path_hash,s.volume_serial,s.file_index,s.creation_time_100ns,s.generation,s.committed_offset,s.version_token,s.checkpoint_json,s.resume_state_json,s.sealed_before_ms,s.updated_at_ms,s.account_id.as_deref().unwrap_or(""),s.account_bound_from_ms,replace_snapshot])?;
     if replace_snapshot {
         let scope = params![provider(s.provider), s.source_id];
         tx.execute("DELETE FROM quota_observation WHERE provider=?1 AND scope_id=?2", scope)?;
@@ -500,8 +540,8 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
             .query_map([&s.source_id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids.into_iter().filter(|id| !proof.contains(id)) {
-            let old = load_entry(&tx, s, &id)?.ok_or(StoreError::Invalid("missing detail"))?;
-            adjust(&tx, s, &old, false)?;
+            let (old, account) = load_entry(&tx, s, &id)?.ok_or(StoreError::Invalid("missing detail"))?;
+            adjust_source(&tx, &s.source_id, &account, &old, false)?;
             tx.execute(
                 "DELETE FROM usage_entry WHERE source_id=? AND request_id=?",
                 params![s.source_id, id],
@@ -549,7 +589,7 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
             .filter(|_| q.event_time_trusted)
             .unwrap_or(q.ingested_at_ms);
         tx.execute(
-            "INSERT INTO quota_observation VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            "INSERT INTO quota_observation VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
             params![
                 provider(q.provider),
                 q.scope_id,
@@ -558,13 +598,14 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
                 effective,
                 q.event_time_ms,
                 q.ingested_at_ms,
-                serde_json::to_string(&q)?
+                serde_json::to_string(&q)?,
+                account_from_scope(&q.scope_id).unwrap_or("")
             ],
         )?;
     }
     for c in b.credits {
         tx.execute(
-            "INSERT INTO credit_observation VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            "INSERT INTO credit_observation VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
             params![
                 provider(c.provider),
                 c.scope_id,
@@ -574,7 +615,8 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
                 c.plan_type,
                 c.service_tier,
                 serde_json::to_string(&c.state)?,
-                c.account_confirmed
+                c.account_confirmed,
+                account_from_scope(&c.scope_id).unwrap_or("")
             ],
         )?;
     }
@@ -582,13 +624,13 @@ fn commit(db: &mut Connection, b: CommitBatch) -> Result<CommitOutcome> {
     Ok(CommitOutcome::Committed(counts))
 }
 
-fn load_entry(db: &Connection, s: &SourceState, id: &str) -> Result<Option<UsageEntry>> {
-    let sql="SELECT identity_key,identity_origin,timestamp_ms,raw_model,display_model,input_tokens,non_cached_input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,reasoning_output_tokens,cost_micro_usd,cache_savings_micro_usd,price_rule_id,pricing_precision_json,single_request_evidence FROM usage_entry WHERE source_id=? AND request_id=?";
+fn load_entry(db: &Connection, s: &SourceState, id: &str) -> Result<Option<(UsageEntry, String)>> {
+    let sql="SELECT identity_key,identity_origin,timestamp_ms,raw_model,display_model,input_tokens,non_cached_input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,reasoning_output_tokens,cost_micro_usd,cache_savings_micro_usd,price_rule_id,pricing_precision_json,single_request_evidence,account_id FROM usage_entry WHERE source_id=? AND request_id=?";
     let row = db
         .query_row(sql, params![s.source_id, id], |r| {
             let json: String = r.get(14)?;
             let precision = serde_json::from_str(&json).map_err(crate::json_column)?;
-            Ok(UsageEntry {
+            Ok((UsageEntry {
                 request_id: Some(id.into()),
                 identity_aliases: vec![],
                 provider: s.provider,
@@ -610,7 +652,7 @@ fn load_entry(db: &Connection, s: &SourceState, id: &str) -> Result<Option<Usage
                 price_rule_id: r.get(13)?,
                 pricing_precision: precision,
                 single_request_evidence: r.get(15)?,
-            })
+            }, r.get(16)?))
         })
         .optional()?;
     Ok(row)
@@ -670,7 +712,7 @@ fn apply(
         counts.skipped += 1;
         return Ok(Some(id));
     }
-    if let Some(v) = &old {
+    if let Some((v, _)) = &old {
         if v.identity_origin != e.identity_origin
             || (owner.is_none() && v.identity_key != e.identity_key)
         {
@@ -684,11 +726,18 @@ fn apply(
         )?;
     }
     e.request_id = Some(id.clone());
-    if old.as_ref() == Some(&e) {
+    if old.as_ref().is_some_and(|(old, _)| old == &e) {
         counts.unchanged += 1;
         return Ok(Some(id));
     }
-    if let Some(v) = &old {
+    let account = if let Some((_, account)) = &old {
+        account.as_str()
+    } else if s.account_bound_from_ms.is_none_or(|since| e.timestamp_ms >= since) {
+        s.account_id.as_deref().unwrap_or("")
+    } else {
+        ""
+    };
+    if let Some((v, _)) = &old {
         if tail
             && ((v.single_request_evidence && !e.single_request_evidence)
                 || (v.cost_micro_usd.is_some() && e.cost_micro_usd.is_none())
@@ -697,14 +746,14 @@ fn apply(
             counts.skipped += 1;
             return Ok(Some(id));
         }
-        adjust(db, s, v, false)?;
+        adjust_source(db, &s.source_id, account, v, false)?;
         counts.updated += 1;
     } else {
         counts.inserted += 1;
     }
     let t = e.tokens;
     db.execute(
-        "INSERT OR REPLACE INTO usage_entry VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO usage_entry VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             s.source_id,
             id,
@@ -724,10 +773,11 @@ fn apply(
             e.cache_savings_micro_usd,
             e.price_rule_id,
             serde_json::to_string(&e.pricing_precision)?,
-            e.single_request_evidence
+            e.single_request_evidence,
+            account
         ],
     )?;
-    adjust(db, s, &e, true)?;
+    adjust_source(db, &s.source_id, account, &e, true)?;
     if e.timestamp_ms < cutoff {
         db.execute(
             "DELETE FROM usage_entry WHERE source_id=? AND request_id=?",
@@ -736,11 +786,7 @@ fn apply(
     }
     Ok(Some(id))
 }
-fn adjust(db: &Connection, s: &SourceState, e: &UsageEntry, add: bool) -> Result<()> {
-    adjust_source(db, &s.source_id, e, add)
-}
-
-fn adjust_source(db: &Connection, source_id: &str, e: &UsageEntry, add: bool) -> Result<()> {
+fn adjust_source(db: &Connection, source_id: &str, account_id: &str, e: &UsageEntry, add: bool) -> Result<()> {
     let m = UsageMetrics::from_entry(e).ok_or(StoreError::Invalid(
         "inconsistent entry pricing or token overflow",
     ))?;
@@ -772,10 +818,11 @@ fn adjust_source(db: &Connection, source_id: &str, e: &UsageEntry, add: bool) ->
             m.unpriced_request_count,
             m.priced_tokens,
             m.cost_micro_usd,
-            m.cache_savings_micro_usd
+            m.cache_savings_micro_usd,
+            account_id
         ];
         if add {
-            db.execute("INSERT INTO usage_bucket VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+            db.execute("INSERT INTO usage_bucket VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
                 request_count=request_count+excluded.request_count,
                 input_tokens=input_tokens+excluded.input_tokens,
                 non_cached_input_tokens=non_cached_input_tokens+excluded.non_cached_input_tokens,
@@ -804,11 +851,11 @@ fn adjust_source(db: &Connection, source_id: &str, e: &UsageEntry, add: bool) ->
                 priced_tokens=priced_tokens-?16,
                 cost_micro_usd=cost_micro_usd-?17,
                 cache_savings_micro_usd=cache_savings_micro_usd-?18
-                WHERE source_id=?1 AND provider=?2 AND display_model=?3 AND bucket_kind=?4 AND bucket_start_ms=?5",args)?;
+                WHERE source_id=?1 AND provider=?2 AND display_model=?3 AND bucket_kind=?4 AND bucket_start_ms=?5 AND account_id=?19",args)?;
             if changed != 1 {
                 return Err(StoreError::Invalid("missing bucket"));
             }
-            db.execute("DELETE FROM usage_bucket WHERE source_id=? AND provider=? AND display_model=? AND bucket_kind=? AND bucket_start_ms=? AND request_count=0",params![source_id,provider(e.provider),e.display_model,kind,start])?;
+            db.execute("DELETE FROM usage_bucket WHERE source_id=? AND provider=? AND display_model=? AND bucket_kind=? AND bucket_start_ms=? AND account_id=? AND request_count=0",params![source_id,provider(e.provider),e.display_model,kind,start,account_id])?;
         }
     }
     Ok(())
@@ -828,9 +875,9 @@ fn reprice_entries_tx(
     tx: &rusqlite::Transaction<'_>,
     catalog: Option<&PricingCatalog>,
 ) -> Result<usize> {
-    let rows: Vec<(String, String, UsageEntry)> = {
+    let rows: Vec<(String, String, String, UsageEntry)> = {
         let mut stmt = tx.prepare(
-            "SELECT source_id,request_id,identity_key,identity_origin,timestamp_ms,provider,raw_model,display_model,input_tokens,non_cached_input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,reasoning_output_tokens,cost_micro_usd,cache_savings_micro_usd,price_rule_id,pricing_precision_json,single_request_evidence FROM usage_entry",
+            "SELECT source_id,request_id,identity_key,identity_origin,timestamp_ms,provider,raw_model,display_model,input_tokens,non_cached_input_tokens,cache_read_tokens,cache_creation_tokens,output_tokens,reasoning_output_tokens,cost_micro_usd,cache_savings_micro_usd,price_rule_id,pricing_precision_json,single_request_evidence,account_id FROM usage_entry",
         )?;
         let iter = stmt.query_map([], |r| {
             let source_id: String = r.get(0)?;
@@ -862,12 +909,12 @@ fn reprice_entries_tx(
                 pricing_precision: precision,
                 single_request_evidence: r.get(18)?,
             };
-            Ok((source_id, request_id, entry))
+            Ok((source_id, request_id, r.get(19)?, entry))
         })?;
         iter.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut updated = 0usize;
-    for (source_id, request_id, old) in rows {
+    for (source_id, request_id, account_id, old) in rows {
         let mut next = old.clone();
         next.reprice_with_catalog(catalog);
         if next.cost_micro_usd == old.cost_micro_usd
@@ -877,7 +924,7 @@ fn reprice_entries_tx(
         {
             continue;
         }
-        adjust_source(tx, &source_id, &old, false)?;
+        adjust_source(tx, &source_id, &account_id, &old, false)?;
         tx.execute(
             "UPDATE usage_entry SET cost_micro_usd=?1, cache_savings_micro_usd=?2, price_rule_id=?3, pricing_precision_json=?4 WHERE source_id=?5 AND request_id=?6",
             params![
@@ -889,7 +936,7 @@ fn reprice_entries_tx(
                 request_id,
             ],
         )?;
-        adjust_source(tx, &source_id, &next, true)?;
+        adjust_source(tx, &source_id, &account_id, &next, true)?;
         updated += 1;
     }
     if let Some(cat) = catalog {

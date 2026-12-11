@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokenpulse_core_domain::{
+    accounts::{account_scope, AccountProfile},
     config::{AppConfig, Language, Theme},
     dto::{
         Coverage, CreditCardDto, DashboardSnapshotDto, OverlaySnapshotDto, PrivacyBadge,
@@ -42,7 +43,7 @@ use tokenpulse_scheduler::{
 use tokenpulse_store_sqlite::{
     DeviceScope, ExactRange, ExportFormat, LocalDeviceMeta, StoreHandle, TimeZoneSpec,
 };
-use tokenpulse_ui_detail_web::{DetailHostError, DetailWindowHost, DeviceAction, HostCommand};
+use tokenpulse_ui_detail_web::{DetailHostError, DetailWindowHost, AccountAction, DeviceAction, HostCommand};
 use tokenpulse_ui_win32::{
     self as native, format_reset_duration, is_pro_plan, OverlayWindow, PowerSessionEvent,
     TrayCommand, TrayHost, TrayIconState, TrayMenuState, OVERLAY_ACTION_CONTEXT_MENU,
@@ -112,8 +113,10 @@ struct SyncShared {
     publish_paused: bool,
     recovery_notice: Option<String>,
     ag_cache_key: Option<String>,
+    ag_quota_scope: Option<String>,
     ag_cache_readable: bool,
     desktop_readable: bool,
+    codex_rpc_readable: bool,
     device_id: String,
     device_name: String,
     generation: u64,
@@ -137,9 +140,10 @@ struct Filter {
     provider: Option<ProviderId>,
     days: u32,
     device_id: Option<String>,
+    account_id: Option<String>,
 }
 impl Filter {
-    fn new(provider: &str, range: &str, device_id: Option<String>) -> AppResult<Self> {
+    fn new(provider: &str, range: &str, device_id: Option<String>, account_id: Option<String>) -> AppResult<Self> {
         Ok(Self {
             provider: match provider {
                 "all" => None,
@@ -154,6 +158,7 @@ impl Filter {
                 _ => return Err("Invalid range".into()),
             },
             device_id,
+            account_id,
         })
     }
     fn device_scope(&self, local_device_id: &str) -> DeviceScope {
@@ -199,13 +204,29 @@ fn effective(q: &QuotaObservation) -> i64 {
         .unwrap_or(q.ingested_at_ms)
 }
 
-fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: DeviceScope)
-    -> AppResult<(Vec<QuotaBarDto>, ProviderAvailability, Option<CreditObservation>)> {
+fn antigravity_bars(
+    store: &StoreHandle, sync: &SyncShared, now: i64, scope: DeviceScope, account: Option<&AccountProfile>,
+) -> AppResult<(Vec<QuotaBarDto>, ProviderAvailability, Option<CreditObservation>)> {
     let mut bars = Vec::new();
+    if let Some(account) = account {
+        let scoped = if matches!(scope, DeviceScope::Remote(_)) { scope } else { DeviceScope::LocalOnly };
+        let id = Some(account.account_id.as_str());
+        let observations = store.query_quotas_for_account(Some(ProviderId::Antigravity), None, now,
+            scoped.clone(), id).map_err(err)?;
+        bars.extend(observations.into_iter().map(|row| quota_bar(row.observation, now, row.source_device_name)));
+        let credit = store.query_credit_for_account(ProviderId::Antigravity, now, scoped.clone(), id).map_err(err)?;
+        let availability = if scoped == DeviceScope::LocalOnly && sync.ag_cache_readable {
+            ProviderAvailability::Available
+        } else {
+            ProviderAvailability::CachedOnly
+        };
+        return Ok((bars, availability, credit));
+    }
     let (mut rows, mut credit) = match (&scope, &sync.ag_cache_key) {
         (DeviceScope::Remote(id), _) => store.remote_quota_snapshot(ProviderId::Antigravity, id, now).map_err(err)?,
-        (_, Some(key)) => store.local_quota_snapshot(ProviderId::Antigravity,
-            tokenpulse_provider_antigravity::statusline::SCOPE, key.clone()).map_err(err)?,
+        (_, Some(key)) if sync.ag_quota_scope.as_deref() == Some(tokenpulse_provider_antigravity::statusline::SCOPE)
+            => store.local_quota_snapshot(ProviderId::Antigravity,
+                tokenpulse_provider_antigravity::statusline::SCOPE, key.clone()).map_err(err)?,
         _ => Default::default(),
     };
     // The verified window key scopes writes. Display the last committed device-local
@@ -247,6 +268,17 @@ fn antigravity_bars(store: &StoreHandle, sync: &SyncShared, now: i64, scope: Dev
     Ok((bars, ProviderAvailability::CachedOnly, credit))
 }
 
+fn quota_bar(obs: QuotaObservation, now: i64, source_device_name: Option<String>) -> QuotaBarDto {
+    QuotaBarDto {
+        state: obs.window_state(now),
+        observed_at_ms: Some(effective(&obs)),
+        period_kind: obs.period_kind,
+        target_label: obs.target_label,
+        account_confirmed: obs.account_confirmed,
+        source_device_name,
+    }
+}
+
 fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<Frame> {
     let (lo, hi) = utc_bounds(now, 1);
     let today_range = store
@@ -262,18 +294,25 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
         .query_merged_exact_range(lo, hi, Some(ProviderId::Antigravity), DeviceScope::All)
         .map_err(err)?
         .aggregate;
+    let codex_account = store.current_account_profile(ProviderId::Codex, DeviceScope::All).map_err(err)?;
+    let ag_account = store.current_account_profile(ProviderId::Antigravity, DeviceScope::All).map_err(err)?;
+    let codex_id = Some(codex_account.as_ref().map_or("", |p| p.account_id.as_str()));
+    let source_name = sync.sync_enabled.then_some(sync.device_name.as_str());
     let resolved_quotas = store
-        .query_merged_quotas(Some(ProviderId::Codex), &sync.device_name, now)
+        .query_quotas_for_account(Some(ProviderId::Codex), source_name, now, DeviceScope::All, codex_id)
         .map_err(err)?;
     let codex_plan_type = store
-        .query_merged_credit(ProviderId::Codex, now)
+        .query_credit_for_account(ProviderId::Codex, now, DeviceScope::All, codex_id)
         .map_err(err)?
-        .and_then(|c| c.plan_type);
+        .and_then(|c| c.plan_type)
+        .or_else(|| codex_account.as_ref().and_then(|p| p.plan_type.clone()));
     let metrics = today.metrics;
     let prompt =
         u128::from(metrics.non_cached_input_tokens) + u128::from(metrics.cache_read_tokens);
-    let (antigravity, ag_availability, ag_credit) = antigravity_bars(store, sync, now, DeviceScope::All)?;
+    let (antigravity, ag_availability, ag_credit) = antigravity_bars(store, sync, now, DeviceScope::All, ag_account.as_ref())?;
     let overlay = OverlaySnapshotDto {
+        codex_account_label: codex_account.as_ref().map(|p| p.display_label().to_owned()),
+        antigravity_account_label: ag_account.as_ref().map(|p| p.display_label().to_owned()),
         protocol_version: PROTOCOL_VERSION,
         codex_enabled: true,
         antigravity_enabled: true,
@@ -295,7 +334,8 @@ fn cached_frame(store: &StoreHandle, sync: &SyncShared, now: i64) -> AppResult<F
         codex_plan_type,
         antigravity,
         antigravity_cached: ag_availability == ProviderAvailability::CachedOnly,
-        antigravity_plan_type: ag_credit.and_then(|c| c.plan_type),
+        antigravity_plan_type: ag_credit.and_then(|c| c.plan_type)
+            .or_else(|| ag_account.as_ref().and_then(|p| p.plan_type.clone())),
         today_tokens: (today.coverage != Coverage::Unknown).then_some(metrics.total_tokens),
         today_coverage: today.coverage,
         codex_today_tokens: (codex_today.coverage != Coverage::Unknown)
@@ -335,7 +375,8 @@ fn selected_range(
 ) -> AppResult<ExactRange> {
     let (lo, hi) = utc_bounds(now, filter.days);
     store
-        .query_merged_exact_range(lo, hi, filter.provider, filter.device_scope(&sync.device_id))
+        .query_merged_exact_range_for_account(lo, hi, filter.provider,
+            filter.device_scope(&sync.device_id), filter.account_id.as_deref())
         .map_err(err)
 }
 
@@ -350,15 +391,19 @@ fn dashboard(
     let (d7_lo, d7_hi) = utc_bounds(now, 7);
     let (d30_lo, d30_hi) = utc_bounds(now, 30);
     let (sel_lo, sel_hi) = utc_bounds(now, filter.days);
+    let account_id = filter.account_id.as_deref();
+    let local_name = sync.sync_enabled.then_some(sync.device_name.as_str());
+    let accounts = store.query_merged_accounts(sel_lo, sel_hi, now, local_name, scope.clone()).map_err(err)?;
+    let selected = account_id.and_then(|id| accounts.iter().find(|a| a.account_id == id));
 
     let today_range = store
-        .query_merged_exact_range(today_lo, today_hi, filter.provider, scope.clone())
+        .query_merged_exact_range_for_account(today_lo, today_hi, filter.provider, scope.clone(), account_id)
         .map_err(err)?;
     let week = store
-        .query_merged_exact_range(d7_lo, d7_hi, filter.provider, scope.clone())
+        .query_merged_exact_range_for_account(d7_lo, d7_hi, filter.provider, scope.clone(), account_id)
         .map_err(err)?;
     let month = store
-        .query_merged_exact_range(d30_lo, d30_hi, filter.provider, scope.clone())
+        .query_merged_exact_range_for_account(d30_lo, d30_hi, filter.provider, scope.clone(), account_id)
         .map_err(err)?;
     let model_distribution = match filter.days {
         7 => week.models,
@@ -372,10 +417,24 @@ fn dashboard(
         if filter.provider.is_some_and(|wanted| wanted != p) {
             continue;
         }
+        if account_id.is_some() {
+            if let Some(account) = selected.filter(|a| a.provider == p) {
+                providers.push(ProviderCardDto {
+                    provider: p,
+                    availability: ProviderAvailability::CachedOnly,
+                    quotas: account.quotas.clone(),
+                    credits: account.credits.clone(),
+                });
+            }
+            continue;
+        }
+        let active = accounts.iter().find(|a| a.provider == p && a.is_active);
         let (bars, availability, credit) = if p == ProviderId::Antigravity {
-            antigravity_bars(store, sync, now, scope.clone())?
+            let active = store.current_account_profile(p, scope.clone()).map_err(err)?;
+            antigravity_bars(store, sync, now, scope.clone(), active.as_ref())?
         } else {
-            let quotas = store.query_merged_quotas(Some(p), &sync.device_name, now).map_err(err)?;
+            let id = Some(active.map_or("", |a| a.account_id.as_str()));
+            let quotas = store.query_quotas_for_account(Some(p), local_name, now, scope.clone(), id).map_err(err)?;
             let bars = quotas
                 .into_iter()
                 .map(|rq| QuotaBarDto {
@@ -391,7 +450,15 @@ fn dashboard(
                     },
                 })
                 .collect();
-            (bars, ProviderAvailability::CachedOnly, store.query_merged_credit(p, now).map_err(err)?)
+            (
+                bars,
+                if sync.codex_rpc_readable {
+                    ProviderAvailability::Available
+                } else {
+                    ProviderAvailability::CachedOnly
+                },
+                store.query_credit_for_account(p, now, scope.clone(), id).map_err(err)?,
+            )
         };
         providers.push(ProviderCardDto {
             provider: p,
@@ -408,13 +475,13 @@ fn dashboard(
         });
     }
     let latest_turn_cache_hit_ratio = store
-        .query_merged_latest_turn_cache_ratio(filter.provider, scope.clone(), now)
+        .query_merged_latest_turn_cache_ratio_for_account(filter.provider, scope.clone(), now, account_id)
         .map_err(err)?;
     let daily_heatmap = store
-        .query_merged_daily_heatmap(now, 365, calendar(), filter.provider, scope)
+        .query_merged_daily_heatmap_for_account(now, 365, calendar(), filter.provider, scope, account_id)
         .map_err(err)?;
     let mut devices = store
-        .query_device_summaries(
+        .query_device_summaries_for_account(
             now,
             sel_lo,
             sel_hi,
@@ -426,12 +493,15 @@ fn dashboard(
                 device_name: sync.device_name.clone(),
                 last_synced_at_ms: sync.last_published_at_ms.unwrap_or(now),
             },
+            account_id,
         )
         .map_err(err)?;
     if let Some(local) = devices.first_mut() {
         local.last_published_at_ms = sync.last_published_at_ms;
     }
     Ok(DashboardSnapshotDto {
+        accounts,
+        selected_account_id: filter.account_id.clone(),
         protocol_version: PROTOCOL_VERSION,
         priced_token_coverage_ratio: today_range.aggregate.metrics.priced_token_coverage_ratio(),
         latest_turn_cache_hit_ratio,
@@ -539,6 +609,7 @@ enum Work {
     Watch(WatchEvent),
     Refresh { full: bool },
     SyncNow,
+    Account { session: u64, action: AccountAction, target: String },
     Device {
         session: u64,
         action: DeviceAction,
@@ -559,6 +630,11 @@ enum Event {
     SyncSeqAdvanced,
     DriveSetup(AppResult<Option<(String,String)>>),
     DriveStatus,
+    AccountFinished {
+        session: u64,
+        deleted: Option<String>,
+        result: AppResult<()>,
+    },
     DeviceFinished {
         session: u64,
         action: DeviceAction,
@@ -672,6 +748,7 @@ fn read_loop(
                 }
             }
             sync.ag_cache_key.clone_from(&cache.key);
+            sync.ag_quota_scope.clone_from(&cache.quota_scope);
             sync.ag_cache_readable = running && cache.readable && cache.observed_at_ms.is_some_and(|at|
                 (0..=i64::from(poll_secs) * 1_000).contains(&now.saturating_sub(at)));
         }
@@ -822,6 +899,8 @@ fn scan_loop(
     let mut desktop_monitor = crate::local_quota::Collector::default();
     let mut manual_quota: Option<CancelToken> = None;
     let mut next_desktop = Instant::now();
+    let mut codex_rpc = crate::codex_quota::Collector::default();
+    let mut next_codex_rpc = Instant::now() + Duration::from_secs(2);
     let started_at = now_ms();
     let mut next_ag_poll = Instant::now();
     let mut next_inventory = Instant::now() + INVENTORY_INTERVAL;
@@ -856,11 +935,38 @@ fn scan_loop(
                 quota_result = Some((QuotaStatus::Unavailable, false));
                 std::mem::take(&mut shared.desktop_readable)
             }
-            Change::Snapshot(key,rows) if token.as_ref().is_some_and(|(t,_)| !t.is_cancelled()) => {
+            change @ (Change::Snapshot(..) | Change::AccountSnapshot { .. })
+                if token.as_ref().is_some_and(|(t,_)| !t.is_cancelled()) =>
+            {
+                let (key, mut rows, account) = match change {
+                    Change::Snapshot(key, rows) => (key, rows, None),
+                    Change::AccountSnapshot { key, rows, account_id, masked_identity } => {
+                        (key, rows, Some((account_id, masked_identity)))
+                    }
+                    _ => unreachable!(),
+                };
+                let mut scope = crate::desktop_quota::SCOPE.to_owned();
+                let mut enriched = false;
+                if let Some((id, masked)) = account {
+                    if store.active_account(ProviderId::Antigravity).map_err(err)?
+                        .is_some_and(|(active, _)| active == id)
+                    {
+                        if let Some(account_scope) = account_scope(&id) {
+                            scope = format!("{account_scope}/desktop");
+                            for q in &mut rows {
+                                q.account_confirmed = true;
+                            }
+                            if let Some(masked) = masked {
+                                enriched = store.enrich_active_account_identity(id, masked).map_err(err)?;
+                            }
+                        }
+                    }
+                }
                 let snapshot = tokenpulse_provider_antigravity::statusline::StatusLineSnapshot {
                     quotas: rows, credit: None, context: None, scope_tag: None,
                 };
-                let saved = crate::pipeline::commit_quota_snapshot(store, snapshot, key, now_ms(), crate::desktop_quota::SCOPE);
+                let saved = crate::pipeline::commit_quota_snapshot(store, snapshot, key, now_ms(), &scope)
+                    .map(|written| written || enriched);
                 shared.desktop_readable = saved.is_ok();
                 match saved {
                     Ok(written) => {
@@ -904,6 +1010,70 @@ fn scan_loop(
             let enabled = started && settings.lock().unwrap().antigravity.enabled;
             refresh_quota(enabled, pending.manual.as_mut().map(|(_, s)| s),
                 &mut desktop_monitor, &mut next_desktop, &mut manual_quota)?;
+        }
+        if desktop_capture && started && now >= next_codex_rpc {
+            let enabled = settings.lock().unwrap().codex.enabled;
+            if let Some((t, f)) = gate.begin().filter(|_| enabled) {
+                let prev_readable = sync_shared.lock().unwrap().codex_rpc_readable;
+                let change = codex_rpc.tick(now_ms());
+                next_codex_rpc = codex_rpc.wake(Instant::now());
+                use crate::codex_quota::RpcChange;
+                let mut changed = false;
+                let mut written = false;
+                match change {
+                    RpcChange::Snapshot(snap) => {
+                        match crate::pipeline::commit_codex_rpc_snapshot(
+                            store,
+                            snap.quotas,
+                            snap.credit,
+                            snap.cache_key,
+                            now_ms(),
+                            snap.account,
+                        ) {
+                            Ok(w) => {
+                                written = w;
+                                sync_shared.lock().unwrap().codex_rpc_readable = true;
+                                changed = w || !prev_readable;
+                            }
+                            Err(error) => {
+                                eprintln!("TokenPulse: could not save Codex RPC quota: {error}");
+                                sync_shared.lock().unwrap().codex_rpc_readable = false;
+                                changed = prev_readable;
+                            }
+                        }
+                    }
+                    RpcChange::Unavailable => {
+                        sync_shared.lock().unwrap().codex_rpc_readable = false;
+                        let had_account = store.active_account(ProviderId::Codex).map_err(err)?.is_some();
+                        if had_account {
+                            store.clear_active_account(ProviderId::Codex).map_err(err)?;
+                        }
+                        changed = prev_readable || had_account;
+                    }
+                    RpcChange::None => {}
+                }
+                if written {
+                    if let Some((_, s)) = &mut pending.manual {
+                        s.updated = true;
+                    }
+                    if settings.lock().unwrap().folder_sync.enabled {
+                        force_sync = true;
+                        queue.mark_dirty(DirtyKey::Source(()), Instant::now());
+                    }
+                }
+                if changed && !t.is_cancelled() {
+                    reads.send(Read::Snapshot(t, f, Feedback::Background)).map_err(err)?;
+                }
+            } else {
+                codex_rpc.clear();
+                next_codex_rpc = Instant::now() + Duration::from_secs(30);
+                let prev = std::mem::replace(&mut sync_shared.lock().unwrap().codex_rpc_readable, false);
+                if prev {
+                    if let Some((t, f)) = gate.begin() {
+                        reads.send(Read::Snapshot(t, f, Feedback::Background)).map_err(err)?;
+                    }
+                }
+            }
         }
         if now >= next_ag_poll {
             let ag_config = &settings.lock().unwrap().antigravity;
@@ -1143,7 +1313,12 @@ fn scan_loop(
             }
         }
         let deadline = queue.next_deadline().unwrap_or(periodic).min(periodic).min(next_ag_poll);
-        let deadline = if desktop_capture { deadline.min(next_desktop) } else { deadline };
+        let deadline = if desktop_capture {
+            let d = deadline.min(next_desktop);
+            if started { d.min(next_codex_rpc) } else { d }
+        } else {
+            deadline
+        };
         let deadline=drive_wake.map_or(deadline,|t|deadline.min(t));
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Work::Watch(event)) => {
@@ -1170,6 +1345,7 @@ fn scan_loop(
             }
             Ok(Work::Refresh { full: rebuild }) => {
                 next_desktop = Instant::now();
+                next_codex_rpc = Instant::now() + Duration::from_secs(2);
                 pending.reconcile();
                 started = true;
                 full |= rebuild;
@@ -1184,6 +1360,10 @@ fn scan_loop(
                     next_desktop = Instant::now();
                     summary.quota = QuotaStatus::Waiting;
                 }
+                if desktop_capture && settings.lock().unwrap().codex.enabled {
+                    codex_rpc.request_now();
+                    next_codex_rpc = Instant::now();
+                }
                 pending.manual = Some((request, summary));
                 started = true;
                 queue.reconcile_all(Instant::now());
@@ -1193,6 +1373,23 @@ fn scan_loop(
                 started = true;
                 force_sync = true;
                 queue.reconcile_all(Instant::now());
+            }
+            Ok(Work::Account { session, action, target }) => {
+                let now = now_ms();
+                let deleted = matches!(&action, AccountAction::Delete).then(|| target.clone());
+                let result = match action {
+                    AccountAction::Rename(alias) => store.set_account_alias(target, alias, now),
+                    AccountAction::Archive => store.set_account_archived(target, true, now),
+                    AccountAction::Restore => store.set_account_archived(target, false, now),
+                    AccountAction::Delete => store.delete_account(target, now),
+                }.map_err(err);
+                if result.is_ok() {
+                    queue.mark_dirty(DirtyKey::Source(()), Instant::now());
+                    if let Some((token, flag)) = gate.begin() {
+                        let _ = reads.send(Read::Snapshot(token, flag, Feedback::Background));
+                    }
+                }
+                ui.post(Event::AccountFinished { session, deleted, result });
             }
             Ok(Work::Device { session, action, target, mut state }) => {
                 let cfg = &state.config.folder_sync;
@@ -1638,10 +1835,10 @@ impl Desktop {
                     .filter(|q| !(hide_5h && q.period_kind == QuotaPeriodKind::FiveHour))
                     .collect();
                 for q in &relevant {
-                    let period = match q.period_kind {
-                        QuotaPeriodKind::FiveHour => "5h",
-                        QuotaPeriodKind::Weekly => "7d",
-                        QuotaPeriodKind::Unknown(_) => continue,
+                    let period = match q.period_kind.short_tag() {
+                        Some(tag) => tag,
+                        None if !q.target_label.is_empty() => q.target_label.clone(),
+                        None => continue,
                     };
                     if let QuotaWindowState::Active {
                         remaining_pct,
@@ -2124,8 +2321,9 @@ impl Desktop {
                 provider,
                 range,
                 device_id,
+                account_id,
             } => {
-                self.filter = Filter::new(&provider, &range, device_id)?;
+                self.filter = Filter::new(&provider, &range, device_id, account_id)?;
                 self.view_revision += 1;
                 self.read_detail(None)?;
             }
@@ -2205,6 +2403,23 @@ impl Desktop {
                     };
                     let _ = host.push_toast(msg);
                 }
+            }
+            HostCommand::AccountAction(action, target) => {
+                if matches!(&action, AccountAction::Delete) {
+                    let prompt = if self.state.config.language == Language::ZhCn {
+                        "删除此账号的档案和本机额度快照？历史用量将保留。"
+                    } else {
+                        "Delete this account's profile and local quota snapshots? Usage history is retained."
+                    };
+                    let answer = unsafe {
+                        MessageBoxW(self.hwnd, &HSTRING::from(prompt), w!("TokenPulse"),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND)
+                    };
+                    if answer != IDYES {
+                        return Ok(());
+                    }
+                }
+                self.workers.tx.send(Work::Account { session: self.detail_session, action, target }).map_err(err)?;
             }
             HostCommand::DeviceAction(action, target) => {
                 let work = Work::Device {
@@ -2296,6 +2511,22 @@ impl Desktop {
                     }
                     Ok(None)=>{}
                     Err(e)=>{if let Some(host)=&self.detail {host.push_toast(&e).map_err(err)?;}}
+                }
+            }
+            Event::AccountFinished { session, deleted, result } => {
+                if session == self.detail_session {
+                    let zh = self.state.config.language == Language::ZhCn;
+                    match result {
+                        Ok(()) => {
+                            if deleted.is_some() && deleted == self.filter.account_id {
+                                self.filter.account_id = None;
+                            }
+                            self.view_revision += 1;
+                            self.read_detail(None)?;
+                            self.push_detail_toast(if zh { "账号已更新" } else { "Account updated" });
+                        }
+                        Err(_) => self.push_detail_toast(if zh { "无法更新账号" } else { "Could not update account" }),
+                    }
                 }
             }
             Event::DeviceFinished { session, action, target, result } => {
@@ -2685,8 +2916,10 @@ fn run(bench: Option<(bool, Duration)>) -> AppResult<()> {
         publish_paused: state.publish_paused,
         recovery_notice: state.recovery_notice.clone(),
         ag_cache_key: None,
+        ag_quota_scope: None,
         ag_cache_readable: false,
         desktop_readable: false,
+        codex_rpc_readable: false,
         device_id: state.device_id.clone(),
         device_name: if state.config.folder_sync.device_name.trim().is_empty() {
             default_device_name()
@@ -2864,10 +3097,10 @@ mod refresh_tests {
         let bar = &frame.antigravity[0];
         assert_eq!(bar.observed_at_ms, Some(1000));
         assert!(matches!(bar.state, QuotaWindowState::Active { remaining_pct: 0., resets_in_ms: Some(7000), .. }));
-        let (bars, status, _) = antigravity_bars(&store, &sync, 9100, DeviceScope::LocalOnly).unwrap();
+        let (bars, status, _) = antigravity_bars(&store, &sync, 9100, DeviceScope::LocalOnly, None).unwrap();
         assert_eq!(status, ProviderAvailability::CachedOnly);
         assert!(matches!(bars[0].state, QuotaWindowState::AwaitingNewActivity { last_used_pct: Some(100.), expired_at_ms: 9000 }));
-        let (remote, _, _) = antigravity_bars(&store, &sync, 2000, DeviceScope::Remote("peer".into())).unwrap();
+        let (remote, _, _) = antigravity_bars(&store, &sync, 2000, DeviceScope::Remote("peer".into()), None).unwrap();
         assert!(remote.iter().all(|bar| bar.target_label != "Gemini Models"));
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();

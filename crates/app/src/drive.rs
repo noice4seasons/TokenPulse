@@ -512,6 +512,7 @@ mod tests {
         }
         fn stage(&self, id: &str, seq: u64) -> Vec<u8> {
             let payload = SyncSnapshotPayload {
+                accounts: Vec::new(),
                 schema_version: 1,
                 group_id: "group".into(),
                 device_id: id.into(),

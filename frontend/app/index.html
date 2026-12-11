@@ -49,6 +49,10 @@
         </div>
         <button id="dismiss-recovery" type="button" class="action-btn action-btn-sm" data-i18n="dismiss"></button>
       </section>
+      <div id="account-filter" class="account-filter hidden">
+        <span id="account-filter-chip" class="badge badge-codex" aria-live="polite"></span>
+        <button id="btn-account-all" type="button" class="action-btn action-btn-sm" data-i18n="allAccounts"></button>
+      </div>
       <div id="page-overview" class="page-view">
       <!-- KPI Row -->
       <section class="kpi-grid">
@@ -141,6 +145,17 @@
           </div>
           <div id="detail-quota-stack" class="quota-stack"></div>
         </article>
+      </section>
+
+      <section id="accounts-card" class="card" aria-labelledby="accounts-title">
+        <div class="card-head">
+          <h2 id="accounts-title" class="card-label card-label-strong" data-i18n="accountsTitle"></h2>
+        </div>
+        <div id="account-list" class="account-grid"></div>
+        <details id="archived-accounts" class="retired-devices hidden">
+          <summary id="archived-accounts-label"></summary>
+          <div id="archived-account-list" class="account-grid"></div>
+        </details>
       </section>
 
       <!-- Devices Row: Multi-Device Breakdown & Sync Timestamps -->
@@ -359,7 +374,7 @@
           <input id="cfg-auto-update" type="checkbox">
         </label>
         <div class="setting-row">
-          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.6.0</span>
+          <span id="app-version-label" class="muted-xs mono">TokenPulse v1.7.0</span>
           <div class="update-actions">
             <button id="btn-check-update" class="action-btn action-btn-sm" data-i18n="btnCheckUpdate"></button>
             <button id="btn-open-repo" class="action-btn action-btn-sm" data-i18n="btnOpenRepo"></button>
@@ -374,6 +389,21 @@
   </div>
 
   <div id="floating-tip" class="floating-tip" role="tooltip"></div>
+  <dialog id="account-alias-dialog" class="account-dialog" aria-labelledby="account-alias-title">
+    <form id="account-alias-form">
+      <h2 id="account-alias-title" data-i18n="renameAccount"></h2>
+      <p id="account-alias-target"></p>
+      <label for="account-alias-input" data-i18n="accountAlias"></label>
+      <input id="account-alias-input" type="text" autocomplete="off" spellcheck="false"
+        aria-describedby="account-alias-error">
+      <p id="account-alias-error" class="hidden" role="alert" data-i18n="accountAliasError"></p>
+      <div class="device-actions">
+        <button id="cancel-account-alias" type="button" class="action-btn" data-i18n="cancel"></button>
+        <button type="submit" class="action-btn" data-i18n="saveAccount"></button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="device-dialog" aria-labelledby="device-dialog-title" aria-describedby="device-dialog-note">
     <h2 id="device-dialog-title"></h2>
     <div id="device-dialog-target" class="device-name-cell"></div>

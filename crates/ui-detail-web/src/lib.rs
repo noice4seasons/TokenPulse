@@ -103,7 +103,7 @@ mod tests {
             resolve_asset(PAGE).unwrap().bytes,
             resolve_asset(&format!("{APP_ORIGIN}/")).unwrap().bytes
         );
-        assert!(unique_bytes < 150 * 1024);
+        assert!(unique_bytes < 192 * 1024);
         let policies: Vec<_> = STRICT_CSP.split("; ").collect();
         assert!(policies.contains(&"connect-src 'none'"));
         assert!(policies.contains(&"frame-ancestors 'none'"));
@@ -195,6 +195,36 @@ mod tests {
     }
 
     #[test]
+    fn account_ipc_requires_hash_scopes_and_safe_aliases() {
+        let id = "codex:0123456789abcdef";
+        assert!(matches!(check(&message("filter", json!({
+            "provider":"codex", "range":"7d", "account_id":id
+        }))), Ok(HostCommand::Filter { account_id: Some(value), .. }) if value == id));
+        assert_eq!(check(&message("filter", json!({
+            "provider":"antigravity", "range":"7d", "account_id":id
+        }))), Err(SecurityRejectReason::InvalidPayload));
+        assert_eq!(check(&message("rename_account", json!({"account_id":id,"alias":"Main Pro"}))),
+            Ok(HostCommand::AccountAction(AccountAction::Rename(Some("Main Pro".into())), id.into())));
+        for payload in [
+            json!({"account_id":id,"alias":"raw@example.com"}),
+            json!({"account_id":"acct_secret","alias":"Test"}),
+            json!({"account_id":id,"alias":"<script>"}),
+            json!({"account_id":id,"alias":"x".repeat(49)}),
+            json!({"account_id":id,"alias":"Test","extra":false}),
+        ] {
+            assert_eq!(check(&message("rename_account", payload)), Err(SecurityRejectReason::InvalidPayload));
+        }
+        for (name, action) in [
+            ("archive_account", AccountAction::Archive),
+            ("restore_account", AccountAction::Restore),
+            ("delete_account", AccountAction::Delete),
+        ] {
+            assert_eq!(check(&message(name, json!({"account_id":id}))),
+                Ok(HostCommand::AccountAction(action, id.into())));
+        }
+    }
+
+    #[test]
     fn accepted_commands_and_filters_use_the_frontend_contract() {
         for (name, cmd) in [
             ("ready", HostCommand::Ready),
@@ -228,6 +258,7 @@ mod tests {
                         provider: provider.into(),
                         range: range.into(),
                         device_id: None,
+                        account_id: None,
                     })
                 );
             }
@@ -241,6 +272,7 @@ mod tests {
                 provider: "all".into(),
                 range: "7d".into(),
                 device_id: Some("dev-1234".into()),
+                account_id: None,
             })
         );
         for (provider, range, reason) in [

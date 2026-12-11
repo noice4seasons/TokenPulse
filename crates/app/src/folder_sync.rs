@@ -10,7 +10,7 @@ use tokenpulse_core_domain::{
     config::FolderSyncConfig,
     sync::{
         DeviceRetirement, DeviceSyncSnapshot, SyncCacheCandidate, SyncCreditObservation,
-        SyncHourlyBucket, SyncQuotaObservation, SyncSnapshotPayload,
+        SyncAccountProfile, SyncHourlyBucket, SyncQuotaObservation, SyncSnapshotPayload,
     },
 };
 use tokenpulse_provider_codex::validate_safe_local_path;
@@ -172,6 +172,8 @@ pub fn content_fingerprint(payload: &SyncSnapshotPayload) -> Result<String, Stri
         quotas: &'a [SyncQuotaObservation],
         credits: &'a [SyncCreditObservation],
         latest_cache_candidates: &'a [SyncCacheCandidate],
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        accounts: &'a Vec<SyncAccountProfile>,
     }
 
     json_sha256(&Content {
@@ -185,6 +187,7 @@ pub fn content_fingerprint(payload: &SyncSnapshotPayload) -> Result<String, Stri
         quotas: &payload.quotas,
         credits: &payload.credits,
         latest_cache_candidates: &payload.latest_cache_candidates,
+        accounts: &payload.accounts,
     })
 }
 
@@ -982,6 +985,8 @@ mod tests {
             .commit(CommitBatch {
                 expected: Default::default(),
                 source: SourceState {
+                    account_id: None,
+                    account_bound_from_ms: None,
                     source_id: id.into(),
                     provider: CODEX,
                     current_path_hash: id.into(),
@@ -1617,6 +1622,34 @@ mod tests {
         let file = dir.0.join("file");
         fs::write(&file, b"data").unwrap();
         assert!(validate_sync_root(&file, &[]).is_err());
+    }
+
+    #[test]
+    fn account_metadata_and_bucket_scopes_participate_in_snapshot_hashes() {
+        use tokenpulse_core_domain::{
+            accounts::AccountProfile,
+            sync::SYNC_SNAPSHOT_VERSION_V2,
+        };
+        let store = StoreHandle::open_in_memory().unwrap();
+        seed_local(&store, "turn", 8, NOW - 1, vec![]);
+        let mut payload = store.export_local_sync_payload(ExportSyncParams {
+            group_id: "shared".into(), device_id: "peer".into(), device_name: "Office".into(),
+            generation: 1, seq: 2, now_ms: NOW, window_days: SYNC_WINDOW_DAYS, include_credits: true,
+        }).unwrap();
+        let id = "codex:0123456789abcdef";
+        payload.schema_version = SYNC_SNAPSHOT_VERSION_V2;
+        payload.accounts.push(AccountProfile::observed(id.into(), Some("a***@example.com".into()),
+            Some("Plus".into()), NOW).unwrap());
+        let before_assignment = content_fingerprint(&payload).unwrap();
+        payload.hourly_buckets[0].account_id = Some(id.into());
+        let assigned = content_fingerprint(&payload).unwrap();
+        assert_ne!(assigned, before_assignment);
+        payload.accounts[0].alias = Some("Work".into());
+        payload.accounts[0].alias_updated_at_ms = NOW + 1;
+        assert_ne!(content_fingerprint(&payload).unwrap(), assigned);
+        let snap = DeviceSyncSnapshot { payload_sha256: payload_sha256(&payload).unwrap(), payload };
+        let bytes = serde_json::to_vec_pretty(&snap).unwrap();
+        assert_eq!(checked_snapshot(&bytes, "peer", "shared").unwrap(), snap);
     }
 
     #[test]

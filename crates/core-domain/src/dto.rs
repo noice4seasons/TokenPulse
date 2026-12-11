@@ -1,3 +1,4 @@
+pub use crate::accounts::AccountSummaryDto;
 use crate::models::{ProviderId, UsageMetrics};
 use crate::quota::{CreditState, ProviderAvailability, QuotaPeriodKind, QuotaWindowState};
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,10 @@ pub struct OverlaySnapshotDto {
     pub antigravity_enabled: bool,
     pub codex: Vec<QuotaBarDto>,
     #[serde(default)]
+    pub codex_account_label: Option<String>,
+    #[serde(default)]
+    pub antigravity_account_label: Option<String>,
+    #[serde(default)]
     pub codex_plan_type: Option<String>,
     #[serde(default)]
     pub antigravity_plan_type: Option<String>,
@@ -213,6 +218,10 @@ pub struct DashboardSnapshotDto {
     /// Selected device filter (`None` means all devices merged).
     #[serde(default)]
     pub selected_device_id: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<AccountSummaryDto>,
+    #[serde(default)]
+    pub selected_account_id: Option<String>,
     /// Timestamp of the local device's last published snapshot to the sync folder.
     #[serde(default)]
     pub sync_last_published_at_ms: Option<i64>,

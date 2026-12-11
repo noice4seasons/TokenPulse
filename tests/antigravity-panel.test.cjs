@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { quotaGroups, antigravityQuota } = require('../frontend/app/app.js');
+const { quotaGroups, antigravityQuota, periodLabel } = require('../frontend/app/app.js');
 
 const observed = new Date(2025, 0, 3, 12).getTime();
 const hour = 3_600_000;
@@ -80,4 +80,12 @@ test('a model named after a quota group keeps its own row and cannot fill a miss
   assert.equal(antigravityQuota(rows.find(q => q === model), observed, observed).value, '剩余 61%');
   assert.equal(antigravityQuota(rows.find(q => q.period_kind === 'Weekly'), observed, observed).value, '剩余 78%');
   assert.equal(antigravityQuota(rows.find(q => q.period_kind === 'FiveHour'), observed, observed).value, '—');
+});
+
+test('periodLabel formats monthly, daily, hourly, and standard windows', () => {
+  assert.equal(periodLabel({ target_label: 'Primary', period_kind: { Unknown: 43200 } }), '每月额度');
+  assert.equal(periodLabel({ target_label: 'Primary', period_kind: { Unknown: 1440 } }), '每日额度');
+  assert.equal(periodLabel({ target_label: 'Primary', period_kind: { Unknown: 120 } }), '2 小时额度');
+  assert.equal(periodLabel({ target_label: 'Primary', period_kind: 'Weekly' }), '每周额度');
+  assert.equal(periodLabel({ target_label: 'Primary', period_kind: 'FiveHour' }), '5 小时额度');
 });

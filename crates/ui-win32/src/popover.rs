@@ -322,6 +322,33 @@ fn format_plan_suffix(plan: Option<&str>) -> Option<String> {
     Some(label)
 }
 
+fn truncate_group_text(text: &str, width: usize) -> String {
+    let units = |ch: char| if ch.is_ascii() { 1 } else { 2 };
+    if text.chars().map(units).sum::<usize>() <= width {
+        return text.to_owned();
+    }
+    let mut used = 0;
+    let mut output: String = text.chars().take_while(|&ch| {
+        used += units(ch);
+        used < width
+    }).collect();
+    output.push('…');
+    output
+}
+
+fn quota_group_title(base: &str, label: Option<&str>, plan: Option<&str>) -> String {
+    let mut title = base.to_owned();
+    if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
+        title.push_str(" · ");
+        title.push_str(&truncate_group_text(label, 19));
+    }
+    if let Some(plan) = format_plan_suffix(plan) {
+        title.push_str(" · ");
+        title.push_str(&truncate_group_text(&plan, 11));
+    }
+    title
+}
+
 fn make_quota_row(label: String, q: Quota, lang: Language) -> UsageRow {
     let (subline, subline_warn) = match &q {
         Quota::Active { .. } => match q.short_duration(lang) {
@@ -357,6 +384,22 @@ fn period_title(kind: QuotaPeriodKind, fallback_label: &str, lang: Language) -> 
     match kind {
         QuotaPeriodKind::Weekly => localized(lang, "每周额度", "Weekly limit").into(),
         QuotaPeriodKind::FiveHour => localized(lang, "5 小时额度", "5h limit").into(),
+        QuotaPeriodKind::Unknown(Some(m)) if (40_320..=44_640).contains(&m) => {
+            localized(lang, "每月额度", "Monthly limit").into()
+        }
+        QuotaPeriodKind::Unknown(Some(1440)) => localized(lang, "每日额度", "Daily limit").into(),
+        QuotaPeriodKind::Unknown(Some(m)) if m > 0 && m % 1440 == 0 => match lang {
+            Language::ZhCn => format!("{} 天额度", m / 1440),
+            Language::EnUs => format!("{}d limit", m / 1440),
+        },
+        QuotaPeriodKind::Unknown(Some(m)) if m > 0 && m % 60 == 0 => match lang {
+            Language::ZhCn => format!("{} 小时额度", m / 60),
+            Language::EnUs => format!("{}h limit", m / 60),
+        },
+        QuotaPeriodKind::Unknown(Some(m)) if m > 0 => match lang {
+            Language::ZhCn => format!("{m} 分钟额度"),
+            Language::EnUs => format!("{m}m limit"),
+        },
         QuotaPeriodKind::Unknown(_) => fallback_label.to_owned(),
     }
 }
@@ -583,7 +626,9 @@ pub(crate) fn build_popover_frame(
                 1
             }
         });
-        let ag_pro = is_pro_plan(snapshot.and_then(|dto| dto.antigravity_plan_type.as_deref()));
+        let ag_account = snapshot.and_then(|dto| dto.antigravity_account_label.as_deref());
+        let ag_plan = snapshot.and_then(|dto| dto.antigravity_plan_type.as_deref());
+        let ag_pro = is_pro_plan(ag_plan);
         if !ag_quota_groups.is_empty() {
             for (title, bars) in ag_quota_groups {
                 let mut rows = Vec::new();
@@ -621,6 +666,11 @@ pub(crate) fn build_popover_frame(
                     ));
                 }
                 if !rows.is_empty() {
+                    let title = if ag_account.is_some() {
+                        quota_group_title(&truncate_group_text(&title, 18), ag_account, ag_plan)
+                    } else {
+                        title
+                    };
                     let title = if snapshot.is_some_and(|dto| dto.antigravity_cached) {
                         format!("{title} · {}", localized(lang, "缓存", "Cached"))
                     } else { title };
@@ -633,13 +683,13 @@ pub(crate) fn build_popover_frame(
             }
         } else if !ag_token_rows.is_empty() {
             groups.push(UsageGroup {
-                title: "Antigravity".into(),
+                title: quota_group_title("Antigravity", ag_account, ag_account.and(ag_plan)),
                 accent: GroupAccent::Antigravity,
                 rows: ag_token_rows,
             });
         } else {
             groups.push(UsageGroup {
-                title: "Antigravity".into(),
+                title: quota_group_title("Antigravity", ag_account, ag_account.and(ag_plan)),
                 accent: GroupAccent::Antigravity,
                 rows: vec![make_quota_row(
                     localized(lang, "暂无额度数据", "No quota data").into(),
@@ -652,12 +702,11 @@ pub(crate) fn build_popover_frame(
 
     // 2. Codex group second
     if codex_enabled {
-        let plan_suffix =
-            format_plan_suffix(snapshot.and_then(|dto| dto.codex_plan_type.as_deref()));
-        let title = match plan_suffix {
-            Some(p) => format!("Codex · {p}"),
-            None => "Codex".into(),
-        };
+        let title = quota_group_title(
+            "Codex",
+            snapshot.and_then(|dto| dto.codex_account_label.as_deref()),
+            snapshot.and_then(|dto| dto.codex_plan_type.as_deref()),
+        );
         let codex_bars = snapshot.map_or(&[][..], |dto| &dto.codex[..]);
         let weekly_bar = codex_bars
             .iter()
@@ -685,6 +734,17 @@ pub(crate) fn build_popover_frame(
                     lang,
                 ));
             }
+        }
+        for bar in codex_bars.iter().filter(|b| {
+            matches!(b.period_kind, QuotaPeriodKind::Unknown(_))
+                && !matches!(b.state, QuotaWindowState::NoData)
+        }) {
+            let q = eval_quota(bar, updated, now, &mut wake, false);
+            rows.push(make_quota_row(
+                period_title(bar.period_kind, &bar.target_label, lang),
+                q,
+                lang,
+            ));
         }
         if rows.is_empty() {
             rows.push(make_quota_row(
@@ -1420,6 +1480,8 @@ mod tests {
 
     fn sample_snapshot() -> OverlaySnapshotDto {
         OverlaySnapshotDto {
+            codex_account_label: None,
+            antigravity_account_label: None,
             protocol_version: 1,
             codex_enabled: true,
             antigravity_enabled: true,
@@ -1609,6 +1671,38 @@ mod tests {
         assert_eq!(frame.today.slices[3].label, "Other (2)");
         assert_eq!(frame.today.slices[3].tokens, 120_000);
         assert_eq!(frame.today.slices[3].value_text, "120.0K");
+    }
+
+    #[test]
+    fn account_group_title_truncates_unicode_and_keeps_plan() {
+        let title = quota_group_title("Codex", Some(&"长".repeat(48)), Some("plus"));
+        assert!(title.starts_with("Codex · 长"));
+        assert!(title.ends_with("… · Plus"));
+        assert_eq!(quota_group_title("Codex", Some("Main"), Some("pro")), "Codex · Main · Pro");
+    }
+
+    #[test]
+    fn popover_renders_free_monthly_codex_quota() {
+        let mut dto = sample_snapshot();
+        dto.codex_plan_type = Some("free".into());
+        dto.codex = vec![QuotaBarDto {
+            target_label: "Primary".into(),
+            period_kind: QuotaPeriodKind::Unknown(Some(43_200)),
+            state: QuotaWindowState::Active {
+                used_pct: 0.,
+                remaining_pct: 100.,
+                resets_in_ms: Some(30 * 86_400_000),
+            },
+            observed_at_ms: Some(100),
+            account_confirmed: true,
+            source_device_name: None,
+        }];
+        let (zh, _) = build_popover_frame(Some(&dto), None, Theme::Light, Language::ZhCn, false, 100);
+        assert_eq!(zh.groups[1].title, "Codex · Free");
+        assert_eq!(zh.groups[1].rows.len(), 1);
+        assert_eq!(zh.groups[1].rows[0].label, "每月额度");
+        let (en, _) = build_popover_frame(Some(&dto), None, Theme::Light, Language::EnUs, false, 100);
+        assert_eq!(en.groups[1].rows[0].label, "Monthly limit");
     }
 
     #[test]

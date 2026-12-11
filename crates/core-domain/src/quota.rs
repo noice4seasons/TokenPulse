@@ -15,6 +15,25 @@ pub enum QuotaPeriodKind {
     Weekly,
     Unknown(Option<u64>),
 }
+impl QuotaPeriodKind {
+    pub fn duration_minutes(self) -> Option<u64> {
+        match self {
+            Self::FiveHour => Some(300),
+            Self::Weekly => Some(10080),
+            Self::Unknown(minutes) => minutes,
+        }
+    }
+    pub fn short_tag(self) -> Option<String> {
+        match self {
+            Self::FiveHour => Some("5h".into()),
+            Self::Weekly => Some("7d".into()),
+            Self::Unknown(Some(m)) if m >= 1440 && m % 1440 == 0 => Some(format!("{}d", m / 1440)),
+            Self::Unknown(Some(m)) if m >= 60 && m % 60 == 0 => Some(format!("{}h", m / 60)),
+            Self::Unknown(Some(m)) if m > 0 => Some(format!("{m}m")),
+            Self::Unknown(_) => None,
+        }
+    }
+}
 impl From<Option<u64>> for QuotaPeriodKind {
     fn from(minutes: Option<u64>) -> Self {
         match minutes {
